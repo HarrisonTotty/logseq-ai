@@ -1,0 +1,25 @@
+{
+  "name": "logseq-lain",
+  "version": "0.1.0",
+  "description": "Lain - AI assistant plugin for Logseq",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "clean": "rm -rf dist"
+  },
+  "logseq": {
+    "id": "logseq-lain",
+    "title": "Lain",
+    "icon": "./icon.svg"
+  },
+  "dependencies": {
+    "@logseq/libs": "^0.0.17"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.6",
+    "vite-plugin-logseq": "^1.1.2"
+  }
+}

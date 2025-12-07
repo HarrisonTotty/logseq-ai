@@ -1,0 +1,33 @@
+{
+  "name": "logseq-ai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AI-powered interactions with Logseq via MCP server and plugin",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev:mcp": "pnpm --filter @logseq-ai/mcp-server dev",
+    "dev:plugin": "pnpm --filter logseq-lain dev",
+    "lint": "eslint packages/*/src",
+    "lint:fix": "eslint packages/*/src --fix",
+    "format": "prettier --write \"packages/*/src/**/*.ts\"",
+    "format:check": "prettier --check \"packages/*/src/**/*.ts\"",
+    "test": "pnpm -r test",
+    "test:coverage": "pnpm --filter @logseq-ai/core test:coverage",
+    "typecheck": "tsc --build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.1",
+    "@types/node": "^24.10.1",
+    "eslint": "^9.39.1",
+    "prettier": "^3.7.4",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.48.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
