@@ -1,59 +1,106 @@
 /**
- * Journal and search operations for Logseq.
+ * Journal and link-discovery operations for DB graphs.
  * @module
  */
 
 import type {
-  Page,
   Block,
   JournalPage,
   GetRecentJournalsOptions,
   BlockBacklinks,
   PageLinks,
 } from "../types.js";
-import { LogseqApiError } from "../errors.js";
+import { LogseqApiError, LogseqNotFoundError } from "../errors.js";
 import { LogseqOperations } from "./base.js";
-import { formatJournalName, parseLogseqDate, isoToJournalDay, getTodayIso } from "./helpers.js";
+import {
+  escapeQueryString,
+  liveBlockOnLivePage,
+  assertUuid,
+  journalDayToIso,
+  isoToJournalDay,
+  getTodayIso,
+  addDaysIso,
+} from "./helpers.js";
 
 /**
- * Gets or creates today's journal page.
+ * Gets today's journal page, creating it if Logseq hasn't yet.
+ *
+ * @remarks
+ * Journals are looked up by `:block/journal-day` rather than by title, because
+ * the title depends on the graph's configured date format.
  */
 export async function getToday(ops: LogseqOperations): Promise<JournalPage> {
-  const now = new Date();
-  const journalName = formatJournalName(now);
   const isoDate = getTodayIso();
 
-  let pageData = await ops.getPage(journalName);
+  const existing = await getJournalByDate(ops, isoDate);
+  if (existing) return existing;
 
-  if (!pageData) {
-    await ops.createPage(journalName);
-    pageData = await ops.getPage(journalName);
-
-    if (!pageData) {
-      throw new LogseqApiError("Failed to create today's journal page", "createPage");
-    }
+  const created = await ops.createJournalPage(isoDate);
+  if (!created) {
+    throw new LogseqApiError(
+      `Failed to create today's journal page (${isoDate})`,
+      "logseq.Editor.createJournalPage"
+    );
   }
 
+  const journal = await getJournalByDate(ops, isoDate);
+  if (!journal) {
+    throw new LogseqApiError(
+      `Created today's journal page (${isoDate}) but could not read it back`,
+      "logseq.Editor.createJournalPage"
+    );
+  }
+
+  return journal;
+}
+
+/**
+ * Looks up a journal page by ISO date.
+ *
+ * @returns The journal page, or null if Logseq hasn't created it yet
+ */
+export async function getJournalByDate(
+  ops: LogseqOperations,
+  isoDate: string
+): Promise<JournalPage | null> {
+  const journalDay = isoToJournalDay(isoDate);
+
+  const rows = await ops.query(`
+    [:find ?title ?uuid
+     :where
+     [?p :block/journal-day ${journalDay}]
+     [?p :block/title ?title]
+     [?p :block/uuid ?uuid]
+     (not [?p :logseq.property/deleted-at _])]
+  `);
+
+  const row = rows[0];
+  if (!row) return null;
+
+  const pageData = await ops.getPage(String(row[1]));
+  if (!pageData) return null;
+
   return {
-    page: pageData.page,
+    page: { ...pageData.page, journalDay, journal: true },
     date: isoDate,
     content: ops.blocksToText(pageData.blocks),
   };
 }
 
 /**
- * Appends content to today's journal page.
+ * Appends a block to today's journal.
  */
 export async function appendToToday(ops: LogseqOperations, content: string): Promise<Block> {
   const today = await getToday(ops);
-  return ops.createBlock({
-    pageName: today.page.name,
-    content,
-  });
+  return ops.createBlock({ pageName: today.page.uuid, content });
 }
 
 /**
- * Gets recent journal entries.
+ * Gets journal pages from the last N days.
+ *
+ * @param options.days - How many days back to look, inclusive of today (default: 7)
+ * @param options.includeContent - Fetch each journal's blocks too (default: false)
+ * @returns Journals, newest first
  */
 export async function getRecentJournals(
   ops: LogseqOperations,
@@ -62,123 +109,127 @@ export async function getRecentJournals(
   const days = options?.days ?? 7;
   const includeContent = options?.includeContent ?? false;
 
-  const now = new Date();
-  const startDate = new Date();
-  startDate.setDate(now.getDate() - days + 1);
+  const today = getTodayIso();
+  const start = isoToJournalDay(addDaysIso(today, -(days - 1)));
+  const end = isoToJournalDay(today);
 
-  const startJournalDay = isoToJournalDay(
-    `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, "0")}-${String(startDate.getDate()).padStart(2, "0")}`
-  );
-  const endJournalDay = isoToJournalDay(getTodayIso());
-
-  const query = `
-    [:find (pull ?p [*])
+  const rows = await ops.query(`
+    [:find ?journal-day ?title ?uuid
      :where
-     [?p :block/journal? true]
-     [?p :block/journal-day ?d]
-     [(>= ?d ${startJournalDay})]
-     [(<= ?d ${endJournalDay})]]
-  `;
+     [?p :block/journal-day ?journal-day]
+     [?p :block/title ?title]
+     [?p :block/uuid ?uuid]
+     (not [?p :logseq.property/deleted-at _])
+     [(>= ?journal-day ${start})]
+     [(<= ?journal-day ${end})]]
+  `);
 
-  const result = await ops.query(query);
   const journals: JournalPage[] = [];
 
-  for (const [pageData] of result as Array<[Record<string, unknown>]>) {
-    const journalDay = pageData["journal-day"] as number;
-    const isoDate = parseLogseqDate(journalDay) ?? "";
-    const pageName = (pageData.name as string) ?? (pageData.originalName as string) ?? "";
-
-    const page: Page = {
-      id: pageData.id as number,
-      uuid: pageData.uuid as string,
-      name: pageName,
-      originalName: (pageData.originalName as string) ?? pageName,
-      journal: true,
-      journalDay,
-    };
+  for (const row of rows) {
+    const journalDay = Number(row[0]);
+    const uuid = String(row[2]);
+    const date = journalDayToIso(journalDay) ?? "";
 
     let content = "";
+    let page = {
+      id: 0,
+      uuid,
+      name: String(row[1]).toLowerCase(),
+      title: String(row[1]),
+      journalDay,
+      journal: true,
+    };
+
     if (includeContent) {
-      const pageContent = await ops.getPageContent(pageName);
-      content = pageContent ?? "";
+      const pageData = await ops.getPage(uuid);
+      if (pageData) {
+        page = { ...pageData.page, journalDay, journal: true };
+        content = ops.blocksToText(pageData.blocks);
+      }
     }
 
-    journals.push({ page, date: isoDate, content });
+    journals.push({ page, date, content });
   }
 
   return journals.sort((a, b) => b.date.localeCompare(a.date));
 }
 
 /**
- * Finds pages linked to and from a given page.
+ * Finds pages linking to and from a page.
+ *
+ * @throws {LogseqNotFoundError} If the page doesn't exist
  */
 export async function findRelatedPages(
   ops: LogseqOperations,
   pageName: string
 ): Promise<PageLinks> {
-  const normalizedName = pageName.toLowerCase();
+  const pageData = await ops.getPage(pageName);
+  if (!pageData) {
+    throw new LogseqNotFoundError("page", pageName);
+  }
 
-  const backlinksQuery = `
-    [:find ?name
+  const uuid = assertUuid(pageData.page.uuid);
+  const title = pageData.page.title;
+  const escaped = escapeQueryString(title);
+
+  const backlinkRows = await ops.query(`
+    [:find ?title
      :where
-     [?p :block/name "${normalizedName}"]
+     [?p :block/uuid #uuid "${uuid}"]
      [?b :block/refs ?p]
      [?b :block/page ?bp]
-     [?bp :block/name ?name]
-     [(not= ?name "${normalizedName}")]]
-  `;
-  const backlinksResult = await ops.query(backlinksQuery);
-  const backlinks = [
-    ...new Set((backlinksResult as string[][]).map((r) => r[0]).filter((n): n is string => !!n)),
-  ];
+     [?bp :block/title ?title]
+     ${liveBlockOnLivePage("?b", "?bp")}
+     [(not= ?title "${escaped}")]]
+  `);
 
-  const forwardLinksQuery = `
-    [:find ?name
+  const forwardRows = await ops.query(`
+    [:find ?title
      :where
-     [?p :block/name "${normalizedName}"]
+     [?p :block/uuid #uuid "${uuid}"]
      [?b :block/page ?p]
      [?b :block/refs ?r]
-     [?r :block/name ?name]
-     [(not= ?name "${normalizedName}")]]
-  `;
-  const forwardLinksResult = await ops.query(forwardLinksQuery);
-  const forwardLinks = [
-    ...new Set((forwardLinksResult as string[][]).map((r) => r[0]).filter((n): n is string => !!n)),
-  ];
+     [?r :block/title ?title]
+     (not [?b :logseq.property/deleted-at _])
+     (not [?r :logseq.property/deleted-at _])
+     [(not= ?title "${escaped}")]]
+  `);
 
   return {
-    pageName,
-    backlinks,
-    forwardLinks,
+    pageName: title,
+    backlinks: [...new Set(backlinkRows.map((r) => String(r[0])))].sort(),
+    forwardLinks: [...new Set(forwardRows.map((r) => String(r[0])))].sort(),
   };
 }
 
 /**
- * Finds all blocks that reference a given block.
+ * Finds every block referencing a given block.
  */
 export async function getBlockBacklinks(
   ops: LogseqOperations,
   uuid: string
 ): Promise<BlockBacklinks> {
-  const query = `
-    [:find (pull ?b [:block/uuid :block/content]) ?page-name
+  const safeUuid = assertUuid(uuid);
+
+  const rows = await ops.query(`
+    [:find ?block-uuid ?title ?page-title
      :where
-     [?target :block/uuid #uuid "${uuid}"]
+     [?target :block/uuid #uuid "${safeUuid}"]
      [?b :block/refs ?target]
+     [?b :block/uuid ?block-uuid]
+     [?b :block/title ?title]
      [?b :block/page ?p]
-     [?p :block/name ?page-name]]
-  `;
+     [?p :block/title ?page-title]
+     ${liveBlockOnLivePage("?b", "?p")}]
+  `);
 
-  const result = await ops.query(query);
-  const backlinks: BlockBacklinks["backlinks"] = [];
-
-  for (const [blockData, pageName] of result as Array<[Record<string, unknown>, string]>) {
-    backlinks.push({
-      uuid: blockData.uuid as string,
-      content: blockData.content as string,
-      pageName,
-    });
-  }
-
-  return { uuid, backlinks };
+  return {
+    uuid,
+    backlinks: rows.map((row) => ({
+      uuid: String(row[0]),
+      title: String(row[1]),
+      pageName: String(row[2]),
+    })),
+  };
 }

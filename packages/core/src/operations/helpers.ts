@@ -1,123 +1,174 @@
 /**
- * Helper functions for task content parsing and date formatting.
+ * Date conversion and query-building helpers for DB graphs.
  * @module
  */
 
-import type { TaskMarker, TaskPriority } from "../types.js";
-
 // =============================================================================
-// Task Content Parsing
+// Datalog query escaping
 // =============================================================================
-
-/** Regex to parse task content: MARKER [#PRIORITY] description */
-const TASK_REGEX = /^(TODO|DOING|DONE|CANCELED|LATER|NOW|WAITING)\s*(?:\[#([ABC])\])?\s*(.*)$/;
-
-/** Regex to strip any remaining task markers from the start of a description */
-const STRIP_MARKERS_REGEX = /^(TODO|DOING|DONE|CANCELED|LATER|NOW|WAITING)\s*(?:\[#[ABC]\])?\s*/i;
 
 /**
- * Parses task content to extract marker, priority, and description.
+ * Escapes a string for embedding in a Datalog string literal.
  *
- * @param content - Block content string
- * @returns Parsed components
+ * @param value - Raw string
+ * @returns The string with backslashes and double quotes escaped
+ *
+ * @remarks
+ * Query parameters (`:in`) are not forwarded across Logseq's HTTP bridge, so
+ * values have to be inlined into the query text. Everything inlined must go
+ * through this first - an unescaped quote turns a page title into a syntax
+ * error or, worse, a query that silently matches the wrong thing.
  */
-export function parseTaskContent(content: string): {
-  marker?: TaskMarker;
-  priority?: TaskPriority;
-  description: string;
-} {
-  const match = content.match(TASK_REGEX);
+export function escapeQueryString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+/**
+ * Builds a Datalog set literal of keywords, e.g. `#{:a/b :c/d}`.
+ *
+ * @param idents - Fully-qualified `:db/ident` strings
+ */
+export function identSet(idents: readonly string[]): string {
+  return `#{${idents.join(" ")}}`;
+}
+
+/**
+ * Excludes an entity that sits in Logseq's recycle bin.
+ *
+ * @param variable - The Datalog variable to constrain, e.g. `"?b"`
+ *
+ * @remarks
+ * `deletePage` and block deletion stamp `:logseq.property/deleted-at` rather
+ * than retracting the entity, so raw queries still return deleted content
+ * unless it is filtered out explicitly.
+ */
+export function notRecycled(variable: string): string {
+  return `(not [${variable} :logseq.property/deleted-at _])`;
+}
+
+/**
+ * Constrains a block to be live *and* to live on a page that is itself live.
+ *
+ * @param blockVar - Variable bound to the block
+ * @param pageVar - Variable bound to that block's page
+ *
+ * @remarks
+ * Deleting a page recycles the page entity but leaves its blocks untouched, so
+ * filtering on the block alone still surfaces content from deleted pages.
+ */
+export function liveBlockOnLivePage(blockVar: string, pageVar: string): string {
+  return `${notRecycled(blockVar)}
+       ${notRecycled(pageVar)}`;
+}
+
+/**
+ * Validates a UUID so it can be inlined into a `#uuid "..."` literal.
+ *
+ * @param uuid - Candidate UUID string
+ * @returns The UUID unchanged
+ * @throws {Error} If the value is not a well-formed UUID
+ */
+export function assertUuid(uuid: string): string {
+  if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(uuid)) {
+    throw new Error(`Not a valid UUID: ${JSON.stringify(uuid)}`);
+  }
+  return uuid;
+}
+
+// =============================================================================
+// Date conversion
+// =============================================================================
+
+/**
+ * Converts an ISO date to the epoch milliseconds Logseq stores for datetime
+ * properties such as deadline and scheduled.
+ *
+ * @param isoDate - Date in `YYYY-MM-DD` form
+ * @returns Milliseconds since the epoch at UTC midnight of that day
+ *
+ * @remarks
+ * UTC midnight matches Logseq's own `journal-day->utc-ms`, so dates written
+ * here line up with the journal pages Logseq derives from them.
+ */
+export function isoToEpochMs(isoDate: string): number {
+  const match = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!match) {
-    return { description: content };
+    throw new Error(`Expected a YYYY-MM-DD date, got ${JSON.stringify(isoDate)}`);
   }
-
-  const [, marker, priority, description] = match;
-
-  // Strip any remaining task markers from the description
-  // This handles cases like "DONE DOING task" where the description still contains a marker
-  let cleanDescription = (description ?? "").trim();
-  while (STRIP_MARKERS_REGEX.test(cleanDescription)) {
-    cleanDescription = cleanDescription.replace(STRIP_MARKERS_REGEX, "").trim();
-  }
-
-  const result: { marker?: TaskMarker; priority?: TaskPriority; description: string } = {
-    marker: marker as TaskMarker,
-    description: cleanDescription,
-  };
-
-  if (priority) {
-    result.priority = priority as TaskPriority;
-  }
-
-  return result;
+  const [, year, month, day] = match;
+  return Date.UTC(Number(year), Number(month) - 1, Number(day));
 }
 
 /**
- * Builds task content from components.
+ * Converts epoch milliseconds back to an ISO date.
  *
- * @param marker - Task marker
- * @param priority - Optional priority
- * @param description - Task description
- * @returns Formatted task content
+ * @param epochMs - Milliseconds since the epoch
+ * @returns Date in `YYYY-MM-DD` form, or undefined for a missing value
  */
-export function buildTaskContent(
-  marker: TaskMarker,
-  priority: TaskPriority | undefined,
-  description: string
-): string {
-  const parts: string[] = [marker];
-  if (priority) {
-    parts.push(`[#${priority}]`);
-  }
-  parts.push(description);
-  return parts.join(" ");
-}
-
-// =============================================================================
-// Date Formatting
-// =============================================================================
-
-/**
- * Formats an ISO date string to Logseq's date format.
- *
- * @param isoDate - Date in YYYY-MM-DD format
- * @returns Logseq date format like <2024-12-15 Sun>
- */
-export function formatLogseqDate(isoDate: string): string {
-  const date = new Date(isoDate + "T00:00:00");
-  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-  const dayName = days[date.getDay()];
-  return `<${isoDate} ${dayName}>`;
-}
-
-/**
- * Parses a Logseq date to ISO format.
- *
- * @param logseqDate - Date in Logseq format: number (YYYYMMDD), string like <2024-12-15 Sun>, or just the date part
- * @returns ISO date string (YYYY-MM-DD) or undefined
- */
-export function parseLogseqDate(logseqDate: string | number | undefined): string | undefined {
-  if (logseqDate === undefined || logseqDate === null) return undefined;
-
-  // Handle numeric format (YYYYMMDD) from Logseq's journalDay/deadline fields
-  if (typeof logseqDate === "number") {
-    const str = String(logseqDate);
-    if (str.length === 8) {
-      return `${str.slice(0, 4)}-${str.slice(4, 6)}-${str.slice(6, 8)}`;
-    }
+export function epochMsToIso(epochMs: number | undefined | null): string | undefined {
+  if (epochMs === undefined || epochMs === null || !Number.isFinite(epochMs)) {
     return undefined;
   }
-
-  // Handle <2024-12-15 Sun> format
-  const match = logseqDate.match(/<?(\d{4}-\d{2}-\d{2})/);
-  return match ? match[1] : undefined;
+  return new Date(epochMs).toISOString().slice(0, 10);
 }
 
 /**
- * Gets the ordinal suffix for a day number.
+ * Converts a `journalDay` integer to an ISO date.
  *
- * @param day - Day of month (1-31)
- * @returns Ordinal suffix ("st", "nd", "rd", or "th")
+ * @param journalDay - Journal date as `YYYYMMDD`, e.g. `20260727`
+ * @returns Date in `YYYY-MM-DD` form, or undefined if malformed
+ */
+export function journalDayToIso(journalDay: number | undefined | null): string | undefined {
+  if (journalDay === undefined || journalDay === null) return undefined;
+  const str = String(journalDay);
+  if (str.length !== 8) return undefined;
+  return `${str.slice(0, 4)}-${str.slice(4, 6)}-${str.slice(6, 8)}`;
+}
+
+/**
+ * Converts an ISO date to a `journalDay` integer.
+ *
+ * @param isoDate - Date in `YYYY-MM-DD` form
+ * @returns The date as `YYYYMMDD`
+ */
+export function isoToJournalDay(isoDate: string): number {
+  return parseInt(isoDate.replace(/-/g, ""), 10);
+}
+
+/**
+ * Today's date in the local timezone as an ISO string.
+ */
+export function getTodayIso(): string {
+  return dateToIso(new Date());
+}
+
+/**
+ * Formats a Date as an ISO date string using local-time components.
+ *
+ * @remarks
+ * Deliberately not `toISOString()`, which would shift the calendar day for
+ * anyone east or west of UTC late in the day.
+ */
+export function dateToIso(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Adds a number of days to an ISO date.
+ *
+ * @param isoDate - Starting date in `YYYY-MM-DD` form
+ * @param days - Days to add (may be negative)
+ */
+export function addDaysIso(isoDate: string, days: number): string {
+  const ms = isoToEpochMs(isoDate) + days * 86_400_000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/**
+ * Ordinal suffix for a day of the month.
  */
 function getOrdinalSuffix(day: number): string {
   if (day >= 11 && day <= 13) return "th";
@@ -133,47 +184,46 @@ function getOrdinalSuffix(day: number): string {
   }
 }
 
+const MONTH_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
 /**
- * Formats a Date as a Logseq journal page name.
+ * Formats a Date as a Logseq journal page title.
  *
  * @param date - Date to format
- * @returns Journal name like "Dec 4th, 2025"
+ * @returns A title like `"Jul 27th, 2026"`
+ *
+ * @remarks
+ * This is Logseq's default journal title format. A graph configured with a
+ * different format will produce different titles, so prefer looking journals up
+ * by `:block/journal-day` rather than by title.
  */
-export function formatJournalName(date: Date): string {
-  const months = [
-    "Jan",
-    "Feb",
-    "Mar",
-    "Apr",
-    "May",
-    "Jun",
-    "Jul",
-    "Aug",
-    "Sep",
-    "Oct",
-    "Nov",
-    "Dec",
-  ];
-  const month = months[date.getMonth()];
+export function formatJournalTitle(date: Date): string {
+  const month = MONTH_NAMES[date.getMonth()];
   const day = date.getDate();
   const year = date.getFullYear();
   return `${month} ${day}${getOrdinalSuffix(day)}, ${year}`;
 }
 
-/**
- * Converts an ISO date string to Logseq's journalDay format (YYYYMMDD number).
- *
- * @param isoDate - Date in YYYY-MM-DD format
- * @returns Number in YYYYMMDD format
- */
-export function isoToJournalDay(isoDate: string): number {
-  return parseInt(isoDate.replace(/-/g, ""), 10);
-}
+// =============================================================================
+// Text
+// =============================================================================
 
 /**
- * Gets today's date as an ISO string (YYYY-MM-DD).
+ * Truncates text for inclusion in a result summary.
  */
-export function getTodayIso(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+export function truncate(text: string, max = 50): string {
+  return text.length > max ? `${text.slice(0, max)}...` : text;
 }

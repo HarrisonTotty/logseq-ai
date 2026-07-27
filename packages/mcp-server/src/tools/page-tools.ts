@@ -5,6 +5,40 @@
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
+/** Shared schema for a node in a block tree. */
+const blockNodeSchema = {
+  type: "object" as const,
+  properties: {
+    content: {
+      type: "string",
+      description: "Text for this block (one logical unit - one heading, paragraph, or list item)",
+    },
+    children: {
+      type: "array",
+      description: "Child blocks nested under this block",
+    },
+  },
+  required: ["content"],
+};
+
+/** Shared schema for a tag list. */
+const tagsSchema = {
+  type: "array" as const,
+  items: { type: "string" as const },
+  description:
+    "Tags to apply, by title (e.g. 'Person'), :db/ident, or uuid. " +
+    "Tags are how DB graphs classify nodes - they replace the file-graph 'type:: #person' convention.",
+};
+
+/** Shared schema for a property map. */
+const propertiesSchema = {
+  type: "object" as const,
+  description:
+    "Property values keyed by property title or :db/ident. Example: { Team: 'Platform' }. " +
+    "In DB graphs properties are structured fields, not 'key:: value' text.",
+  additionalProperties: { type: "string" as const },
+};
+
 export const pageTools: Tool[] = [
   {
     name: "search_logseq",
@@ -22,13 +56,13 @@ export const pageTools: Tool[] = [
   },
   {
     name: "get_page",
-    description: "Get a Logseq page by name, including its content as plain text",
+    description: "Get a Logseq page by name or uuid, including its content as plain text",
     inputSchema: {
       type: "object",
       properties: {
         pageName: {
           type: "string",
-          description: "Name of the page to retrieve",
+          description: "Name or uuid of the page to retrieve",
         },
       },
       required: ["pageName"],
@@ -37,17 +71,16 @@ export const pageTools: Tool[] = [
   {
     name: "get_pages",
     description:
-      "Get multiple Logseq pages in a single batch operation. " +
-      "More efficient than calling get_page multiple times. " +
-      "Returns existence status, content, and parsed properties for each page. " +
-      "Missing pages are returned with exists=false rather than throwing an error.",
+      "Get multiple pages in a single batch. More efficient than repeated get_page calls. " +
+      "Returns existence, content and properties for each. " +
+      "Missing pages come back with exists=false rather than erroring.",
     inputSchema: {
       type: "object",
       properties: {
         pageNames: {
           type: "array",
           items: { type: "string" },
-          description: "Array of page names to retrieve",
+          description: "Page names to retrieve",
         },
       },
       required: ["pageNames"],
@@ -56,10 +89,9 @@ export const pageTools: Tool[] = [
   {
     name: "get_page_with_context",
     description:
-      "Get a page with its full context including backlinks and forward links. " +
-      "Combines page content, properties, backlinks (pages linking TO this page), " +
-      "and forward links (pages this page links TO) in a single call. " +
-      "Useful for understanding a page's role and relationships in the graph.",
+      "Get a page along with its backlinks (pages linking TO it) and forward links " +
+      "(pages it links TO), plus its content and properties, in a single call. " +
+      "Useful for understanding a page's role in the graph.",
     inputSchema: {
       type: "object",
       properties: {
@@ -73,7 +105,9 @@ export const pageTools: Tool[] = [
   },
   {
     name: "list_pages",
-    description: "List all pages in the current Logseq graph",
+    description:
+      "List the graph's content pages. Excludes journals, tags, properties, " +
+      "Logseq's built-in schema pages, and anything in the recycle bin.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -82,11 +116,11 @@ export const pageTools: Tool[] = [
   {
     name: "create_page",
     description:
-      "Create a new page in Logseq with optional structured content. " +
-      "You can now create a page AND its blocks in a single call using the 'blocks' parameter. " +
-      "IMPORTANT: Logseq uses an outliner structure where each bullet point is a block. " +
-      "The 'content' parameter creates the FIRST block (typically properties). " +
-      "The 'blocks' parameter adds additional structured content with hierarchy.",
+      "Create a page, optionally with tags, properties and structured blocks in one call. " +
+      "Logseq is an outliner: every bullet is a block. 'content' creates a first block; " +
+      "'blocks' adds a hierarchy after it. " +
+      "Use 'tags' and 'properties' for metadata - DB graphs store those as structured fields, " +
+      "not as 'key:: value' text in the first block.",
     inputSchema: {
       type: "object",
       properties: {
@@ -97,32 +131,17 @@ export const pageTools: Tool[] = [
         content: {
           type: "string",
           description:
-            "Initial content for the FIRST block on the page. Typically page properties. " +
-            "IMPORTANT: If using 'alias::', it MUST be the first property listed. " +
-            "Example: 'alias:: AML\\ntype:: #Team\\nmanager:: [[John Doe]]'. " +
-            "Do not include markdown lists or multiple headings.",
+            "Text for an initial block on the page. One logical unit - " +
+            "no markdown lists or multiple headings.",
         },
+        tags: tagsSchema,
+        properties: propertiesSchema,
         blocks: {
           type: "array",
           description:
-            "Optional array of blocks to add after the initial content. " +
-            "Each block can have nested children. This eliminates the need to call create_blocks separately. " +
-            "Example: [{content: '## Overview', children: [{content: 'Description'}]}, {content: '## Links'}]",
-          items: {
-            type: "object",
-            properties: {
-              content: {
-                type: "string",
-                description:
-                  "Content for this block (one logical unit - one heading, paragraph, or list item)",
-              },
-              children: {
-                type: "array",
-                description: "Child blocks nested under this block",
-              },
-            },
-            required: ["content"],
-          },
+            "Blocks to add after the initial content, each optionally with nested children. " +
+            "Example: [{content: '## Overview', children: [{content: 'Description'}]}]",
+          items: blockNodeSchema,
         },
       },
       required: ["pageName"],
@@ -130,7 +149,9 @@ export const pageTools: Tool[] = [
   },
   {
     name: "delete_page",
-    description: "Delete a page from Logseq",
+    description:
+      "Delete a page. Logseq moves it to the recycle bin rather than erasing it, " +
+      "so it can be restored from the Logseq UI.",
     inputSchema: {
       type: "object",
       properties: {
@@ -145,32 +166,32 @@ export const pageTools: Tool[] = [
   {
     name: "create_block",
     description:
-      "Create a SINGLE block in Logseq. For multiple blocks, use create_blocks instead - it's more efficient. " +
-      "IMPORTANT: In Logseq, each block is a single bullet point in an outliner. " +
-      "A block should contain ONE logical unit of content. " +
-      "Do NOT put multiple markdown headings or unordered lists in a single block - they won't render correctly. " +
-      "Instead, create a heading block (e.g., '## Section Name') and then create child blocks under it using parentBlockUuid. " +
-      "For lists, each list item should be a separate child block.",
+      "Create a SINGLE block. For several blocks use create_blocks - it is more efficient. " +
+      "Each block is one bullet in an outliner and should hold ONE logical unit. " +
+      "Do NOT put multiple headings or a markdown list in one block; " +
+      "create a heading block then add children under it via parentBlockUuid.",
     inputSchema: {
       type: "object",
       properties: {
         content: {
           type: "string",
           description:
-            "Content of the block. Should be a single logical unit - one heading, one paragraph, or one list item. " +
-            "Do NOT include multiple headings or bullet point lists within a single block.",
+            "Text for the block - one heading, one paragraph, or one list item. " +
+            "Do NOT include multiple headings or bullet lists.",
         },
         pageName: {
           type: "string",
           description:
-            "Name of the page to append the block to as a top-level block (use this OR parentBlockUuid)",
+            "Page to append the block to as a top-level block (use this OR parentBlockUuid)",
         },
         parentBlockUuid: {
           type: "string",
           description:
-            "UUID of the parent block to nest under as a child (use this OR pageName). " +
-            "Use this to create hierarchical content - e.g., list items under a heading block.",
+            "Parent block to nest under as a child (use this OR pageName). " +
+            "Use for hierarchy - e.g. list items under a heading block.",
         },
+        tags: tagsSchema,
+        properties: propertiesSchema,
       },
       required: ["content"],
     },
@@ -178,9 +199,8 @@ export const pageTools: Tool[] = [
   {
     name: "update_block",
     description:
-      "Update an existing block's content. " +
-      "IMPORTANT: Same rules as create_block apply - content should be a single logical unit. " +
-      "Do NOT include multiple headings or unordered lists in the content.",
+      "Update a block's text and/or properties. At least one of 'content' or 'properties' " +
+      "must be given. Same content rules as create_block: one logical unit per block.",
     inputSchema: {
       type: "object",
       properties: {
@@ -190,16 +210,16 @@ export const pageTools: Tool[] = [
         },
         content: {
           type: "string",
-          description:
-            "New content for the block. Should be a single logical unit - one heading, one paragraph, or one list item.",
+          description: "New text for the block - one logical unit",
         },
+        properties: propertiesSchema,
       },
-      required: ["uuid", "content"],
+      required: ["uuid"],
     },
   },
   {
     name: "delete_block",
-    description: "Delete a block from Logseq",
+    description: "Delete a block and its children",
     inputSchema: {
       type: "object",
       properties: {
@@ -213,14 +233,20 @@ export const pageTools: Tool[] = [
   },
   {
     name: "query_logseq",
-    description: "Run a Datalog query against the Logseq database. Use this for advanced queries.",
+    description:
+      "Run a Datalog query against the Logseq database, for anything the other tools don't cover. " +
+      "DB graphs (Logseq 2.x) store block text in :block/title - :block/content and :block/marker " +
+      "no longer exist. Tasks are blocks tagged :logseq.class/Task with a " +
+      ":logseq.property/status reference. Query parameters (:in) are not supported over the " +
+      "HTTP bridge, so inline any values into the query text.",
     inputSchema: {
       type: "object",
       properties: {
         query: {
           type: "string",
           description:
-            "Datalog query string (e.g., '[:find (pull ?b [*]) :where [?b :block/marker \"TODO\"]]')",
+            "Datalog query. Example: '[:find (pull ?b [:block/uuid :block/title]) " +
+            ":where [?b :block/tags ?t] [?t :db/ident :logseq.class/Task]]'",
         },
       },
       required: ["query"],
@@ -237,9 +263,9 @@ export const pageTools: Tool[] = [
   {
     name: "get_graph_stats",
     description:
-      "Get statistics about the current Logseq graph including total pages, " +
-      "pages by type, orphan pages (no incoming links), and missing pages (referenced but don't exist). " +
-      "Useful for understanding graph health and finding areas that need attention.",
+      "Summarize the graph: total content pages, page counts per tag, journal count, " +
+      "task count, orphan pages (no incoming links) and empty referenced pages. " +
+      "Useful for a health overview.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -248,15 +274,16 @@ export const pageTools: Tool[] = [
   {
     name: "find_missing_pages",
     description:
-      "Find pages that are referenced via [[links]] but don't actually exist. " +
-      "Returns missing pages sorted by reference count, along with which pages reference them. " +
-      "Useful for identifying broken links and pages that should be created.",
+      "Find pages that are referenced but still empty - stubs someone meant to fill in. " +
+      "Note that DB graphs create a real page as soon as you write [[Something]], so there are " +
+      "no dangling references; an empty referenced page is the equivalent signal. " +
+      "Sorted by reference count.",
     inputSchema: {
       type: "object",
       properties: {
         minReferences: {
           type: "number",
-          description: "Minimum number of references to include a page (default: 1)",
+          description: "Minimum number of referencing pages to include one (default: 1)",
         },
       },
     },
@@ -264,27 +291,25 @@ export const pageTools: Tool[] = [
   {
     name: "find_pages_by_properties",
     description:
-      "Find pages by their properties. Can filter by specific property values " +
-      "and/or find pages that are missing certain properties. " +
-      "Useful for finding incomplete pages that need enrichment (e.g., person pages missing job-title).",
+      "Find pages by property values, and/or find pages missing certain properties. " +
+      "Useful for spotting incomplete pages (e.g. Person pages with no Job title).",
     inputSchema: {
       type: "object",
       properties: {
         properties: {
           type: "object",
           description:
-            "Properties to match (key-value pairs). Example: { type: '#person', team: '[[MLOps]]' }",
+            "Properties to match, keyed by property title. Example: { Team: 'Platform' }",
           additionalProperties: { type: "string" },
         },
         missingProperties: {
           type: "array",
           items: { type: "string" },
-          description:
-            "Properties that must be MISSING from the page. Example: ['job-title', 'email']",
+          description: "Properties that must be ABSENT. Example: ['Job title', 'Email']",
         },
         limit: {
           type: "number",
-          description: "Maximum number of results to return (default: 100)",
+          description: "Maximum number of results (default: 100)",
         },
       },
     },
@@ -292,23 +317,22 @@ export const pageTools: Tool[] = [
   {
     name: "find_orphan_pages",
     description:
-      "Find pages with no incoming links (orphan pages). " +
-      "These are pages that exist but are not referenced by any other page. " +
-      "Useful for finding outdated, forgotten, or disconnected content that may need cleanup or linking.",
+      "Find pages with no incoming links. These exist but nothing references them - " +
+      "often forgotten or disconnected content worth linking or cleaning up.",
     inputSchema: {
       type: "object",
       properties: {
-        type: {
+        tag: {
           type: "string",
-          description: "Filter by type property (e.g., '#person', '#Tool')",
+          description: "Only include pages carrying this tag (e.g. 'Person', 'Tool')",
         },
         includeJournals: {
           type: "boolean",
-          description: "Include journal pages in results (default: false)",
+          description: "Include journal pages (default: false)",
         },
         limit: {
           type: "number",
-          description: "Maximum number of results to return (default: 100)",
+          description: "Maximum number of results (default: 100)",
         },
       },
     },
@@ -316,11 +340,10 @@ export const pageTools: Tool[] = [
   {
     name: "update_page_properties",
     description:
-      "Update properties on an existing page without deleting and recreating it. " +
-      "Properties are stored in the first block of a page. " +
-      "By default, merges with existing properties (keeping ones not specified). " +
-      "Set merge=false to replace all properties. " +
-      "IMPORTANT: If 'alias' property exists, it will always remain first (Logseq requirement).",
+      "Set property values on an existing page. Properties in DB graphs are structured " +
+      "fields on the page entity, not 'key:: value' text in the first block, so values are " +
+      "merged into what the page already has. Pass an empty string to clear one. " +
+      "A property that doesn't exist yet is created.",
     inputSchema: {
       type: "object",
       properties: {
@@ -331,13 +354,8 @@ export const pageTools: Tool[] = [
         properties: {
           type: "object",
           description:
-            "Properties to set or update. Example: { team: '[[New Team]]', 'job-title': 'Senior Engineer' }",
+            "Properties to set, keyed by property title. Example: { Team: 'Platform', 'Job title': 'Senior Engineer' }",
           additionalProperties: { type: "string" },
-        },
-        merge: {
-          type: "boolean",
-          description:
-            "If true (default), merge with existing properties. If false, replace all properties.",
         },
       },
       required: ["pageName", "properties"],
@@ -346,37 +364,22 @@ export const pageTools: Tool[] = [
   {
     name: "create_blocks",
     description:
-      "Create multiple blocks at once with proper parent/child hierarchy. " +
-      "This is MORE EFFICIENT than calling create_block multiple times - use this for structured content. " +
-      "Each block in the array becomes a top-level block on the page, and each block can have nested children. " +
-      "IMPORTANT: Each block's content should still follow Logseq rules - " +
-      "one logical unit per block (one heading, one paragraph, one list item). " +
-      "Example structure: [{content: '## Section', children: [{content: 'Point 1'}, {content: 'Point 2'}]}]",
+      "Create multiple blocks at once with parent/child hierarchy. " +
+      "MORE EFFICIENT than repeated create_block calls - prefer it for structured content. " +
+      "Each array entry becomes a top-level block on the page and may have nested children. " +
+      "Each block's content should still be one logical unit. " +
+      "Example: [{content: '## Section', children: [{content: 'Point 1'}, {content: 'Point 2'}]}]",
     inputSchema: {
       type: "object",
       properties: {
         pageName: {
           type: "string",
-          description: "Name of the page to add blocks to (page must already exist)",
+          description: "Page to add blocks to (must already exist)",
         },
         blocks: {
           type: "array",
-          description: "Array of blocks to create. Each block can have nested children.",
-          items: {
-            type: "object",
-            properties: {
-              content: {
-                type: "string",
-                description:
-                  "Content for this block (one logical unit - one heading, paragraph, or list item)",
-              },
-              children: {
-                type: "array",
-                description: "Child blocks nested under this block",
-              },
-            },
-            required: ["content"],
-          },
+          description: "Blocks to create, each optionally with nested children",
+          items: blockNodeSchema,
         },
       },
       required: ["pageName", "blocks"],

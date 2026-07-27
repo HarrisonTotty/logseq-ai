@@ -48,3 +48,4 @@ export { z };
 export * from "./page-schemas.js";
 export * from "./task-schemas.js";
 export * from "./journal-schemas.js";
+export * from "./template-schemas.js";

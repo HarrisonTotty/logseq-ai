@@ -1,5 +1,5 @@
 /**
- * Core LogseqOperations class with base page and block operations.
+ * Core LogseqOperations class: pages, blocks, search and query for DB graphs.
  * @module
  */
 
@@ -7,6 +7,7 @@ import { LogseqClient } from "../logseq-client.js";
 import type {
   Page,
   Block,
+  PageData,
   SearchResult,
   CreateBlockOptions,
   UpdateBlockOptions,
@@ -31,38 +32,59 @@ import type {
   UpdatePagePropertiesResult,
   PageWithContext,
   BacklinkReference,
+  TaskStatus,
+  TaskPriority,
 } from "../types.js";
 import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "../errors.js";
+import { IdentResolver, TASK_CLASS_IDENT } from "../db-idents.js";
+import { escapeQueryString, assertUuid, truncate } from "./helpers.js";
 
 /**
- * High-level operations for Logseq.
- *
- * This class provides a simplified interface for common Logseq operations,
- * with automatic error handling that throws typed exceptions instead of
- * returning error responses.
+ * Where-clauses shared by page queries.
  *
  * @remarks
- * Use this class instead of {@link LogseqClient} for most operations.
- * It provides better error messages and a more ergonomic API.
+ * `:logseq.class/Page` is the tag Logseq puts on ordinary content pages, which
+ * excludes journals, tags and properties. Deleted pages keep their entity but
+ * gain `:logseq.property/deleted-at` (they sit in the recycle bin), so they
+ * must be filtered out explicitly - a raw `[?p :block/name]` query still
+ * returns them.
+ *
+ * @internal
+ */
+const USER_PAGE_CLAUSES = `
+       [?p :block/tags ?page-class]
+       [?page-class :db/ident :logseq.class/Page]
+       (not [?p :logseq.property/deleted-at _])
+       (not [?p :logseq.property/built-in? true])`;
+
+/** Excludes recycled blocks from a block query bound to `?b`. @internal */
+const LIVE_BLOCK_CLAUSE = `(not [?b :logseq.property/deleted-at _])`;
+
+/**
+ * Excludes blocks that are themselves recycled *or* sit on a recycled page.
+ *
+ * @remarks
+ * Deleting a page recycles the page entity but leaves its blocks alone, so a
+ * block-only filter still surfaces content from deleted pages.
+ *
+ * @internal
+ */
+const liveBlockOn = (pageVar: string): string =>
+  `${LIVE_BLOCK_CLAUSE}
+       (not [${pageVar} :logseq.property/deleted-at _])`;
+
+/**
+ * High-level operations against a Logseq 2.x DB graph.
+ *
+ * Wraps {@link LogseqClient} with typed errors and a friendlier surface.
  *
  * @example
  * ```typescript
- * import { LogseqClient, LogseqOperations } from "@logseq-ai/core";
- *
  * const client = new LogseqClient();
  * const ops = new LogseqOperations(client);
  *
- * // Search for pages
  * const results = await ops.search("meeting");
- *
- * // Get page content as text
  * const content = await ops.getPageContent("My Notes");
- *
- * // Create a new block
- * const block = await ops.createBlock({
- *   pageName: "My Notes",
- *   content: "New idea!"
- * });
  * ```
  *
  * @throws {LogseqApiError} When an API call fails
@@ -73,13 +95,18 @@ import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "../e
 export class LogseqOperations {
   protected client: LogseqClient;
 
-  /**
-   * Creates a new LogseqOperations instance.
-   *
-   * @param client - The LogseqClient to use for API calls
-   */
+  /** Resolves status/priority idents to the numeric ids property writes need. */
+  protected idents: IdentResolver;
+
+  /** Cached title -> `:db/ident` map for the graph's properties. */
+  private propertyIdentCache: Map<string, string> | null = null;
+
+  /** Cached result of the DB-graph check. */
+  private isDbGraph: boolean | null = null;
+
   constructor(client: LogseqClient) {
     this.client = client;
+    this.idents = new IdentResolver((q) => this.query(q));
   }
 
   /**
@@ -92,9 +119,6 @@ export class LogseqOperations {
   ): asserts result is ApiResponse<T> & { success: true } {
     if (!result.success) {
       const details = result.errorDetails;
-      if (details?.type === "api" && details.method) {
-        throw LogseqApiError.fromMethodError(details.method, result.error ?? "Unknown error");
-      }
       throw new LogseqApiError(
         `${operation} failed: ${result.error}`,
         details?.method ?? "unknown",
@@ -104,17 +128,40 @@ export class LogseqOperations {
   }
 
   /**
-   * Searches for pages and blocks matching a query.
+   * Verifies the open graph is a DB graph, once per instance.
+   *
+   * @throws {LogseqValidationError} If a file graph is open
+   *
+   * @remarks
+   * File graphs use the Logseq 1.x schema (`:block/content`, `:block/marker`),
+   * which none of these operations understand. Failing loudly beats returning
+   * silently empty results.
+   */
+  protected async ensureDbGraph(): Promise<void> {
+    if (this.isDbGraph === true) return;
+
+    const result = await this.client.checkCurrentIsDbGraph();
+    this.throwOnError(result, "Check graph type");
+
+    if (result.data !== true) {
+      throw new LogseqValidationError(
+        "This tool requires a Logseq 2.x DB graph, but the open graph is a file graph. " +
+          "File graphs use the older :block/content and :block/marker schema, which is not supported."
+      );
+    }
+
+    this.isDbGraph = true;
+  }
+
+  // ===========================================================================
+  // Search & query
+  // ===========================================================================
+
+  /**
+   * Full-text search across pages and blocks.
    *
    * @param query - Search query string
-   * @returns Array of search results
-   * @throws {LogseqApiError} If the search fails
-   *
-   * @example
-   * ```typescript
-   * const results = await ops.search("project ideas");
-   * results.forEach(r => console.log(r.page));
-   * ```
+   * @returns Matching pages and blocks, with highlight markers stripped
    */
   async search(query: string): Promise<SearchResult[]> {
     const result = await this.client.search(query);
@@ -123,43 +170,171 @@ export class LogseqOperations {
   }
 
   /**
-   * Retrieves a page with its block tree.
+   * Executes a Datalog query.
    *
-   * @param pageName - Name of the page to retrieve
-   * @returns Page data with blocks, or null if not found
-   * @throws {LogseqApiError} If the API call fails
-   */
-  async getPage(pageName: string): Promise<{ page: Page; blocks: Block[] } | null> {
-    const pageResult = await this.client.getPage(pageName);
-    this.throwOnError(pageResult, `Get page "${pageName}"`);
-
-    if (!pageResult.data) {
-      return null;
-    }
-
-    const blocksResult = await this.client.getPageBlocksTree(pageName);
-    this.throwOnError(blocksResult, `Get blocks for page "${pageName}"`);
-
-    return {
-      page: pageResult.data,
-      blocks: blocksResult.data ?? [],
-    };
-  }
-
-  /**
-   * Retrieves page content as formatted plain text.
-   *
-   * @param pageName - Name of the page
-   * @returns Page content as indented text, or null if page not found
-   * @throws {LogseqApiError} If the API call fails
-   *
-   * @remarks
-   * Blocks are formatted as a bulleted list with indentation for nested blocks.
+   * @param queryString - Datalog query
+   * @returns Result rows
    *
    * @example
    * ```typescript
-   * const content = await ops.getPageContent("Meeting Notes");
-   * // Returns:
+   * const tasks = await ops.query(`
+   *   [:find (pull ?b [:block/uuid :block/title])
+   *    :where [?b :block/tags ?t] [?t :db/ident :logseq.class/Task]]
+   * `);
+   * ```
+   */
+  async query(queryString: string): Promise<QueryResult> {
+    const result = await this.client.query(queryString);
+    this.throwOnError(result, "Execute query");
+    return result.data ?? [];
+  }
+
+  /**
+   * Gets information about the currently open graph.
+   */
+  async getCurrentGraph(): Promise<{ name: string; path: string } | null> {
+    const result = await this.client.getCurrentGraph();
+    this.throwOnError(result, "Get current graph");
+    return result.data ?? null;
+  }
+
+  // ===========================================================================
+  // Property helpers
+  // ===========================================================================
+
+  /**
+   * Loads the graph's property titles and idents.
+   * @internal
+   */
+  protected async getPropertyIdents(): Promise<Map<string, string>> {
+    if (this.propertyIdentCache) return this.propertyIdentCache;
+
+    const rows = await this.query(`
+      [:find ?ident ?title
+       :where
+       [?p :block/tags ?c]
+       [?c :db/ident :logseq.class/Property]
+       [?p :db/ident ?ident]
+       [?p :block/title ?title]]
+    `);
+
+    const map = new Map<string, string>();
+    for (const row of rows) {
+      const ident = String(row[0]);
+      const title = String(row[1]);
+      // Index by title (case-insensitively) and by ident so callers may use either.
+      map.set(title.toLowerCase(), ident);
+      map.set(ident.toLowerCase(), ident);
+      map.set(ident.replace(/^:/, "").toLowerCase(), ident);
+    }
+
+    this.propertyIdentCache = map;
+    return map;
+  }
+
+  /**
+   * Resolves a property title or ident to a `:db/ident`.
+   *
+   * @param nameOrIdent - Property title (e.g. `"Status"`) or ident
+   * @returns The matching ident, or undefined if the property doesn't exist
+   */
+  async resolvePropertyIdent(nameOrIdent: string): Promise<string | undefined> {
+    const map = await this.getPropertyIdents();
+    return (
+      map.get(nameOrIdent.toLowerCase().replace(/^:/, "")) ?? map.get(nameOrIdent.toLowerCase())
+    );
+  }
+
+  /** Drops cached property lookups. Call after creating a property. */
+  protected invalidatePropertyCache(): void {
+    this.propertyIdentCache = null;
+  }
+
+  /**
+   * Resolves a task status to the numeric entity id property writes require.
+   *
+   * @remarks
+   * Status is a ref-valued closed-value property. Writing it with the ident
+   * string or the value's uuid is accepted by the API but stores nothing, so
+   * the numeric `:db/id` has to be looked up first.
+   */
+  async resolveStatusId(status: TaskStatus): Promise<number> {
+    return this.idents.resolveStatus(status);
+  }
+
+  /**
+   * Resolves a task priority to the numeric entity id property writes require.
+   *
+   * @see {@link resolveStatusId} for why the numeric id is necessary.
+   */
+  async resolvePriorityId(priority: TaskPriority): Promise<number> {
+    return this.idents.resolvePriority(priority);
+  }
+
+  /**
+   * Sets a single property value on a block or page.
+   *
+   * @param uuid - Target entity
+   * @param ident - Property `:db/ident`, with or without the leading colon
+   * @param value - Value to store; ref-valued properties need a numeric id
+   */
+  async setBlockProperty(uuid: string, ident: string, value: unknown): Promise<void> {
+    const result = await this.client.upsertBlockProperty(uuid, ident.replace(/^:/, ""), value);
+    this.throwOnError(result, `Set property "${ident}"`);
+  }
+
+  /**
+   * Removes a property from a block or page.
+   */
+  async removeBlockProperty(uuid: string, ident: string): Promise<void> {
+    const result = await this.client.removeBlockProperty(uuid, ident.replace(/^:/, ""));
+    this.throwOnError(result, `Remove property "${ident}"`);
+  }
+
+  /**
+   * Applies a tag (class) to a block or page.
+   *
+   * @param uuid - Target entity
+   * @param tag - Class ident, uuid, or title
+   */
+  async addTag(uuid: string, tag: string): Promise<void> {
+    const result = await this.client.addBlockTag(uuid, tag);
+    this.throwOnError(result, `Add tag "${tag}"`);
+  }
+
+  /**
+   * Removes a tag (class) from a block or page.
+   */
+  async removeTag(uuid: string, tag: string): Promise<void> {
+    const result = await this.client.removeBlockTag(uuid, tag);
+    this.throwOnError(result, `Remove tag "${tag}"`);
+  }
+
+  // ===========================================================================
+  // Pages
+  // ===========================================================================
+
+  /**
+   * Retrieves a page with its block tree.
+   *
+   * @param pageName - Page title or uuid
+   * @returns Page and blocks, or null if the page doesn't exist
+   */
+  async getPage(pageName: string): Promise<PageData | null> {
+    const result = await this.client.getPageData(pageName);
+    this.throwOnError(result, `Get page "${pageName}"`);
+    return result.data ?? null;
+  }
+
+  /**
+   * Retrieves page content as indented plain text.
+   *
+   * @param pageName - Page title or uuid
+   * @returns Indented bullet list, or null if the page doesn't exist
+   *
+   * @example
+   * ```typescript
+   * await ops.getPageContent("Meeting Notes");
    * // - First block
    * // - Second block
    * //   - Nested block
@@ -167,26 +342,23 @@ export class LogseqOperations {
    */
   async getPageContent(pageName: string): Promise<string | null> {
     const pageData = await this.getPage(pageName);
-    if (!pageData) {
-      return null;
-    }
-
-    return this.blocksToText(pageData.blocks);
+    return pageData ? this.blocksToText(pageData.blocks) : null;
   }
 
   /**
-   * Convert blocks tree to plain text
+   * Renders a block tree as an indented bullet list.
    */
   blocksToText(blocks: Block[], indent = 0): string {
     const lines: string[] = [];
     const prefix = "  ".repeat(indent);
 
     for (const block of blocks) {
-      if (block.content) {
-        lines.push(`${prefix}- ${block.content}`);
+      if (block.title) {
+        lines.push(`${prefix}- ${block.title}`);
       }
       if (block.children && block.children.length > 0) {
-        lines.push(this.blocksToText(block.children, indent + 1));
+        const nested = this.blocksToText(block.children, indent + 1);
+        if (nested) lines.push(nested);
       }
     }
 
@@ -194,79 +366,38 @@ export class LogseqOperations {
   }
 
   /**
-   * Parse properties from the first block's content.
-   * Properties are in format "key:: value" on separate lines.
-   */
-  protected parsePropertiesFromContent(content: string): Record<string, unknown> {
-    const properties: Record<string, unknown> = {};
-    const lines = content.split("\n");
-
-    for (const line of lines) {
-      const match = line.match(/^([a-zA-Z_-]+)::\s*(.*)$/);
-      if (match && match[1] && match[2] !== undefined) {
-        properties[match[1]] = match[2].trim();
-      }
-    }
-
-    return properties;
-  }
-
-  /**
-   * Retrieves multiple pages in a single batch operation.
+   * Retrieves several pages in one batch.
    *
-   * This is more efficient than calling {@link getPage} multiple times
-   * when you need to check several pages at once.
-   *
-   * @param pageNames - Array of page names to retrieve
-   * @returns Batch result with page data and existence flags
-   * @throws {LogseqApiError} If the API calls fail (not for missing pages)
+   * @param pageNames - Page titles to fetch
+   * @returns Per-page content and existence flags
    *
    * @remarks
-   * Missing pages are returned with `exists: false` rather than throwing.
-   * Properties are parsed from the first block if it contains `key:: value` lines.
+   * Missing pages come back with `exists: false` rather than throwing.
    *
    * @example
    * ```typescript
    * const result = await ops.getPages(["Milvus", "MLflow", "NonExistent"]);
    * console.log(`Found ${result.found}, missing ${result.missing}`);
-   * result.pages.forEach(p => {
-   *   if (p.exists) {
-   *     console.log(`${p.name}: ${p.properties?.type}`);
-   *   }
-   * });
    * ```
    */
   async getPages(pageNames: string[]): Promise<GetPagesResult> {
-    // Fetch all pages in parallel
     const results = await Promise.all(
       pageNames.map(async (name): Promise<GetPagesResultItem> => {
         try {
           const pageData = await this.getPage(name);
-
           if (!pageData) {
             return { name, exists: false };
           }
 
-          const content = this.blocksToText(pageData.blocks);
-
-          // Parse properties from first block if it exists
-          let properties: Record<string, unknown> | undefined;
-          const firstBlock = pageData.blocks[0];
-          if (firstBlock && firstBlock.content) {
-            const parsed = this.parsePropertiesFromContent(firstBlock.content);
-            if (Object.keys(parsed).length > 0) {
-              properties = parsed;
-            }
-          }
+          const properties = await this.readPageProperties(pageData.page.uuid);
 
           return {
             name,
             exists: true,
-            content,
-            properties,
+            content: this.blocksToText(pageData.blocks),
+            properties: Object.keys(properties).length > 0 ? properties : undefined,
           };
         } catch {
-          // If there's an error fetching, treat as not found
           return { name, exists: false };
         }
       })
@@ -274,648 +405,69 @@ export class LogseqOperations {
 
     const found = results.filter((r) => r.exists).length;
 
-    return {
-      pages: results,
-      found,
-      missing: results.length - found,
-    };
+    return { pages: results, found, missing: results.length - found };
   }
 
   /**
-   * Lists all pages in the current graph.
+   * Reads a page's property values keyed by property title.
+   * @internal
+   */
+  protected async readPageProperties(pageUuid: string): Promise<Record<string, string>> {
+    const result = await this.client.getPageProperties(pageUuid);
+    if (!result.success || !result.data) return {};
+
+    const properties: Record<string, string> = {};
+    for (const [key, value] of Object.entries(result.data)) {
+      // Logseq reports the page's own class under :block/tags; that's not a
+      // user-facing property.
+      if (key === ":block/tags") continue;
+      properties[key] = formatPropertyValue(value);
+    }
+    return properties;
+  }
+
+  /**
+   * Lists the graph's user content pages.
    *
-   * @returns Array of all pages
-   * @throws {LogseqApiError} If the API call fails
+   * @returns Page titles and uuids, alphabetically
    *
    * @remarks
-   * This can be slow on large graphs. Consider using {@link search} instead.
+   * Excludes journals, tags, properties, Logseq's built-in schema pages, and
+   * anything sitting in the recycle bin.
    */
-  async listPages(): Promise<Page[]> {
-    const result = await this.client.getAllPages();
-    this.throwOnError(result, "List pages");
-    return result.data ?? [];
+  async listPages(): Promise<Array<{ name: string; uuid: string }>> {
+    await this.ensureDbGraph();
+
+    const rows = await this.query(`
+      [:find ?title ?uuid
+       :where
+       [?p :block/title ?title]
+       [?p :block/uuid ?uuid]
+       ${USER_PAGE_CLAUSES}]
+    `);
+
+    return rows
+      .map((row) => ({ name: String(row[0]), uuid: String(row[1]) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
   /**
-   * Gets statistics about the current graph.
+   * Creates a page, optionally with initial content, tags and blocks.
    *
-   * Provides an overview of graph health including page counts by type,
-   * orphan pages (no incoming links), and missing pages (referenced but don't exist).
-   *
-   * @returns Graph statistics
-   * @throws {LogseqApiError} If the queries fail
+   * @param pageNameOrOptions - Page title, or a full options object
+   * @param content - Initial block text (when passing a title)
+   * @param properties - Property values (when passing a title)
    *
    * @example
    * ```typescript
-   * const stats = await ops.getGraphStats();
-   * console.log(`Total: ${stats.totalPages}, Orphans: ${stats.orphanPages}`);
-   * console.log(`Types: ${JSON.stringify(stats.pagesByType)}`);
-   * ```
-   */
-  async getGraphStats(): Promise<GraphStats> {
-    // Get all pages
-    const allPages = await this.listPages();
-    const totalPages = allPages.length;
-    const journalPages = allPages.filter((p) => p.journal).length;
-
-    // Count pages by type using Datalog query
-    // Find all pages with a type property
-    const typeQuery = `
-      [:find ?type (count ?p)
-       :where
-       [?p :block/name]
-       [?p :block/file]
-       [?b :block/page ?p]
-       [?b :block/properties ?props]
-       [(get ?props :type) ?type]
-       [(some? ?type)]]
-    `;
-
-    const pagesByType: Record<string, number> = {};
-    try {
-      const typeResults = await this.query(typeQuery);
-      for (const row of typeResults) {
-        if (Array.isArray(row) && row.length >= 2) {
-          const typeValue = String(row[0]);
-          const count = Number(row[1]);
-          if (typeValue && !isNaN(count)) {
-            pagesByType[typeValue] = count;
-          }
-        }
-      }
-    } catch {
-      // Query might fail if no pages have type property - that's ok
-    }
-
-    // Find orphan pages (pages with no incoming references)
-    // A page is orphan if no other block references it
-    const orphanQuery = `
-      [:find (count ?p)
-       :where
-       [?p :block/name ?name]
-       [?p :block/file]
-       (not [?p :block/journal?])
-       (not [?b :block/refs ?p]
-            [?b :block/page ?other]
-            [(not= ?other ?p)])]
-    `;
-
-    let orphanPages = 0;
-    try {
-      const orphanResults = await this.query(orphanQuery);
-      if (orphanResults.length > 0 && Array.isArray(orphanResults[0])) {
-        orphanPages = Number(orphanResults[0][0]) || 0;
-      }
-    } catch {
-      // Query might fail - that's ok
-    }
-
-    // Find missing pages (referenced but don't exist)
-    const missingQuery = `
-      [:find (count ?p)
-       :where
-       [?b :block/refs ?p]
-       [?p :block/name]
-       (not [?p :block/file])]
-    `;
-
-    let missingPages = 0;
-    try {
-      const missingResults = await this.query(missingQuery);
-      if (missingResults.length > 0 && Array.isArray(missingResults[0])) {
-        missingPages = Number(missingResults[0][0]) || 0;
-      }
-    } catch {
-      // Query might fail - that's ok
-    }
-
-    return {
-      totalPages,
-      pagesByType,
-      orphanPages,
-      missingPages,
-      journalPages,
-    };
-  }
-
-  /**
-   * Finds pages that are referenced but don't exist.
+   * const page = await ops.createPage("New Project", "Kickoff notes");
    *
-   * Useful for identifying broken links and pages that should be created.
-   *
-   * @param minReferences - Minimum number of references to include (default: 1)
-   * @returns List of missing pages with reference counts and referencing pages
-   * @throws {LogseqApiError} If the query fails
-   *
-   * @example
-   * ```typescript
-   * // Find all missing pages referenced 3+ times
-   * const result = await ops.findMissingPages(3);
-   * result.missingPages.forEach(p => {
-   *   console.log(`${p.name}: ${p.referenceCount} refs from ${p.referencedBy.join(", ")}`);
-   * });
-   * ```
-   */
-  async findMissingPages(minReferences = 1): Promise<FindMissingPagesResult> {
-    // Query to find all references to pages that don't have a file (don't exist)
-    // Returns: [missing-page-name, referencing-block-id, referencing-page-name]
-    const query = `
-      [:find ?name ?ref-page-name
-       :where
-       [?b :block/refs ?p]
-       [?p :block/name ?name]
-       (not [?p :block/file])
-       [?b :block/page ?ref-page]
-       [?ref-page :block/name ?ref-page-name]]
-    `;
-
-    const results = await this.query(query);
-
-    // Group by missing page name
-    const pageMap = new Map<string, Set<string>>();
-
-    for (const row of results) {
-      if (Array.isArray(row) && row.length >= 2) {
-        const missingName = String(row[0]);
-        const referencingPage = String(row[1]);
-
-        if (!pageMap.has(missingName)) {
-          pageMap.set(missingName, new Set());
-        }
-        pageMap.get(missingName)!.add(referencingPage);
-      }
-    }
-
-    // Convert to array and filter by minReferences
-    const missingPages: MissingPage[] = [];
-
-    for (const [name, referencingPages] of pageMap) {
-      const referenceCount = referencingPages.size;
-      if (referenceCount >= minReferences) {
-        missingPages.push({
-          name,
-          referenceCount,
-          referencedBy: Array.from(referencingPages).sort(),
-        });
-      }
-    }
-
-    // Sort by reference count descending
-    missingPages.sort((a, b) => b.referenceCount - a.referenceCount);
-
-    return {
-      missingPages,
-      total: missingPages.length,
-    };
-  }
-
-  /**
-   * Finds pages by their properties.
-   *
-   * Can filter by specific property values and/or find pages missing certain properties.
-   * Useful for finding incomplete pages that need enrichment.
-   *
-   * @param options - Search options including properties to match and missing properties
-   * @returns List of matching pages with their properties
-   * @throws {LogseqApiError} If the query fails
-   *
-   * @example
-   * ```typescript
-   * // Find all person pages missing job-title
-   * const result = await ops.findPagesByProperties({
-   *   properties: { type: "#person" },
-   *   missingProperties: ["job-title", "email"]
-   * });
-   * ```
-   */
-  async findPagesByProperties(
-    options: FindPagesByPropertiesOptions = {}
-  ): Promise<FindPagesByPropertiesResult> {
-    const { properties = {}, missingProperties = [], limit = 100 } = options;
-
-    // Build query based on required properties
-    // If we have properties to match, query for those
-    // Otherwise, get all pages with any properties
-    const propertyEntries = Object.entries(properties);
-
-    let query: string;
-    if (propertyEntries.length > 0) {
-      // Query for pages with specific property value
-      const firstEntry = propertyEntries[0]!;
-      const firstKey = firstEntry[0];
-      const firstValue = firstEntry[1];
-      query = `
-        [:find ?page-name ?props
-         :where
-         [?p :block/name ?page-name]
-         [?p :block/file]
-         [?b :block/page ?p]
-         [?b :block/properties ?props]
-         [(get ?props :${firstKey}) ?v]
-         [(= ?v "${firstValue}")]]
-      `;
-    } else {
-      // Get all pages with properties
-      query = `
-        [:find ?page-name ?props
-         :where
-         [?p :block/name ?page-name]
-         [?p :block/file]
-         [?b :block/page ?p]
-         [?b :block/properties ?props]
-         [(not-empty ?props)]]
-      `;
-    }
-
-    const results = await this.query(query);
-
-    // Process results and filter
-    const pageMap = new Map<string, Record<string, string>>();
-
-    for (const row of results) {
-      if (Array.isArray(row) && row.length >= 2) {
-        const pageName = String(row[0]);
-        const props = row[1] as Record<string, unknown>;
-
-        // Convert properties to string values
-        const stringProps: Record<string, string> = {};
-        for (const [key, value] of Object.entries(props)) {
-          if (value !== null && value !== undefined) {
-            stringProps[key] = String(value);
-          }
-        }
-
-        // Merge properties if page already seen (multiple blocks with properties)
-        if (pageMap.has(pageName)) {
-          Object.assign(pageMap.get(pageName)!, stringProps);
-        } else {
-          pageMap.set(pageName, stringProps);
-        }
-      }
-    }
-
-    // Filter by all required properties and missing properties
-    const matchingPages: PageWithProperties[] = [];
-
-    for (const [name, props] of pageMap) {
-      // Check all required properties match
-      let allMatch = true;
-      for (const [key, value] of propertyEntries) {
-        if (props[key] !== value) {
-          allMatch = false;
-          break;
-        }
-      }
-
-      if (!allMatch) continue;
-
-      // Check for missing properties
-      if (missingProperties.length > 0) {
-        const hasMissing = missingProperties.some((prop) => !props[prop]);
-        if (!hasMissing) continue;
-      }
-
-      matchingPages.push({ name, properties: props });
-
-      if (matchingPages.length >= limit) break;
-    }
-
-    // Sort alphabetically by name
-    matchingPages.sort((a, b) => a.name.localeCompare(b.name));
-
-    return {
-      pages: matchingPages,
-      total: matchingPages.length,
-    };
-  }
-
-  /**
-   * Finds pages with no incoming links (orphan pages).
-   *
-   * Orphan pages are pages that exist but are not referenced by any other page.
-   * These may be outdated, forgotten, or need to be linked from somewhere.
-   *
-   * @param options - Search options including type filter and journal inclusion
-   * @returns List of orphan pages
-   * @throws {LogseqApiError} If the query fails
-   *
-   * @example
-   * ```typescript
-   * // Find all orphan person pages
-   * const result = await ops.findOrphanPages({ type: "#person" });
-   * result.orphanPages.forEach(p => console.log(p.name));
-   * ```
-   */
-  async findOrphanPages(options: FindOrphanPagesOptions = {}): Promise<FindOrphanPagesResult> {
-    const { type, includeJournals = false, limit = 100 } = options;
-
-    // Query for pages with no incoming references from other pages
-    // A page is orphan if no block from another page references it
-    const query = `
-      [:find ?page-name ?journal
-       :where
-       [?p :block/name ?page-name]
-       [?p :block/file]
-       [(get ?p :block/journal? false) ?journal]
-       (not-join [?p]
-         [?b :block/refs ?p]
-         [?b :block/page ?other-page]
-         [(not= ?other-page ?p)])]
-    `;
-
-    const results = await this.query(query);
-
-    // Also get type properties for filtering
-    const typeQuery = `
-      [:find ?page-name ?type
-       :where
-       [?p :block/name ?page-name]
-       [?p :block/file]
-       [?b :block/page ?p]
-       [?b :block/properties ?props]
-       [(get ?props :type) ?type]]
-    `;
-
-    const typeMap = new Map<string, string>();
-    try {
-      const typeResults = await this.query(typeQuery);
-      for (const row of typeResults) {
-        if (Array.isArray(row) && row.length >= 2) {
-          typeMap.set(String(row[0]), String(row[1]));
-        }
-      }
-    } catch {
-      // Type query might fail - that's ok
-    }
-
-    // Process results
-    const orphanPages: OrphanPage[] = [];
-
-    for (const row of results) {
-      if (Array.isArray(row) && row.length >= 2) {
-        const name = String(row[0]);
-        const isJournal = Boolean(row[1]);
-
-        // Skip journals unless explicitly included
-        if (isJournal && !includeJournals) continue;
-
-        const pageType = typeMap.get(name);
-
-        // Filter by type if specified
-        if (type && pageType !== type) continue;
-
-        orphanPages.push({
-          name,
-          type: pageType,
-          isJournal,
-        });
-
-        if (orphanPages.length >= limit) break;
-      }
-    }
-
-    // Sort alphabetically
-    orphanPages.sort((a, b) => a.name.localeCompare(b.name));
-
-    return {
-      orphanPages,
-      total: orphanPages.length,
-    };
-  }
-
-  /**
-   * Updates properties on an existing page.
-   *
-   * Properties are stored in the first block of a page. This method finds that block,
-   * parses existing properties, and updates them according to the merge option.
-   *
-   * @param options - Update options including page name, properties, and merge flag
-   * @returns Result with updated properties
-   * @throws {LogseqNotFoundError} If the page doesn't exist
-   * @throws {LogseqApiError} If the update fails
-   *
-   * @remarks
-   * - If `alias::` is present, it will always be kept as the first property
-   * - When merge=true (default), new properties are added/updated while keeping existing ones
-   * - When merge=false, all existing properties are replaced
-   *
-   * @example
-   * ```typescript
-   * // Update team and job-title, keeping other properties
-   * await ops.updatePageProperties({
-   *   pageName: "John Doe",
-   *   properties: { team: "[[New Team]]", "job-title": "Senior Engineer" }
-   * });
-   *
-   * // Replace all properties
-   * await ops.updatePageProperties({
-   *   pageName: "John Doe",
-   *   properties: { type: "#person", team: "[[New Team]]" },
-   *   merge: false
-   * });
-   * ```
-   */
-  async updatePageProperties(
-    options: UpdatePagePropertiesOptions
-  ): Promise<UpdatePagePropertiesResult> {
-    const { pageName, properties, merge = true } = options;
-
-    // Get the page and its blocks
-    const pageData = await this.getPage(pageName);
-    if (!pageData) {
-      throw new LogseqNotFoundError("page", pageName);
-    }
-
-    // Find the first block (properties block)
-    const firstBlock = pageData.blocks[0];
-    if (!firstBlock) {
-      throw new LogseqApiError(`Page "${pageName}" has no blocks`, "updatePageProperties");
-    }
-
-    // Parse existing properties from the first block
-    const existingProps = this.parsePropertiesFromContent(firstBlock.content);
-
-    // Determine final properties
-    let finalProps: Record<string, string>;
-    if (merge) {
-      // Merge: keep existing, update/add new
-      finalProps = { ...existingProps } as Record<string, string>;
-      for (const [key, value] of Object.entries(properties)) {
-        finalProps[key] = value;
-      }
-    } else {
-      // Replace: use only new properties
-      finalProps = { ...properties };
-    }
-
-    // Build new content, ensuring alias is first if present
-    const propLines: string[] = [];
-
-    // Handle alias first if it exists
-    if (finalProps["alias"]) {
-      propLines.push(`alias:: ${finalProps["alias"]}`);
-    }
-
-    // Add remaining properties in sorted order for consistency
-    const sortedKeys = Object.keys(finalProps)
-      .filter((k) => k !== "alias")
-      .sort();
-
-    for (const key of sortedKeys) {
-      propLines.push(`${key}:: ${finalProps[key]}`);
-    }
-
-    const newContent = propLines.join("\n");
-
-    // Update the block
-    await this.updateBlock({ uuid: firstBlock.uuid, content: newContent });
-
-    // Count changes
-    let changed = 0;
-    for (const [key, value] of Object.entries(properties)) {
-      if (existingProps[key] !== value) {
-        changed++;
-      }
-    }
-
-    return {
-      pageName,
-      properties: finalProps,
-      changed,
-    };
-  }
-
-  /**
-   * Gets a page with its full context including backlinks and forward links.
-   *
-   * Combines page content, properties, backlinks (pages linking TO this page),
-   * and forward links (pages this page links TO) in a single call.
-   *
-   * @param pageName - Name of the page to retrieve
-   * @returns Page with context, or null if page doesn't exist
-   * @throws {LogseqApiError} If the queries fail
-   *
-   * @example
-   * ```typescript
-   * const context = await ops.getPageWithContext("MLOps");
-   * if (context) {
-   *   console.log(`Backlinks: ${context.backlinks.length}`);
-   *   console.log(`Forward links: ${context.forwardLinks.join(", ")}`);
-   * }
-   * ```
-   */
-  async getPageWithContext(pageName: string): Promise<PageWithContext | null> {
-    // Get the page and its content
-    const pageData = await this.getPage(pageName);
-    if (!pageData) {
-      return null;
-    }
-
-    const content = this.blocksToText(pageData.blocks);
-
-    // Parse properties from first block
-    const firstBlock = pageData.blocks[0];
-    const properties = firstBlock
-      ? (this.parsePropertiesFromContent(firstBlock.content) as Record<string, string>)
-      : {};
-
-    // Get backlinks (pages that reference this page)
-    const pageNameLower = pageName.toLowerCase();
-    const backlinkQuery = `
-      [:find ?ref-page-name ?block-content ?block-uuid
-       :where
-       [?p :block/name "${pageNameLower}"]
-       [?b :block/refs ?p]
-       [?b :block/content ?block-content]
-       [?b :block/uuid ?block-uuid]
-       [?b :block/page ?ref-page]
-       [?ref-page :block/name ?ref-page-name]
-       [(not= ?ref-page-name "${pageNameLower}")]]
-    `;
-
-    const backlinks: BacklinkReference[] = [];
-    try {
-      const backlinkResults = await this.client.query(backlinkQuery);
-      if (backlinkResults.data) {
-        for (const row of backlinkResults.data) {
-          if (Array.isArray(row) && row.length >= 3) {
-            backlinks.push({
-              pageName: String(row[0]),
-              blockContent: String(row[1]),
-              blockUuid: String(row[2]),
-            });
-          }
-        }
-      }
-    } catch {
-      // Backlink query might fail - that's ok
-    }
-
-    // Get forward links (pages this page references)
-    const forwardLinkQuery = `
-      [:find ?linked-page-name
-       :where
-       [?p :block/name "${pageNameLower}"]
-       [?b :block/page ?p]
-       [?b :block/refs ?linked]
-       [?linked :block/name ?linked-page-name]
-       [(not= ?linked-page-name "${pageNameLower}")]]
-    `;
-
-    const forwardLinks: string[] = [];
-    try {
-      const forwardResults = await this.client.query(forwardLinkQuery);
-      if (forwardResults.data) {
-        const linkSet = new Set<string>();
-        for (const row of forwardResults.data) {
-          if (Array.isArray(row) && row.length >= 1) {
-            linkSet.add(String(row[0]));
-          }
-        }
-        forwardLinks.push(...Array.from(linkSet).sort());
-      }
-    } catch {
-      // Forward link query might fail - that's ok
-    }
-
-    // Sort backlinks by page name
-    backlinks.sort((a, b) => a.pageName.localeCompare(b.pageName));
-
-    return {
-      page: {
-        name: pageName,
-        content,
-        properties,
-      },
-      backlinks,
-      forwardLinks,
-    };
-  }
-
-  /**
-   * Creates a new page with optional initial content and blocks.
-   *
-   * @param pageNameOrOptions - Page name (string) or full options object
-   * @param content - Optional initial content for the first block (when using string pageName)
-   * @param properties - Optional page properties (when using string pageName)
-   * @returns The created page (simple) or CreatePageResult (with blocks)
-   * @throws {LogseqApiError} If page creation fails
-   *
-   * @example
-   * ```typescript
-   * // Simple usage (backward compatible)
-   * const page = await ops.createPage("New Project", "Initial notes here");
-   *
-   * // With blocks (new)
    * const result = await ops.createPage({
    *   pageName: "New Tool",
-   *   content: "type:: #Tool\nowner:: [[MLOps]]",
-   *   blocks: [
-   *     { content: "## Overview", children: [{ content: "Description" }] },
-   *     { content: "## Links" }
-   *   ]
+   *   tags: ["Tool"],
+   *   properties: { Owner: "MLOps" },
+   *   blocks: [{ content: "## Overview", children: [{ content: "Description" }] }],
    * });
-   * console.log(`Created ${result.blocksCreated} blocks`);
    * ```
    */
   async createPage(
@@ -923,59 +475,75 @@ export class LogseqOperations {
     content?: string,
     properties?: Record<string, unknown>
   ): Promise<Page | CreatePageResult> {
-    // Normalize arguments
+    await this.ensureDbGraph();
+
     const options: CreatePageOptions =
       typeof pageNameOrOptions === "string"
         ? { pageName: pageNameOrOptions, content, properties }
         : pageNameOrOptions;
 
-    // Always set createFirstBlock to false - we'll add content manually if needed
-    // This avoids creating an extra blank block
-    const result = await this.client.createPage(options.pageName, options.properties, {
+    const result = await this.client.createPage(options.pageName, undefined, {
       createFirstBlock: false,
+      redirect: false,
     });
-
     this.throwOnError(result, `Create page "${options.pageName}"`);
 
     if (!result.data) {
       throw new LogseqApiError(
-        `Failed to create page "${options.pageName}": No data returned`,
+        `Failed to create page "${options.pageName}": Logseq returned no page`,
         "logseq.Editor.createPage"
       );
     }
 
+    const page = result.data;
+
+    for (const tag of options.tags ?? []) {
+      const tagResult = await this.client.addBlockTag(page.uuid, tag);
+      this.throwOnError(tagResult, `Tag page "${options.pageName}" with "${tag}"`);
+    }
+
+    if (options.properties && Object.keys(options.properties).length > 0) {
+      await this.applyProperties(page.uuid, options.properties);
+    }
+
     let blocksCreated = 0;
 
-    // Add initial content if provided
+    // Address the page by uuid from here on: a title can resolve to an older
+    // page of the same name sitting in the recycle bin.
     if (options.content) {
-      await this.client.appendBlockToPage(options.pageName, options.content);
+      const appended = await this.client.appendBlockInPage(page.uuid, options.content);
+      this.throwOnError(appended, `Add content to page "${options.pageName}"`);
       blocksCreated++;
     }
 
-    // If no blocks provided, return simple Page (backward compatible)
     if (!options.blocks || options.blocks.length === 0) {
-      return result.data;
+      return page;
     }
 
-    // Create additional blocks
-    const blocksResult = await this.createBlocks(options.pageName, options.blocks);
+    const blocksResult = await this.createBlocks(page.uuid, options.blocks);
     blocksCreated += blocksResult.created;
 
-    return {
-      page: result.data,
-      blocksCreated,
-      rootBlocks: blocksResult.rootBlocks,
-    };
+    return { page, blocksCreated, rootBlocks: blocksResult.rootBlocks };
   }
 
   /**
-   * Deletes a page by name.
+   * Creates (or returns) the journal page for a date.
    *
-   * @param pageName - Name of the page to delete
-   * @throws {LogseqApiError} If deletion fails
+   * @param isoDate - Date in `YYYY-MM-DD` form
+   * @returns The journal page, or null if Logseq declined to create it
+   */
+  async createJournalPage(isoDate: string): Promise<Page | null> {
+    const result = await this.client.createJournalPage(isoDate);
+    this.throwOnError(result, `Create journal page for ${isoDate}`);
+    return result.data ?? null;
+  }
+
+  /**
+   * Deletes a page.
    *
    * @remarks
-   * This permanently deletes the page and all its blocks.
+   * Logseq moves the page to the recycle bin rather than erasing it. It stops
+   * appearing in queries and search, and can be restored from the Logseq UI.
    */
   async deletePage(pageName: string): Promise<void> {
     const result = await this.client.deletePage(pageName);
@@ -983,31 +551,412 @@ export class LogseqOperations {
   }
 
   /**
-   * Creates a new block.
+   * Sets property values on a page.
    *
-   * @param options - Block creation options
-   * @param options.content - Block content (supports Markdown)
-   * @param options.pageName - Page to append the block to (mutually exclusive with parentBlockUuid)
-   * @param options.parentBlockUuid - Parent block UUID for nesting (mutually exclusive with pageName)
-   * @param options.properties - Optional block properties
-   * @param options.before - Insert before sibling (only with parentBlockUuid)
-   * @returns The created block
-   * @throws {LogseqValidationError} If neither pageName nor parentBlockUuid is provided
-   * @throws {LogseqApiError} If block creation fails
+   * @returns The page's properties after the update
+   * @throws {LogseqNotFoundError} If the page doesn't exist
+   *
+   * @remarks
+   * Properties in DB graphs are first-class entities, not `key:: value` text in
+   * the first block. Values are merged into whatever the page already has;
+   * pass an empty string to clear one.
+   *
+   * A property that does not exist yet is created. Logseq only lets an API
+   * caller create properties inside its own namespace, so new properties land
+   * under `:plugin.property._test_plugin/`. Pre-creating the property in the
+   * Logseq UI gives it a cleaner ident.
    *
    * @example
    * ```typescript
-   * // Append to page
-   * const block = await ops.createBlock({
-   *   pageName: "My Notes",
-   *   content: "New thought"
+   * await ops.updatePageProperties({
+   *   pageName: "John Doe",
+   *   properties: { Team: "Platform", "Job title": "Senior Engineer" },
    * });
+   * ```
+   */
+  async updatePageProperties(
+    options: UpdatePagePropertiesOptions
+  ): Promise<UpdatePagePropertiesResult> {
+    await this.ensureDbGraph();
+
+    const { pageName, properties } = options;
+
+    const pageData = await this.getPage(pageName);
+    if (!pageData) {
+      throw new LogseqNotFoundError("page", pageName);
+    }
+
+    const before = await this.readPageProperties(pageData.page.uuid);
+    await this.applyProperties(pageData.page.uuid, properties);
+    const after = await this.readPageProperties(pageData.page.uuid);
+
+    let changed = 0;
+    for (const [key, value] of Object.entries(properties)) {
+      if (before[key] !== value) changed++;
+    }
+
+    return { pageName, properties: after, changed };
+  }
+
+  /**
+   * Writes property values onto a block or page entity.
+   * @internal
+   */
+  protected async applyProperties(
+    uuid: string,
+    properties: Record<string, unknown>
+  ): Promise<void> {
+    for (const [key, value] of Object.entries(properties)) {
+      let ident = await this.resolvePropertyIdent(key);
+
+      if (!ident) {
+        const created = await this.client.call<{ ident?: string }>("logseq.Editor.upsertProperty", [
+          key,
+          {},
+          {},
+        ]);
+        this.throwOnError(created, `Create property "${key}"`);
+        ident = created.data?.ident;
+        this.invalidatePropertyCache();
+      }
+
+      if (!ident) {
+        throw new LogseqApiError(
+          `Could not resolve or create property "${key}"`,
+          "logseq.Editor.upsertProperty"
+        );
+      }
+
+      const set = await this.client.upsertBlockProperty(uuid, ident.replace(/^:/, ""), value);
+      this.throwOnError(set, `Set property "${key}"`);
+    }
+  }
+
+  /**
+   * Gets a page together with its backlinks and forward links.
    *
-   * // Nest under existing block
-   * const nested = await ops.createBlock({
-   *   parentBlockUuid: block.uuid,
-   *   content: "Sub-item"
+   * @returns Page context, or null if the page doesn't exist
+   *
+   * @example
+   * ```typescript
+   * const context = await ops.getPageWithContext("MLOps");
+   * console.log(context?.backlinks.length, context?.forwardLinks);
+   * ```
+   */
+  async getPageWithContext(pageName: string): Promise<PageWithContext | null> {
+    await this.ensureDbGraph();
+
+    const pageData = await this.getPage(pageName);
+    if (!pageData) return null;
+
+    const title = pageData.page.title;
+    const escaped = escapeQueryString(title);
+    const uuid = assertUuid(pageData.page.uuid);
+
+    const backlinkRows = await this.query(`
+      [:find ?ref-page-title ?block-title ?block-uuid
+       :where
+       [?p :block/uuid #uuid "${uuid}"]
+       [?b :block/refs ?p]
+       [?b :block/title ?block-title]
+       [?b :block/uuid ?block-uuid]
+       [?b :block/page ?ref-page]
+       [?ref-page :block/title ?ref-page-title]
+       ${liveBlockOn("?ref-page")}
+       [(not= ?ref-page-title "${escaped}")]]
+    `);
+
+    const backlinks: BacklinkReference[] = backlinkRows.map((row) => ({
+      pageName: String(row[0]),
+      blockContent: String(row[1]),
+      blockUuid: String(row[2]),
+    }));
+    backlinks.sort((a, b) => a.pageName.localeCompare(b.pageName));
+
+    const forwardRows = await this.query(`
+      [:find ?linked-title
+       :where
+       [?p :block/uuid #uuid "${uuid}"]
+       [?b :block/page ?p]
+       [?b :block/refs ?linked]
+       [?linked :block/title ?linked-title]
+       ${LIVE_BLOCK_CLAUSE}
+       [(not= ?linked-title "${escaped}")]]
+    `);
+
+    const forwardLinks = [...new Set(forwardRows.map((row) => String(row[0])))].sort();
+
+    return {
+      page: {
+        name: title,
+        content: this.blocksToText(pageData.blocks),
+        properties: await this.readPageProperties(pageData.page.uuid),
+      },
+      backlinks,
+      forwardLinks,
+    };
+  }
+
+  // ===========================================================================
+  // Graph analysis
+  // ===========================================================================
+
+  /**
+   * Summarizes the graph: page counts, tags, orphans, empty pages and tasks.
+   */
+  async getGraphStats(): Promise<GraphStats> {
+    await this.ensureDbGraph();
+
+    const [pageRows, journalRows, tagRows, taskRows] = await Promise.all([
+      this.query(`[:find (count ?p) :where [?p :block/name] ${USER_PAGE_CLAUSES}]`),
+      this.query(`
+        [:find (count ?p)
+         :where
+         [?p :block/tags ?c]
+         [?c :db/ident :logseq.class/Journal]
+         (not [?p :logseq.property/deleted-at _])]
+      `),
+      this.query(`
+        [:find ?tag-title (count ?p)
+         :where
+         [?p :block/tags ?tag]
+         [?tag :block/title ?tag-title]
+         (not [?tag :db/ident :logseq.class/Page])
+         ${USER_PAGE_CLAUSES}]
+      `),
+      this.query(`
+        [:find (count ?b)
+         :where
+         [?b :block/tags ?c]
+         [?c :db/ident ${TASK_CLASS_IDENT}]
+         [?b :block/page ?task-page]
+         ${liveBlockOn("?task-page")}]
+      `),
+    ]);
+
+    const pagesByTag: Record<string, number> = {};
+    for (const row of tagRows) {
+      pagesByTag[String(row[0])] = Number(row[1]);
+    }
+
+    const [orphans, missing] = await Promise.all([
+      this.findOrphanPages({ limit: Number.MAX_SAFE_INTEGER }),
+      this.findMissingPages(),
+    ]);
+
+    return {
+      totalPages: Number(pageRows[0]?.[0] ?? 0),
+      pagesByTag,
+      orphanPages: orphans.total,
+      missingPages: missing.total,
+      journalPages: Number(journalRows[0]?.[0] ?? 0),
+      tasks: Number(taskRows[0]?.[0] ?? 0),
+    };
+  }
+
+  /**
+   * Finds referenced pages that have no content.
+   *
+   * @param minReferences - Only report pages referenced at least this often
+   *
+   * @remarks
+   * DB graphs create a real page entity as soon as you write `[[Something]]`,
+   * so there is no such thing as a dangling reference. The useful analogue is a
+   * page that is referenced but still empty - a stub someone meant to fill in.
+   *
+   * @example
+   * ```typescript
+   * const result = await ops.findMissingPages(3);
+   * result.missingPages.forEach((p) =>
+   *   console.log(`${p.name}: ${p.referenceCount} refs`)
+   * );
+   * ```
+   */
+  async findMissingPages(minReferences = 1): Promise<FindMissingPagesResult> {
+    await this.ensureDbGraph();
+
+    const rows = await this.query(`
+      [:find ?title ?ref-page-title
+       :where
+       [?b :block/refs ?p]
+       [?p :block/title ?title]
+       ${USER_PAGE_CLAUSES}
+       (not [?child :block/page ?p])
+       [?b :block/page ?ref-page]
+       [?ref-page :block/title ?ref-page-title]
+       ${liveBlockOn("?ref-page")}
+       [(not= ?ref-page-title ?title)]]
+    `);
+
+    const pageMap = new Map<string, Set<string>>();
+    for (const row of rows) {
+      const name = String(row[0]);
+      const referencedBy = String(row[1]);
+      if (!pageMap.has(name)) pageMap.set(name, new Set());
+      pageMap.get(name)!.add(referencedBy);
+    }
+
+    const missingPages: MissingPage[] = [];
+    for (const [name, referencedBy] of pageMap) {
+      if (referencedBy.size >= minReferences) {
+        missingPages.push({
+          name,
+          referenceCount: referencedBy.size,
+          referencedBy: [...referencedBy].sort(),
+        });
+      }
+    }
+
+    missingPages.sort((a, b) => b.referenceCount - a.referenceCount);
+
+    return { missingPages, total: missingPages.length };
+  }
+
+  /**
+   * Finds pages by their property values.
+   *
+   * @param options - Properties to match, properties that must be absent, limit
+   *
+   * @example
+   * ```typescript
+   * // Person pages that still need a job title
+   * const result = await ops.findPagesByProperties({
+   *   properties: { Type: "Person" },
+   *   missingProperties: ["Job title"],
    * });
+   * ```
+   */
+  async findPagesByProperties(
+    options: FindPagesByPropertiesOptions = {}
+  ): Promise<FindPagesByPropertiesResult> {
+    await this.ensureDbGraph();
+
+    const { properties = {}, missingProperties = [], limit = 100 } = options;
+
+    const rows = await this.query(`
+      [:find ?title ?uuid
+       :where
+       [?p :block/title ?title]
+       [?p :block/uuid ?uuid]
+       ${USER_PAGE_CLAUSES}]
+    `);
+
+    const matching: PageWithProperties[] = [];
+
+    for (const row of rows) {
+      if (matching.length >= limit) break;
+
+      const name = String(row[0]);
+      const props = await this.readPageProperties(String(row[1]));
+
+      const matchesAll = Object.entries(properties).every(([key, value]) =>
+        valuesMatch(lookupProperty(props, key), value)
+      );
+      if (!matchesAll) continue;
+
+      if (missingProperties.length > 0) {
+        const hasMissing = missingProperties.some((prop) => !lookupProperty(props, prop));
+        if (!hasMissing) continue;
+      }
+
+      matching.push({ name, properties: props });
+    }
+
+    matching.sort((a, b) => a.name.localeCompare(b.name));
+
+    return { pages: matching, total: matching.length };
+  }
+
+  /**
+   * Finds pages with no incoming references.
+   *
+   * @param options - Tag filter, journal inclusion, result limit
+   *
+   * @example
+   * ```typescript
+   * const result = await ops.findOrphanPages({ tag: "Person" });
+   * ```
+   */
+  async findOrphanPages(options: FindOrphanPagesOptions = {}): Promise<FindOrphanPagesResult> {
+    await this.ensureDbGraph();
+
+    const { tag, includeJournals = false, limit = 100 } = options;
+
+    const rows = await this.query(`
+      [:find ?title ?uuid
+       :where
+       [?p :block/title ?title]
+       [?p :block/uuid ?uuid]
+       ${USER_PAGE_CLAUSES}
+       (not-join [?p]
+         [?b :block/refs ?p]
+         [?b :block/page ?other]
+         [(not= ?other ?p)])]
+    `);
+
+    const journalTitles = includeJournals
+      ? new Set<string>()
+      : new Set(
+          (
+            await this.query(`
+              [:find ?title
+               :where
+               [?p :block/tags ?c]
+               [?c :db/ident :logseq.class/Journal]
+               [?p :block/title ?title]]
+            `)
+          ).map((row) => String(row[0]))
+        );
+
+    const tagRows = await this.query(`
+      [:find ?page-title ?tag-title
+       :where
+       [?p :block/tags ?tag]
+       [?tag :block/title ?tag-title]
+       (not [?tag :db/ident :logseq.class/Page])
+       [?p :block/title ?page-title]]
+    `);
+
+    const tagsByPage = new Map<string, string[]>();
+    for (const row of tagRows) {
+      const page = String(row[0]);
+      if (!tagsByPage.has(page)) tagsByPage.set(page, []);
+      tagsByPage.get(page)!.push(String(row[1]));
+    }
+
+    const orphanPages: OrphanPage[] = [];
+
+    for (const row of rows) {
+      if (orphanPages.length >= limit) break;
+
+      const name = String(row[0]);
+      const isJournal = journalTitles.has(name);
+      if (isJournal && !includeJournals) continue;
+
+      const tags = tagsByPage.get(name);
+      if (tag && !(tags ?? []).some((t) => t.toLowerCase() === tag.toLowerCase())) continue;
+
+      orphanPages.push({ name, tags, isJournal });
+    }
+
+    orphanPages.sort((a, b) => a.name.localeCompare(b.name));
+
+    return { orphanPages, total: orphanPages.length };
+  }
+
+  // ===========================================================================
+  // Blocks
+  // ===========================================================================
+
+  /**
+   * Creates a block on a page or under a parent block.
+   *
+   * @throws {LogseqValidationError} If neither pageName nor parentBlockUuid is given
+   *
+   * @example
+   * ```typescript
+   * const block = await ops.createBlock({ pageName: "My Notes", content: "New thought" });
+   * await ops.createBlock({ parentBlockUuid: block.uuid, content: "Sub-item" });
    * ```
    */
   async createBlock(options: CreateBlockOptions): Promise<Block> {
@@ -1018,43 +967,70 @@ export class LogseqOperations {
       );
     }
 
-    let result;
-
-    if (options.pageName) {
-      // Append to page
-      result = await this.client.appendBlockToPage(
-        options.pageName,
-        options.content,
-        options.properties ? { properties: options.properties } : undefined
-      );
-    } else {
-      // Insert as child of block
-      const insertOptions: {
-        before?: boolean;
-        sibling?: boolean;
-        properties?: Record<string, unknown>;
-      } = {
-        sibling: false,
-      };
-      if (options.before !== undefined) {
-        insertOptions.before = options.before;
-      }
-      if (options.properties !== undefined) {
-        insertOptions.properties = options.properties;
-      }
-      result = await this.client.insertBlock(
-        options.parentBlockUuid!,
-        options.content,
-        insertOptions
-      );
-    }
+    const result = options.pageName
+      ? await this.client.appendBlockInPage(options.pageName, options.content)
+      : await this.client.insertBlock(options.parentBlockUuid!, options.content, {
+          sibling: false,
+          ...(options.before !== undefined ? { before: options.before } : {}),
+        });
 
     this.throwOnError(result, "Create block");
 
     if (!result.data) {
+      throw new LogseqApiError("Failed to create block: Logseq returned no block", "createBlock");
+    }
+
+    const block = result.data;
+
+    for (const tag of options.tags ?? []) {
+      const tagResult = await this.client.addBlockTag(block.uuid, tag);
+      this.throwOnError(tagResult, `Tag block with "${tag}"`);
+    }
+
+    if (options.properties && Object.keys(options.properties).length > 0) {
+      await this.applyProperties(block.uuid, options.properties);
+    }
+
+    return block;
+  }
+
+  /**
+   * Updates a block's text and/or properties.
+   *
+   * @throws {LogseqValidationError} If neither content nor properties is given
+   * @throws {LogseqNotFoundError} If the block doesn't exist
+   */
+  async updateBlock(options: UpdateBlockOptions): Promise<void> {
+    if (options.content === undefined && !options.properties) {
+      throw new LogseqValidationError(
+        "Either content or properties must be provided",
+        "content | properties"
+      );
+    }
+
+    if (options.content !== undefined) {
+      const result = await this.client.updateBlock(options.uuid, options.content);
+      this.throwOnError(result, `Update block "${options.uuid}"`);
+    }
+
+    if (options.properties && Object.keys(options.properties).length > 0) {
+      await this.applyProperties(options.uuid, options.properties);
+    }
+  }
+
+  /**
+   * Prepends a block to the top of a page.
+   *
+   * @throws {LogseqApiError} If the block could not be created
+   */
+  async prependBlock(pageName: string, content: string): Promise<Block> {
+    const result = await this.client.prependBlockInPage(pageName, content);
+    this.throwOnError(result, `Prepend block to "${pageName}"`);
+
+    if (!result.data) {
       throw new LogseqApiError(
-        "Failed to create block: No data returned",
-        "logseq.Editor.insertBlock"
+        `Failed to prepend block to "${pageName}": Logseq returned no block`,
+        "logseq.Editor.prependBlockInPage"
       );
     }
 
@@ -1062,65 +1038,32 @@ export class LogseqOperations {
   }
 
   /**
-   * Updates an existing block.
+   * Inserts a tree of blocks beneath an existing block.
    *
-   * @param options - Update options
-   * @param options.uuid - UUID of the block to update
-   * @param options.content - New content (if omitted, preserves existing content)
-   * @param options.properties - Properties to update
-   * @throws {LogseqValidationError} If neither content nor properties is provided
-   * @throws {LogseqNotFoundError} If the block doesn't exist
-   * @throws {LogseqApiError} If the update fails
+   * @param parentUuid - Block the tree is nested under
+   * @param nodes - Block tree to create
+   * @returns Every created block, flattened
    */
-  async updateBlock(options: UpdateBlockOptions): Promise<void> {
-    if (!options.content && !options.properties) {
-      throw new LogseqValidationError(
-        "Either content or properties must be provided",
-        "content | properties"
-      );
-    }
+  async insertBlockTree(parentUuid: string, nodes: BlockNode[]): Promise<Block[]> {
+    if (nodes.length === 0) return [];
 
-    // Get current block if we need to preserve content
-    let content = options.content;
-    if (!content) {
-      const blockResult = await this.client.getBlock(options.uuid);
-      this.throwOnError(blockResult, `Get block "${options.uuid}"`);
-
-      if (!blockResult.data) {
-        throw new LogseqNotFoundError("block", options.uuid);
-      }
-      content = blockResult.data.content;
-    }
-
-    const result = await this.client.updateBlock(
-      options.uuid,
-      content,
-      options.properties ? { properties: options.properties } : undefined
-    );
-
-    this.throwOnError(result, `Update block "${options.uuid}"`);
+    const result = await this.client.insertBatchBlock(parentUuid, nodes, { sibling: false });
+    this.throwOnError(result, `Insert blocks under "${parentUuid}"`);
+    return result.data ?? [];
   }
 
   /**
-   * Deletes a block by UUID.
-   *
-   * @param uuid - UUID of the block to delete
-   * @throws {LogseqApiError} If deletion fails
-   *
-   * @remarks
-   * This also deletes all child blocks.
+   * Deletes a block and its children.
    */
   async deleteBlock(uuid: string): Promise<void> {
-    const result = await this.client.deleteBlock(uuid);
+    const result = await this.client.removeBlock(uuid);
     this.throwOnError(result, `Delete block "${uuid}"`);
   }
 
   /**
-   * Retrieves a block by UUID.
+   * Retrieves a block by uuid.
    *
-   * @param uuid - UUID of the block
-   * @returns The block, or null if not found
-   * @throws {LogseqApiError} If the API call fails
+   * @returns The block, or null if it doesn't exist
    */
   async getBlock(uuid: string): Promise<Block | null> {
     const result = await this.client.getBlock(uuid);
@@ -1129,127 +1072,123 @@ export class LogseqOperations {
   }
 
   /**
-   * Executes a Datalog query.
-   *
-   * @param queryString - Datalog query string
-   * @returns Query results as nested arrays
-   * @throws {LogseqApiError} If the query fails
-   *
-   * @example
-   * ```typescript
-   * // Find all TODO items
-   * const todos = await ops.query(`
-   *   [:find (pull ?b [*])
-   *    :where [?b :block/marker "TODO"]]
-   * `);
-   * ```
-   *
-   * @see https://docs.logseq.com/#/page/advanced%20queries
-   */
-  async query(queryString: string): Promise<QueryResult> {
-    const result = await this.client.query(queryString);
-    this.throwOnError(result, "Execute query");
-    return result.data ?? [];
-  }
-
-  /**
-   * Gets information about the currently open graph.
-   *
-   * @returns Graph name and path, or null if no graph is open
-   * @throws {LogseqApiError} If the API call fails
-   */
-  async getCurrentGraph(): Promise<{ name: string; path: string } | null> {
-    const result = await this.client.getCurrentGraph();
-    this.throwOnError(result, "Get current graph");
-    return result.data ?? null;
-  }
-
-  /**
-   * Creates multiple blocks with hierarchy in a single operation.
-   *
-   * This is more efficient than calling {@link createBlock} multiple times
-   * when creating structured content like documentation pages.
+   * Creates a tree of blocks on a page in a single call.
    *
    * @param pageName - Target page (must already exist)
-   * @param blocks - Tree of blocks to create
-   * @returns Summary of created blocks
+   * @param blocks - Block tree to create
    * @throws {LogseqNotFoundError} If the page doesn't exist
-   * @throws {LogseqApiError} If block creation fails
    *
    * @remarks
-   * Each block's content should be one logical unit (one heading, one paragraph,
-   * one list item). Do NOT include multiple headings or markdown lists within
-   * a single block's content - they won't render correctly in Logseq.
+   * Each block's content should be one logical unit (one heading, one
+   * paragraph, one list item). Packing a whole Markdown list into one block
+   * will not render as separate blocks in Logseq.
    *
    * @example
    * ```typescript
-   * const result = await ops.createBlocks("My Page", [
-   *   {
-   *     content: "## Section 1",
-   *     children: [
-   *       { content: "First point" },
-   *       { content: "Second point" },
-   *     ]
-   *   },
-   *   {
-   *     content: "## Section 2",
-   *     children: [
-   *       { content: "Another point" },
-   *     ]
-   *   }
+   * await ops.createBlocks("My Page", [
+   *   { content: "## Section 1", children: [{ content: "First point" }] },
+   *   { content: "## Section 2" },
    * ]);
-   * console.log(`Created ${result.created} blocks`);
    * ```
    */
   async createBlocks(pageName: string, blocks: BlockNode[]): Promise<CreateBlocksResult> {
-    // Verify page exists
-    const pageResult = await this.client.getPage(pageName);
-    this.throwOnError(pageResult, `Get page "${pageName}"`);
+    if (blocks.length === 0) {
+      return { created: 0, rootBlocks: [] };
+    }
 
-    if (!pageResult.data) {
+    const pageData = await this.getPage(pageName);
+    if (!pageData) {
       throw new LogseqNotFoundError("page", pageName);
     }
 
-    const rootBlocks: CreateBlocksResult["rootBlocks"] = [];
-    let created = 0;
+    const countNodes = (nodes: BlockNode[]): number =>
+      nodes.reduce((sum, node) => sum + 1 + countNodes(node.children ?? []), 0);
 
-    // Recursively create blocks
-    const createBlockTree = async (nodes: BlockNode[], parentBlockUuid?: string): Promise<void> => {
-      for (const node of nodes) {
-        let block: Block;
+    // insertBatchBlock needs an existing block to anchor against, so the first
+    // root block is created directly and the rest are batched after it.
+    const [first, ...rest] = blocks;
+    if (!first) {
+      return { created: 0, rootBlocks: [] };
+    }
 
-        if (parentBlockUuid) {
-          // Create as child of parent block
-          block = await this.createBlock({
-            parentBlockUuid,
-            content: node.content,
-          });
-        } else {
-          // Create as top-level block on page
-          block = await this.createBlock({
-            pageName,
-            content: node.content,
-          });
+    const anchor = await this.createBlock({ pageName, content: first.content });
 
-          // Track root blocks for the result
-          rootBlocks.push({
-            uuid: block.uuid,
-            content:
-              node.content.length > 50 ? node.content.substring(0, 50) + "..." : node.content,
-          });
-        }
+    const rootBlocks: CreateBlocksResult["rootBlocks"] = [
+      { uuid: anchor.uuid, content: truncate(first.content) },
+    ];
+    let created = 1;
 
-        created++;
+    const firstChildren = first.children ?? [];
+    if (firstChildren.length > 0) {
+      const childResult = await this.client.insertBatchBlock(anchor.uuid, firstChildren, {
+        sibling: false,
+      });
+      this.throwOnError(childResult, `Create child blocks on "${pageName}"`);
+      created += countNodes(firstChildren);
+    }
 
-        // Recursively create children
-        if (node.children && node.children.length > 0) {
-          await createBlockTree(node.children, block.uuid);
-        }
+    if (rest.length > 0) {
+      const batchResult = await this.client.insertBatchBlock(anchor.uuid, rest, { sibling: true });
+      this.throwOnError(batchResult, `Create blocks on "${pageName}"`);
+
+      created += countNodes(rest);
+
+      // insertBatchBlock returns every created block flattened; the roots are
+      // the ones whose text matches the requested root nodes, in order.
+      const returned = batchResult.data ?? [];
+      for (const node of rest) {
+        const match = returned.find(
+          (b) => b.title === node.content || node.content.endsWith(b.title)
+        );
+        rootBlocks.push({
+          uuid: match?.uuid ?? "",
+          content: truncate(node.content),
+        });
       }
-    };
-
-    await createBlockTree(blocks);
+    }
 
     return { created, rootBlocks };
   }
+}
+
+/**
+ * Renders a raw property value as a display string.
+ *
+ * @remarks
+ * DB property values may be scalars, entity refs (`{title}`), or arrays of
+ * either, depending on the property's type and cardinality.
+ *
+ * @internal
+ */
+function formatPropertyValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (Array.isArray(value)) return value.map(formatPropertyValue).filter(Boolean).join(", ");
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const label = record["title"] ?? record["block/title"] ?? record["name"] ?? record["ident"];
+    return label === undefined ? JSON.stringify(value) : String(label);
+  }
+  return String(value);
+}
+
+/**
+ * Looks a property up by title, case-insensitively.
+ * @internal
+ */
+function lookupProperty(properties: Record<string, string>, key: string): string | undefined {
+  if (properties[key] !== undefined) return properties[key];
+  const lowered = key.toLowerCase();
+  for (const [name, value] of Object.entries(properties)) {
+    if (name.toLowerCase() === lowered) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Compares a property value against a filter, case-insensitively.
+ * @internal
+ */
+function valuesMatch(actual: string | undefined, expected: string): boolean {
+  if (actual === undefined) return false;
+  return actual.toLowerCase() === expected.toLowerCase();
 }

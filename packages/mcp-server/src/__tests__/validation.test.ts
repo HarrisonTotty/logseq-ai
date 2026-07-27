@@ -122,13 +122,18 @@ describe("Task Schemas", () => {
       expect(() => getTasksSchema.parse({})).not.toThrow();
     });
 
-    it("accepts valid markers", () => {
-      const result = getTasksSchema.parse({ markers: ["TODO", "DOING"] });
-      expect(result.markers).toEqual(["TODO", "DOING"]);
+    it("accepts native 2.x statuses", () => {
+      const result = getTasksSchema.parse({ statuses: ["Todo", "In Review"] });
+      expect(result.statuses).toEqual(["Todo", "In Review"]);
     });
 
-    it("rejects invalid markers", () => {
-      expect(() => getTasksSchema.parse({ markers: ["INVALID"] })).toThrow();
+    it("normalizes legacy file-graph markers", () => {
+      const result = getTasksSchema.parse({ statuses: ["TODO", "DOING"] });
+      expect(result.statuses).toEqual(["Todo", "Doing"]);
+    });
+
+    it("rejects unknown statuses", () => {
+      expect(() => getTasksSchema.parse({ statuses: ["INVALID"] })).toThrow();
     });
   });
 
@@ -147,7 +152,8 @@ describe("Task Schemas", () => {
       });
       expect(result.pageName).toBe("Test");
       expect(result.content).toBe("My task");
-      expect(result.priority).toBe("A");
+      // Legacy [#A] folds onto the DB graph's named priority.
+      expect(result.priority).toBe("High");
     });
 
     it("validates date format", () => {
@@ -174,28 +180,30 @@ describe("Task Schemas", () => {
   });
 
   describe("markTaskSchema", () => {
-    it("requires uuid and marker", () => {
+    it("requires uuid and status", () => {
       expect(() => markTaskSchema.parse({})).toThrow();
       expect(() => markTaskSchema.parse({ uuid: "123" })).toThrow();
     });
 
-    it("validates marker enum", () => {
-      expect(() => markTaskSchema.parse({ uuid: "123", marker: "INVALID" })).toThrow();
+    it("validates the status vocabulary", () => {
+      expect(() => markTaskSchema.parse({ uuid: "123", status: "INVALID" })).toThrow();
 
-      const result = markTaskSchema.parse({ uuid: "123", marker: "DONE" });
-      expect(result.marker).toBe("DONE");
+      expect(markTaskSchema.parse({ uuid: "123", status: "Done" }).status).toBe("Done");
+      // Legacy marker spellings still resolve.
+      expect(markTaskSchema.parse({ uuid: "123", status: "DONE" }).status).toBe("Done");
+      expect(markTaskSchema.parse({ uuid: "123", status: "in-review" }).status).toBe("In Review");
     });
   });
 
   describe("markTasksSchema", () => {
     it("requires non-empty uuids array", () => {
-      expect(() => markTasksSchema.parse({ uuids: [], marker: "DONE" })).toThrow();
+      expect(() => markTasksSchema.parse({ uuids: [], status: "Done" })).toThrow();
     });
 
     it("accepts valid batch", () => {
       const result = markTasksSchema.parse({
         uuids: ["uuid1", "uuid2"],
-        marker: "DONE",
+        status: "Done",
       });
       expect(result.uuids).toHaveLength(2);
     });
@@ -209,7 +217,7 @@ describe("Task Schemas", () => {
 
     it("accepts valid priority", () => {
       const result = setTaskPrioritySchema.parse({ uuid: "123", priority: "B" });
-      expect(result.priority).toBe("B");
+      expect(result.priority).toBe("Medium");
     });
   });
 
@@ -239,11 +247,11 @@ describe("Task Schemas", () => {
     it("accepts optional filters", () => {
       const result = searchTasksSchema.parse({
         query: "test",
-        markers: ["TODO"],
+        statuses: ["Todo"],
         pageName: "MyPage",
       });
       expect(result.query).toBe("test");
-      expect(result.markers).toEqual(["TODO"]);
+      expect(result.statuses).toEqual(["Todo"]);
     });
   });
 });
@@ -405,16 +413,18 @@ describe("Error Message Quality", () => {
       markTaskSchema.parse({});
     } catch (error) {
       const message = formatValidationError(error as z.ZodError);
-      expect(message).toMatch(/uuid|marker/i);
+      expect(message).toMatch(/uuid|status/i);
     }
   });
 
   it("provides clear message for invalid enum value", () => {
     try {
-      markTaskSchema.parse({ uuid: "123", marker: "INVALID" });
+      markTaskSchema.parse({ uuid: "123", status: "INVALID" });
     } catch (error) {
       const message = formatValidationError(error as z.ZodError);
-      expect(message).toContain("marker");
+      // The message names the offending value and lists the valid vocabulary.
+      expect(message).toContain("INVALID");
+      expect(message).toContain("In Review");
     }
   });
 

@@ -12,6 +12,12 @@ const blockNode = z.object({
   children: z.array(z.unknown()).optional(),
 });
 
+/** Tags to apply, by title, :db/ident, or uuid. */
+const tags = z.array(z.string().min(1)).optional();
+
+/** Property values, keyed by property title or :db/ident. */
+const properties = z.record(z.string(), z.string()).optional();
+
 // search_logseq - query required
 export const searchLogseqSchema = z.object({
   query: z.string().min(1, "Search query is required"),
@@ -39,6 +45,8 @@ export const listPagesSchema = z.object({});
 export const createPageSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
   content: z.string().optional(),
+  tags,
+  properties,
   blocks: z.array(blockNode).optional(),
 });
 
@@ -53,16 +61,23 @@ export const createBlockSchema = z
     content: z.string().min(1, "Block content is required"),
     pageName: z.string().optional(),
     parentBlockUuid: z.string().optional(),
+    tags,
+    properties,
   })
   .refine((data) => data.pageName || data.parentBlockUuid, {
     message: "Either pageName or parentBlockUuid must be provided",
   });
 
-// update_block - uuid and content required
-export const updateBlockSchema = z.object({
-  uuid: z.string().min(1, "UUID is required"),
-  content: z.string().min(1, "Content is required"),
-});
+// update_block - uuid required, plus content and/or properties
+export const updateBlockSchema = z
+  .object({
+    uuid: z.string().min(1, "UUID is required"),
+    content: z.string().optional(),
+    properties,
+  })
+  .refine((data) => data.content !== undefined || data.properties !== undefined, {
+    message: "Either content or properties must be provided",
+  });
 
 // delete_block - uuid required
 export const deleteBlockSchema = z.object({
@@ -94,7 +109,7 @@ export const findPagesByPropertiesSchema = z.object({
 
 // find_orphan_pages - all optional
 export const findOrphanPagesSchema = z.object({
-  type: z.string().optional(),
+  tag: z.string().optional(),
   includeJournals: z.boolean().optional(),
   limit: z.number().int().positive().optional(),
 });
@@ -105,7 +120,6 @@ export const updatePagePropertiesSchema = z.object({
   properties: z.record(z.string(), z.string()).refine((obj) => Object.keys(obj).length > 0, {
     message: "At least one property is required",
   }),
-  merge: z.boolean().optional(),
 });
 
 // create_blocks - pageName and blocks required

@@ -1,12 +1,12 @@
 /**
- * Logseq operations module.
+ * Logseq operations for DB graphs (Logseq 2.x).
  *
- * This module provides high-level operations for interacting with Logseq,
- * organized into logical groups:
- * - Base operations (pages, blocks, search, query)
- * - Task management (getTasks, createTask, markTask, etc.)
- * - Journal operations (getToday, appendToToday, getRecentJournals)
- * - Search & discovery (findRelatedPages, getBlockBacklinks)
+ * Grouped into:
+ * - Base operations (pages, blocks, search, query, graph analysis)
+ * - Task management (getTasks, createTask, markTask, ...)
+ * - Journals (getToday, appendToToday, getRecentJournals)
+ * - Link discovery (findRelatedPages, getBlockBacklinks)
+ * - Templates (listTemplates, createPageFromTemplate, ...)
  *
  * @module
  */
@@ -14,7 +14,7 @@
 import { LogseqClient } from "../logseq-client.js";
 import type {
   Task,
-  TaskMarker,
+  TaskStatus,
   TaskPriority,
   GetTasksOptions,
   CreateTaskOptions,
@@ -37,10 +37,8 @@ import type {
   CreateBlocksFromTemplateResult,
 } from "../types.js";
 
-// Import base class
 import { LogseqOperations as BaseOperations } from "./base.js";
 
-// Import task operations
 import {
   getTasks as _getTasks,
   createTask as _createTask,
@@ -55,16 +53,15 @@ import {
   getTaskStats as _getTaskStats,
 } from "./tasks.js";
 
-// Import journal operations
 import {
   getToday as _getToday,
+  getJournalByDate as _getJournalByDate,
   appendToToday as _appendToToday,
   getRecentJournals as _getRecentJournals,
   findRelatedPages as _findRelatedPages,
   getBlockBacklinks as _getBlockBacklinks,
 } from "./journals.js";
 
-// Import template operations
 import {
   listTemplates as _listTemplates,
   getTemplate as _getTemplate,
@@ -72,15 +69,17 @@ import {
   createBlocksFromTemplate as _createBlocksFromTemplate,
 } from "./templates.js";
 
-// Re-export helpers
-export { parseTaskContent, buildTaskContent, formatJournalName } from "./helpers.js";
+export {
+  formatJournalTitle,
+  isoToEpochMs,
+  epochMsToIso,
+  journalDayToIso,
+  isoToJournalDay,
+  escapeQueryString,
+} from "./helpers.js";
 
 /**
- * High-level operations for Logseq.
- *
- * This class provides a simplified interface for common Logseq operations,
- * with automatic error handling that throws typed exceptions instead of
- * returning error responses.
+ * High-level operations against a Logseq 2.x DB graph.
  *
  * @example
  * ```typescript
@@ -89,13 +88,8 @@ export { parseTaskContent, buildTaskContent, formatJournalName } from "./helpers
  * const client = new LogseqClient();
  * const ops = new LogseqOperations(client);
  *
- * // Search for pages
  * const results = await ops.search("meeting");
- *
- * // Get tasks
- * const tasks = await ops.getTasks();
- *
- * // Append to today's journal
+ * const tasks = await ops.getTasks({ statuses: ["Doing"] });
  * await ops.appendToToday("Meeting notes");
  * ```
  */
@@ -105,202 +99,164 @@ export class LogseqOperations extends BaseOperations {
   }
 
   // ===========================================================================
-  // Task Management Operations
+  // Tasks
   // ===========================================================================
 
   /**
-   * Retrieves tasks from Logseq.
+   * Retrieves tasks.
    *
-   * @param options - Filter options
-   * @returns Array of tasks
+   * @param options.statuses - Statuses to include (default: Backlog, Todo, Doing, In Review)
    */
   async getTasks(options: GetTasksOptions = {}): Promise<Task[]> {
     return _getTasks(this, options);
   }
 
   /**
-   * Creates a new task.
-   *
-   * @param options - Task creation options
-   * @returns The created task
+   * Creates a task: a block tagged with the Task class.
    */
   async createTask(options: CreateTaskOptions): Promise<Task> {
     return _createTask(this, options);
   }
 
   /**
-   * Changes a task's marker (status).
+   * Changes a task's status.
    *
-   * @param uuid - UUID of the task block
-   * @param marker - New marker (TODO, DOING, DONE, or CANCELED)
+   * @param status - One of Backlog, Todo, Doing, In Review, Done, Canceled
    */
-  async markTask(uuid: string, marker: TaskMarker): Promise<void> {
-    return _markTask(this, uuid, marker);
+  async markTask(uuid: string, status: TaskStatus): Promise<void> {
+    return _markTask(this, uuid, status);
   }
 
   /**
-   * Changes multiple tasks' markers (status) in a single operation.
-   *
-   * @param uuids - Array of task block UUIDs to update
-   * @param marker - New marker for all tasks
-   * @returns Result with successful and failed UUIDs
+   * Changes the status of several tasks.
    */
-  async markTasks(uuids: string[], marker: TaskMarker): Promise<MarkTasksResult> {
-    return _markTasks(this, uuids, marker);
+  async markTasks(uuids: string[], status: TaskStatus): Promise<MarkTasksResult> {
+    return _markTasks(this, uuids, status);
   }
 
   /**
-   * Sets or removes a task's priority.
+   * Sets or clears a task's priority.
    *
-   * @param uuid - UUID of the task block
-   * @param priority - Priority level (A, B, C) or null to remove
+   * @param priority - Low, Medium, High, Urgent, or null to clear
    */
   async setTaskPriority(uuid: string, priority: TaskPriority | null): Promise<void> {
     return _setTaskPriority(this, uuid, priority);
   }
 
   /**
-   * Sets or removes a task's deadline.
-   *
-   * @param options - Deadline options
+   * Sets or clears a task's deadline.
    */
   async setTaskDeadline(options: SetTaskDeadlineOptions): Promise<void> {
     return _setTaskDeadline(this, options);
   }
 
   /**
-   * Sets or removes a task's scheduled date.
-   *
-   * @param options - Scheduled options
+   * Sets or clears a task's scheduled date.
    */
   async setTaskScheduled(options: SetTaskScheduledOptions): Promise<void> {
     return _setTaskScheduled(this, options);
   }
 
   /**
-   * Searches for tasks matching a query string.
-   *
-   * @param options - Search options
-   * @returns Array of matching tasks
+   * Searches tasks by substring.
    */
   async searchTasks(options: SearchTasksOptions): Promise<Task[]> {
     return _searchTasks(this, options);
   }
 
   /**
-   * Gets tasks that are past their deadline.
-   *
-   * @returns Array of overdue tasks
+   * Gets open tasks past their deadline.
    */
   async getOverdueTasks(): Promise<Task[]> {
     return _getOverdueTasks(this);
   }
 
   /**
-   * Gets tasks due within a specified number of days.
-   *
-   * @param options - Options including days to look ahead
-   * @returns Array of tasks due soon
+   * Gets tasks due within the next N days.
    */
   async getTasksDueSoon(options?: GetTasksDueSoonOptions): Promise<Task[]> {
     return _getTasksDueSoon(this, options);
   }
 
   /**
-   * Gets aggregated statistics about tasks.
-   *
-   * @param pageName - Optional page to filter stats to
-   * @returns Task statistics
+   * Aggregates task counts by status and priority.
    */
   async getTaskStats(pageName?: string): Promise<TaskStats> {
     return _getTaskStats(this, pageName);
   }
 
   // ===========================================================================
-  // Journal Operations
+  // Journals
   // ===========================================================================
 
   /**
-   * Gets or creates today's journal page.
-   *
-   * @returns Today's journal page with content
+   * Gets today's journal page, creating it if needed.
    */
   async getToday(): Promise<JournalPage> {
     return _getToday(this);
   }
 
   /**
-   * Appends content to today's journal page.
+   * Gets a journal page by ISO date.
    *
-   * @param content - Content to append
-   * @returns The created block
+   * @returns The journal, or null if Logseq hasn't created it
+   */
+  async getJournalByDate(isoDate: string): Promise<JournalPage | null> {
+    return _getJournalByDate(this, isoDate);
+  }
+
+  /**
+   * Appends a block to today's journal.
    */
   async appendToToday(content: string): Promise<Block> {
     return _appendToToday(this, content);
   }
 
   /**
-   * Gets recent journal entries.
-   *
-   * @param options - Options including number of days
-   * @returns Array of journal pages
+   * Gets journals from the last N days, newest first.
    */
   async getRecentJournals(options?: GetRecentJournalsOptions): Promise<JournalPage[]> {
     return _getRecentJournals(this, options);
   }
 
   // ===========================================================================
-  // Search & Discovery Operations
+  // Link discovery
   // ===========================================================================
 
   /**
-   * Finds pages linked to and from a given page.
-   *
-   * @param pageName - Name of the page
-   * @returns Object containing backlinks and forward links
+   * Finds pages linking to and from a page.
    */
   async findRelatedPages(pageName: string): Promise<PageLinks> {
     return _findRelatedPages(this, pageName);
   }
 
   /**
-   * Finds all blocks that reference a given block.
-   *
-   * @param uuid - UUID of the block
-   * @returns Block backlinks information
+   * Finds every block referencing a given block.
    */
   async getBlockBacklinks(uuid: string): Promise<BlockBacklinks> {
     return _getBlockBacklinks(this, uuid);
   }
 
   // ===========================================================================
-  // Template Operations
+  // Templates
   // ===========================================================================
 
   /**
-   * Lists all templates in the graph.
-   *
-   * @returns List of templates with basic info
+   * Lists the graph's templates.
    */
   async listTemplates(): Promise<ListTemplatesResult> {
     return _listTemplates(this);
   }
 
   /**
-   * Gets detailed information about a specific template.
-   *
-   * @param templateName - Name of the template to retrieve
-   * @returns Template details or null if not found
+   * Gets one template with its body and placeholders.
    */
   async getTemplate(templateName: string): Promise<Template | null> {
     return _getTemplate(this, templateName);
   }
 
   /**
-   * Creates a new page using a template.
-   *
-   * @param options - Options including page name, template name, and optional variables
-   * @returns Result with created page and metadata
+   * Creates a page from a template.
    */
   async createPageFromTemplate(
     options: CreatePageFromTemplateOptions
@@ -309,10 +265,7 @@ export class LogseqOperations extends BaseOperations {
   }
 
   /**
-   * Creates blocks from a template on an existing page.
-   *
-   * @param options - Options including page name, template name, insert position, and variables
-   * @returns Result with created blocks and metadata
+   * Adds a template's blocks to an existing page.
    */
   async createBlocksFromTemplate(
     options: CreateBlocksFromTemplateOptions

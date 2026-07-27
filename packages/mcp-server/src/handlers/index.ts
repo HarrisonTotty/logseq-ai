@@ -10,8 +10,7 @@ import { isValidationError, formatValidationError } from "../validation/index.js
 import { handlePageTools } from "./page-handlers.js";
 import { handleTaskTools } from "./task-handlers.js";
 import { handleJournalTools } from "./journal-handlers.js";
-// Template handlers disabled - see tools/index.ts for explanation
-// import { handleTemplateTools } from "./template-handlers.js";
+import { handleTemplateTools } from "./template-handlers.js";
 
 /**
  * Handles a tool call by dispatching to the appropriate handler.
@@ -32,9 +31,8 @@ export async function handleToolCall(
     result = await handleJournalTools(ops, name, args);
     if (result) return result;
 
-    // Template handlers disabled - see tools/index.ts for explanation
-    // result = await handleTemplateTools(ops, name, args);
-    // if (result) return result;
+    result = await handleTemplateTools(ops, name, args);
+    if (result) return result;
 
     // Unknown tool
     return {

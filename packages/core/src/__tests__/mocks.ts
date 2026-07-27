@@ -1,59 +1,58 @@
 import type { Page, Block, SearchResult, Task } from "../types.js";
+import {
+  STATUS_IDENTS,
+  PRIORITY_IDENTS,
+  STATUS_PROPERTY_IDENT,
+  PRIORITY_PROPERTY_IDENT,
+  DEADLINE_PROPERTY_IDENT,
+} from "../db-idents.js";
 
 /**
- * Mock data for testing Logseq API interactions.
+ * Mock data for testing Logseq DB-graph API interactions.
  */
 
 export const mockPage: Page = {
   id: 1,
-  uuid: "page-uuid-123",
-  name: "Test Page",
-  originalName: "Test Page",
-  journal: false,
-  properties: {},
+  uuid: "6a678ba2-956d-463d-9e9e-b1a923532be3",
+  name: "test page",
+  title: "Test Page",
 };
 
 export const mockJournalPage: Page = {
   id: 2,
-  uuid: "journal-uuid-456",
-  name: "Dec 4th, 2024",
-  originalName: "Dec 4th, 2024",
+  uuid: "6a678ba2-0000-463d-9e9e-b1a923532be3",
+  name: "jul 27th, 2026",
+  title: "Jul 27th, 2026",
   journal: true,
-  journalDay: 20241204,
-  properties: {},
+  journalDay: 20260727,
 };
 
 export const mockBlock: Block = {
   id: 100,
-  uuid: "block-uuid-abc",
-  content: "This is a test block",
-  left: { id: 99 },
+  uuid: "6a678e27-49ae-4c90-8a06-c151e931f8e7",
+  title: "This is a test block",
   parent: { id: 1 },
   page: { id: 1 },
-  properties: {},
 };
 
 export const mockBlockWithChildren: Block = {
   id: 101,
-  uuid: "block-uuid-def",
-  content: "Parent block",
-  left: { id: 100 },
+  uuid: "6a678e27-0001-4c90-8a06-c151e931f8e7",
+  title: "Parent block",
   parent: { id: 1 },
   page: { id: 1 },
   children: [
     {
       id: 102,
-      uuid: "block-uuid-ghi",
-      content: "Child block 1",
-      left: { id: 101 },
+      uuid: "6a678e27-0002-4c90-8a06-c151e931f8e7",
+      title: "Child block 1",
       parent: { id: 101 },
       page: { id: 1 },
     },
     {
       id: 103,
-      uuid: "block-uuid-jkl",
-      content: "Child block 2",
-      left: { id: 102 },
+      uuid: "6a678e27-0003-4c90-8a06-c151e931f8e7",
+      title: "Child block 2",
       parent: { id: 101 },
       page: { id: 1 },
     },
@@ -61,68 +60,74 @@ export const mockBlockWithChildren: Block = {
 };
 
 export const mockSearchResults: SearchResult[] = [
-  { page: "Test Page" },
-  { page: "Another Page", block: { uuid: "block-123", content: "matching content" } },
+  { page: "Test Page", isPage: true },
+  {
+    page: "Another Page",
+    isPage: false,
+    block: { uuid: "6a678e27-0004-4c90-8a06-c151e931f8e7", title: "matching content" },
+  },
 ];
 
 export const mockGraph = {
   name: "test-graph",
-  path: "/Users/test/logseq/test-graph",
+  path: "/home/test/logseq/graphs/test-graph",
 };
 
-// Task mock data
-export const mockTaskBlock: Block = {
-  id: 200,
-  uuid: "task-uuid-001",
-  content: "TODO [#A] Complete the report",
-  left: { id: 199 },
-  parent: { id: 1 },
-  page: { id: 1 },
-  properties: {},
-};
-
-export const mockTaskBlockWithDeadline: Block = {
-  id: 201,
-  uuid: "task-uuid-002",
-  content: "TODO Review pull request",
-  left: { id: 200 },
-  parent: { id: 1 },
-  page: { id: 1 },
-  properties: {
-    deadline: "<2024-12-15 Sun>",
-  },
-};
+// ---------------------------------------------------------------------------
+// Task fixtures
+// ---------------------------------------------------------------------------
 
 export const mockTask: Task = {
-  uuid: "task-uuid-001",
-  content: "TODO [#A] Complete the report",
-  marker: "TODO",
-  priority: "A",
-  description: "Complete the report",
-  pageName: "test page",
+  uuid: "6a679492-8e19-495b-a4cf-8ab191e9438b",
+  title: "Complete the report",
+  status: "Todo",
+  priority: "High",
+  pageName: "Test Page",
 };
 
+/**
+ * Raw datascript rows shaped the way `logseq.DB.datascriptQuery` returns them:
+ * `:block/` attributes lose their namespace, namespaced properties keep theirs,
+ * and ref-valued properties come back as `{ident}` maps.
+ */
 export const mockTaskQueryResult = [
   [
     {
-      uuid: "task-uuid-001",
-      content: "TODO [#A] Complete the report",
-      marker: "TODO",
+      uuid: "6a679492-8e19-495b-a4cf-8ab191e9438b",
+      title: "Complete the report",
+      [STATUS_PROPERTY_IDENT]: { ident: STATUS_IDENTS.Todo },
+      [PRIORITY_PROPERTY_IDENT]: { ident: PRIORITY_IDENTS.High },
     },
-    "test page",
+    "Test Page",
   ],
   [
     {
-      uuid: "task-uuid-002",
-      content: "DOING Review PR",
-      marker: "DOING",
+      uuid: "6a679492-0002-495b-a4cf-8ab191e9438b",
+      title: "Review PR",
+      [STATUS_PROPERTY_IDENT]: { ident: STATUS_IDENTS.Doing },
     },
-    "project",
+    "Project",
+  ],
+  [
+    {
+      uuid: "6a679492-0003-495b-a4cf-8ab191e9438b",
+      title: "Ship the release",
+      [STATUS_PROPERTY_IDENT]: { ident: STATUS_IDENTS.Done },
+      // 2026-07-01 UTC midnight
+      [DEADLINE_PROPERTY_IDENT]: Date.UTC(2026, 6, 1),
+    },
+    "Project",
   ],
 ];
 
+/** Rows the IdentResolver expects when resolving status/priority entity ids. */
+export const mockIdentResolutionResult = [
+  ...Object.entries(STATUS_IDENTS).map(([, ident], i) => [{ id: 75 + i, ident }]),
+  ...Object.entries(PRIORITY_IDENTS).map(([, ident], i) => [{ id: 82 + i, ident }]),
+];
+
 /**
- * Creates a mock fetch function that returns predefined responses.
+ * Creates a mock fetch that resolves predefined responses per API method.
  */
 export function createMockFetch(responses: Map<string, unknown>) {
   return async (_url: string, options?: RequestInit): Promise<Response> => {
@@ -131,7 +136,7 @@ export function createMockFetch(responses: Map<string, unknown>) {
 
     if (responses.has(method)) {
       const data = responses.get(method);
-      // Handle undefined (void responses) by returning null in JSON
+      // Void responses come back as JSON null.
       return new Response(JSON.stringify(data === undefined ? null : data), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -150,7 +155,7 @@ export function createMockFetch(responses: Map<string, unknown>) {
  */
 export function createErrorFetch(errorMessage: string) {
   return async (): Promise<Response> => {
-    throw new Error(errorMessage);
+    throw new TypeError(errorMessage);
   };
 }
 
@@ -160,5 +165,15 @@ export function createErrorFetch(errorMessage: string) {
 export function createHttpErrorFetch(status: number, statusText: string) {
   return async (): Promise<Response> => {
     return new Response(null, { status, statusText });
+  };
+}
+
+/**
+ * Creates a mock fetch that returns an empty body, mimicking the response
+ * Logseq gives when its window is backgrounded and its request queue stalls.
+ */
+export function createEmptyBodyFetch() {
+  return async (): Promise<Response> => {
+    return new Response("", { status: 200 });
   };
 }

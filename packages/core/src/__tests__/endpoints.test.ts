@@ -1,58 +1,110 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
-import { LogseqOperations, formatJournalName } from "../operations/index.js";
-import { mockPage, mockBlock, mockTaskQueryResult, createMockFetch } from "./mocks.js";
+import { LogseqOperations, formatJournalTitle } from "../operations/index.js";
+import { journalDayToIso, isoToJournalDay, addDaysIso } from "../operations/helpers.js";
+import { mockTaskQueryResult } from "./mocks.js";
 
 // =============================================================================
-// Unit Tests for Journal Helper Functions
+// Journal helpers
 // =============================================================================
 
-describe("formatJournalName", () => {
-  it("formats date with 'st' suffix", () => {
-    const date = new Date(2025, 11, 1); // Dec 1st, 2025
-    expect(formatJournalName(date)).toBe("Dec 1st, 2025");
+describe("formatJournalTitle", () => {
+  it("formats ordinal suffixes", () => {
+    expect(formatJournalTitle(new Date(2026, 6, 1))).toBe("Jul 1st, 2026");
+    expect(formatJournalTitle(new Date(2026, 6, 2))).toBe("Jul 2nd, 2026");
+    expect(formatJournalTitle(new Date(2026, 6, 3))).toBe("Jul 3rd, 2026");
+    expect(formatJournalTitle(new Date(2026, 6, 4))).toBe("Jul 4th, 2026");
   });
 
-  it("formats date with 'nd' suffix", () => {
-    const date = new Date(2025, 11, 2); // Dec 2nd, 2025
-    expect(formatJournalName(date)).toBe("Dec 2nd, 2025");
+  it("handles the 11th-13th exception", () => {
+    expect(formatJournalTitle(new Date(2026, 6, 11))).toBe("Jul 11th, 2026");
+    expect(formatJournalTitle(new Date(2026, 6, 12))).toBe("Jul 12th, 2026");
+    expect(formatJournalTitle(new Date(2026, 6, 13))).toBe("Jul 13th, 2026");
   });
 
-  it("formats date with 'rd' suffix", () => {
-    const date = new Date(2025, 11, 3); // Dec 3rd, 2025
-    expect(formatJournalName(date)).toBe("Dec 3rd, 2025");
+  it("handles 21st, 22nd, 23rd", () => {
+    expect(formatJournalTitle(new Date(2026, 6, 21))).toBe("Jul 21st, 2026");
+    expect(formatJournalTitle(new Date(2026, 6, 22))).toBe("Jul 22nd, 2026");
+    expect(formatJournalTitle(new Date(2026, 6, 23))).toBe("Jul 23rd, 2026");
+  });
+});
+
+describe("journal-day conversion", () => {
+  it("converts between journal-day integers and ISO dates", () => {
+    expect(journalDayToIso(20260727)).toBe("2026-07-27");
+    expect(isoToJournalDay("2026-07-27")).toBe(20260727);
   });
 
-  it("formats date with 'th' suffix", () => {
-    const date = new Date(2025, 11, 4); // Dec 4th, 2025
-    expect(formatJournalName(date)).toBe("Dec 4th, 2025");
+  it("returns undefined for a malformed journal-day", () => {
+    expect(journalDayToIso(2026)).toBeUndefined();
+    expect(journalDayToIso(undefined)).toBeUndefined();
   });
 
-  it("handles 11th, 12th, 13th correctly", () => {
-    expect(formatJournalName(new Date(2025, 11, 11))).toBe("Dec 11th, 2025");
-    expect(formatJournalName(new Date(2025, 11, 12))).toBe("Dec 12th, 2025");
-    expect(formatJournalName(new Date(2025, 11, 13))).toBe("Dec 13th, 2025");
-  });
-
-  it("handles 21st, 22nd, 23rd correctly", () => {
-    expect(formatJournalName(new Date(2025, 11, 21))).toBe("Dec 21st, 2025");
-    expect(formatJournalName(new Date(2025, 11, 22))).toBe("Dec 22nd, 2025");
-    expect(formatJournalName(new Date(2025, 11, 23))).toBe("Dec 23rd, 2025");
+  it("adds days across month boundaries", () => {
+    expect(addDaysIso("2026-07-30", 3)).toBe("2026-08-02");
+    expect(addDaysIso("2026-01-01", -1)).toBe("2025-12-31");
   });
 });
 
 // =============================================================================
-// Integration Tests for New Operations
+// Journal and discovery operations
 // =============================================================================
 
-describe("LogseqOperations - Additional Endpoints", () => {
-  let client: LogseqClient;
+function stubFetch(responses: Record<string, unknown>) {
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+
+  const table: Record<string, unknown> = {
+    "logseq.Editor.checkCurrentIsDbGraph": true,
+    ...responses,
+  };
+
+  const fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
+    const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
+    calls.push({ method: body.method, args: body.args });
+
+    // The operations layer composes getPage + getPageBlocksTree, but fixtures
+    // stay written as a single {entity, blocks} page shape.
+    if (
+      body.method === "logseq.Editor.getPage" ||
+      body.method === "logseq.Editor.getPageBlocksTree"
+    ) {
+      const pageEntry = table["logseq.Editor.getPageData"];
+      if (pageEntry !== undefined) {
+        const resolved = (typeof pageEntry === "function" ? pageEntry(body.args) : pageEntry) as {
+          entity?: unknown;
+          blocks?: unknown;
+        } | null;
+        const value =
+          resolved === null || resolved === undefined
+            ? null
+            : body.method === "logseq.Editor.getPage"
+              ? resolved.entity
+              : resolved.blocks;
+        return new Response(JSON.stringify(value ?? null), { status: 200 });
+      }
+    }
+
+    const entry = Object.prototype.hasOwnProperty.call(table, body.method)
+      ? table[body.method]
+      : null;
+    const value = typeof entry === "function" ? entry(body.args) : entry;
+
+    return new Response(JSON.stringify(value ?? null), { status: 200 });
+  };
+
+  return { fetchImpl, calls };
+}
+
+function pageData(page: Record<string, unknown>, blocks: Array<Record<string, unknown>> = []) {
+  return { entity: page, blocks };
+}
+
+describe("LogseqOperations - journals and discovery", () => {
   let ops: LogseqOperations;
   let originalFetch: typeof global.fetch;
 
   beforeEach(() => {
-    client = new LogseqClient({ baseUrl: "http://localhost:12315" });
-    ops = new LogseqOperations(client);
+    ops = new LogseqOperations(new LogseqClient({ baseUrl: "http://localhost:12315" }));
     originalFetch = global.fetch;
   });
 
@@ -61,296 +113,254 @@ describe("LogseqOperations - Additional Endpoints", () => {
     vi.restoreAllMocks();
   });
 
-  // ===========================================================================
-  // Search & Discovery Tests
-  // ===========================================================================
-
-  describe("searchTasks", () => {
-    it("searches tasks by query", async () => {
-      const searchResults = [
-        [{ uuid: "task-1", content: "TODO Review the document", marker: "TODO" }, "project"],
-        [{ uuid: "task-2", content: "DONE Review completed", marker: "DONE" }, "archive"],
-      ];
-      const responses = new Map([["logseq.DB.datascriptQuery", searchResults]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const tasks = await ops.searchTasks({ query: "review" });
-
-      expect(tasks).toHaveLength(2);
-      expect(tasks[0]!.description).toContain("Review");
-    });
-
-    it("filters by markers", async () => {
-      const searchResults = [
-        [{ uuid: "task-1", content: "TODO Active task", marker: "TODO" }, "project"],
-      ];
-      const responses = new Map([["logseq.DB.datascriptQuery", searchResults]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const tasks = await ops.searchTasks({ query: "task", markers: ["TODO"] });
-
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]!.marker).toBe("TODO");
-    });
-  });
-
-  describe("findRelatedPages", () => {
-    it("returns backlinks and forward links", async () => {
-      // Mock two separate queries - backlinks and forward links
-      let callCount = 0;
-      global.fetch = (async () => {
-        callCount++;
-        const data =
-          callCount === 1
-            ? [["page-a"], ["page-b"]] // backlinks
-            : [["page-c"], ["page-d"]]; // forward links
-        return new Response(JSON.stringify(data), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        });
-      }) as typeof fetch;
-
-      const links = await ops.findRelatedPages("test-page");
-
-      expect(links.pageName).toBe("test-page");
-      expect(links.backlinks).toContain("page-a");
-      expect(links.forwardLinks).toContain("page-c");
-    });
-  });
-
-  // ===========================================================================
-  // Task Analytics Tests
-  // ===========================================================================
-
-  describe("getOverdueTasks", () => {
-    it("returns tasks past deadline", async () => {
-      const pastDate = "2020-01-01"; // Definitely in the past
-      const overdueTask = [
-        { uuid: "overdue-1", content: "TODO Overdue task", marker: "TODO", deadline: 20200101 },
-        "old-page",
-      ];
-      const responses = new Map([["logseq.DB.datascriptQuery", [overdueTask]]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const tasks = await ops.getOverdueTasks();
-
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]!.deadline).toBe(pastDate);
-    });
-
-    it("returns empty when no overdue tasks", async () => {
-      const responses = new Map([["logseq.DB.datascriptQuery", []]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const tasks = await ops.getOverdueTasks();
-
-      expect(tasks).toHaveLength(0);
-    });
-  });
-
-  describe("getTasksDueSoon", () => {
-    it("returns tasks within date range", async () => {
-      // Create a task due tomorrow
-      const tomorrow = new Date();
-      tomorrow.setDate(tomorrow.getDate() + 1);
-      const tomorrowNum = parseInt(
-        `${tomorrow.getFullYear()}${String(tomorrow.getMonth() + 1).padStart(2, "0")}${String(tomorrow.getDate()).padStart(2, "0")}`,
-        10
-      );
-
-      const dueSoonTask = [
-        { uuid: "soon-1", content: "TODO Due soon", marker: "TODO", deadline: tomorrowNum },
-        "project",
-      ];
-      const responses = new Map([["logseq.DB.datascriptQuery", [dueSoonTask]]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const tasks = await ops.getTasksDueSoon({ days: 7 });
-
-      expect(tasks).toHaveLength(1);
-    });
-
-    it("respects custom days parameter", async () => {
-      const responses = new Map([["logseq.DB.datascriptQuery", []]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const tasks = await ops.getTasksDueSoon({ days: 3 });
-
-      expect(tasks).toHaveLength(0);
-    });
-  });
-
-  describe("getTaskStats", () => {
-    it("returns aggregated statistics", async () => {
-      const responses = new Map([["logseq.DB.datascriptQuery", mockTaskQueryResult]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const stats = await ops.getTaskStats();
-
-      expect(stats.total).toBe(2);
-      expect(stats.byMarker.TODO).toBe(1);
-      expect(stats.byMarker.DOING).toBe(1);
-    });
-  });
-
-  // ===========================================================================
-  // Journal Tests
-  // ===========================================================================
-
   describe("getToday", () => {
-    it("returns existing journal page", async () => {
-      const journalPage = { ...mockPage, name: "dec 4th, 2025", journal: true };
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getPage", journalPage],
-        ["logseq.Editor.getPageBlocksTree", [mockBlock]],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("returns the existing journal without creating one", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [["Jul 27th, 2026", "journal-uuid"]],
+        "logseq.Editor.getPageData": pageData(
+          { id: 1, uuid: "journal-uuid", title: "Jul 27th, 2026" },
+          [{ id: 2, uuid: "b", title: "Morning notes" }]
+        ),
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
       const today = await ops.getToday();
 
-      expect(today.page.name).toContain("dec");
-      expect(today.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(today.content).toBe("- Morning notes");
+      expect(today.page.journal).toBe(true);
+      expect(calls.some((c) => c.method === "logseq.Editor.createJournalPage")).toBe(false);
     });
 
-    it("creates journal if not exists", async () => {
-      const journalPage = { ...mockPage, name: "dec 4th, 2025", journal: true };
-      let getPageCalls = 0;
-      global.fetch = (async (_url: string, options?: RequestInit) => {
-        const body = options?.body ? JSON.parse(options.body as string) : {};
-        const method = body.method as string;
-
-        if (method === "logseq.Editor.getPage") {
-          getPageCalls++;
-          // First call returns null, second returns the page
-          const data = getPageCalls === 1 ? null : journalPage;
-          return new Response(JSON.stringify(data), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        if (method === "logseq.Editor.createPage") {
-          return new Response(JSON.stringify(journalPage), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        if (method === "logseq.Editor.getPageBlocksTree") {
-          return new Response(JSON.stringify([]), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        return new Response(JSON.stringify(null), { status: 200 });
-      }) as typeof fetch;
+    it("creates the journal when Logseq has not yet", async () => {
+      let created = false;
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": () => (created ? [["Jul 27th, 2026", "journal-uuid"]] : []),
+        "logseq.Editor.createJournalPage": () => {
+          created = true;
+          return { id: 1, uuid: "journal-uuid", title: "Jul 27th, 2026" };
+        },
+        "logseq.Editor.getPageData": pageData({
+          id: 1,
+          uuid: "journal-uuid",
+          title: "Jul 27th, 2026",
+        }),
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
       const today = await ops.getToday();
 
-      expect(today.page).toBeDefined();
-      expect(getPageCalls).toBe(2); // Called twice - once to check, once after create
+      expect(calls.some((c) => c.method === "logseq.Editor.createJournalPage")).toBe(true);
+      expect(today.page.uuid).toBe("journal-uuid");
+    });
+
+    it("looks journals up by journal-day, not by title", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [["Jul 27th, 2026", "journal-uuid"]],
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "journal-uuid", title: "x" }),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.getToday();
+
+      const query = calls.find((c) => c.method === "logseq.DB.datascriptQuery")?.args[0] as string;
+      expect(query).toContain(":block/journal-day");
     });
   });
 
   describe("appendToToday", () => {
-    it("appends block to journal", async () => {
-      const journalPage = { ...mockPage, name: "dec 4th, 2025", journal: true };
-      const newBlock = { ...mockBlock, content: "New note" };
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getPage", journalPage],
-        ["logseq.Editor.getPageBlocksTree", []],
-        ["logseq.Editor.appendBlockInPage", newBlock],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("appends a block to today's journal", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [["Jul 27th, 2026", "journal-uuid"]],
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "journal-uuid", title: "j" }),
+        "logseq.Editor.appendBlockInPage": { id: 9, uuid: "new-block", title: "Note" },
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      const block = await ops.appendToToday("New note");
+      const block = await ops.appendToToday("Note");
 
-      expect(block.content).toBe("New note");
+      expect(block.uuid).toBe("new-block");
+      const append = calls.find((c) => c.method === "logseq.Editor.appendBlockInPage");
+      expect(append?.args).toEqual(["journal-uuid", "Note"]);
     });
   });
 
   describe("getRecentJournals", () => {
-    it("returns journals within date range", async () => {
-      const journalData = [
-        [{ id: 1, uuid: "j1", name: "dec 4th, 2025", "journal-day": 20251204 }],
-        [{ id: 2, uuid: "j2", name: "dec 3rd, 2025", "journal-day": 20251203 }],
-      ];
-      const responses = new Map([["logseq.DB.datascriptQuery", journalData]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("returns journals newest first", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": [
+          [20260725, "Jul 25th, 2026", "u1"],
+          [20260727, "Jul 27th, 2026", "u2"],
+          [20260726, "Jul 26th, 2026", "u3"],
+        ],
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      const journals = await ops.getRecentJournals({ days: 7 });
+      const journals = await ops.getRecentJournals();
 
-      expect(journals).toHaveLength(2);
-      expect(journals[0]!.date).toBe("2025-12-04");
+      expect(journals.map((j) => j.date)).toEqual(["2026-07-27", "2026-07-26", "2026-07-25"]);
+      expect(journals[0]?.content).toBe("");
     });
 
-    it("includes content when requested", async () => {
-      const journalData = [
-        [
-          {
-            id: 1,
-            uuid: "j1",
-            name: "dec 4th, 2025",
-            originalName: "Dec 4th, 2025",
-            "journal-day": 20251204,
-          },
-        ],
-      ];
-      const journalPage = { ...mockPage, name: "dec 4th, 2025" };
+    it("fetches content only when asked", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [[20260727, "Jul 27th, 2026", "u1"]],
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u1", title: "Jul 27th, 2026" }, [
+          { id: 2, uuid: "b", title: "Daily note" },
+        ]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      global.fetch = (async (_url: string, options?: RequestInit) => {
-        const body = options?.body ? JSON.parse(options.body as string) : {};
-        const method = body.method as string;
+      const journals = await ops.getRecentJournals({ includeContent: true });
 
-        if (method === "logseq.DB.datascriptQuery") {
-          return new Response(JSON.stringify(journalData), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        if (method === "logseq.Editor.getPage") {
-          return new Response(JSON.stringify(journalPage), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        if (method === "logseq.Editor.getPageBlocksTree") {
-          return new Response(JSON.stringify([{ ...mockBlock, content: "Journal content" }]), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          });
-        }
-        return new Response(JSON.stringify(null), { status: 200 });
-      }) as typeof fetch;
+      expect(journals[0]?.content).toBe("- Daily note");
+      expect(calls.some((c) => c.method === "logseq.Editor.getPageBlocksTree")).toBe(true);
+    });
 
-      const journals = await ops.getRecentJournals({ days: 7, includeContent: true });
+    it("bounds the query by the requested window", async () => {
+      const { fetchImpl, calls } = stubFetch({ "logseq.DB.datascriptQuery": [] });
+      global.fetch = fetchImpl as typeof fetch;
 
-      expect(journals).toHaveLength(1);
-      expect(journals[0]!.content).toContain("Journal content");
+      await ops.getRecentJournals({ days: 3 });
+
+      const query = calls.find((c) => c.method === "logseq.DB.datascriptQuery")?.args[0] as string;
+      expect(query).toContain(">=");
+      expect(query).toContain("<=");
+    });
+  });
+
+  describe("findRelatedPages", () => {
+    it("returns deduplicated backlinks and forward links", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": pageData({
+          id: 1,
+          uuid: "6a678ba2-956d-463d-9e9e-b1a923532be3",
+          title: "MLOps",
+        }),
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (query.includes("?b :block/refs ?p")) {
+            return [["Team"], ["Roadmap"], ["Team"]];
+          }
+          return [["Kubernetes"], ["Docker"]];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const links = await ops.findRelatedPages("MLOps");
+
+      expect(links.pageName).toBe("MLOps");
+      expect(links.backlinks).toEqual(["Roadmap", "Team"]);
+      expect(links.forwardLinks).toEqual(["Docker", "Kubernetes"]);
+    });
+
+    it("throws when the page does not exist", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.Editor.getPageData": null });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.findRelatedPages("Nope")).rejects.toThrow(/page not found/i);
     });
   });
 
   describe("getBlockBacklinks", () => {
-    it("returns blocks referencing target", async () => {
-      const backlinksData = [
-        [{ uuid: "ref-1", content: "References the block" }, "page-a"],
-        [{ uuid: "ref-2", content: "Also references" }, "page-b"],
-      ];
-      const responses = new Map([["logseq.DB.datascriptQuery", backlinksData]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("returns referencing blocks", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": [["blk1", "refers to it", "Some Page"]],
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      const result = await ops.getBlockBacklinks("target-uuid");
+      const result = await ops.getBlockBacklinks("6a678e27-49ae-4c90-8a06-c151e931f8e7");
 
-      expect(result.uuid).toBe("target-uuid");
-      expect(result.backlinks).toHaveLength(2);
-      expect(result.backlinks[0]!.pageName).toBe("page-a");
+      expect(result.backlinks).toEqual([
+        { uuid: "blk1", title: "refers to it", pageName: "Some Page" },
+      ]);
     });
 
-    it("returns empty backlinks when none exist", async () => {
-      const responses = new Map([["logseq.DB.datascriptQuery", []]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("returns an empty list when nothing references the block", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.DB.datascriptQuery": [] });
+      global.fetch = fetchImpl as typeof fetch;
 
-      const result = await ops.getBlockBacklinks("isolated-uuid");
+      const result = await ops.getBlockBacklinks("6a678e27-49ae-4c90-8a06-c151e931f8e7");
 
-      expect(result.backlinks).toHaveLength(0);
+      expect(result.backlinks).toEqual([]);
+    });
+
+    it("rejects a malformed uuid rather than building a broken query", async () => {
+      await expect(ops.getBlockBacklinks("not-a-uuid")).rejects.toThrow(/valid UUID/);
+    });
+  });
+
+  describe("getOverdueTasks", () => {
+    it("returns open tasks past their deadline and skips closed ones", async () => {
+      const past = Date.UTC(2020, 0, 1);
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": [
+          [
+            {
+              uuid: "t1",
+              title: "Late task",
+              ":logseq.property/status": { ident: ":logseq.property/status.todo" },
+              ":logseq.property/deadline": past,
+            },
+            "Project",
+          ],
+          [
+            {
+              uuid: "t2",
+              title: "Finished late task",
+              ":logseq.property/status": { ident: ":logseq.property/status.done" },
+              ":logseq.property/deadline": past,
+            },
+            "Project",
+          ],
+        ],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const tasks = await ops.getOverdueTasks();
+
+      expect(tasks.map((t) => t.title)).toEqual(["Late task"]);
+    });
+
+    it("returns an empty list when nothing is overdue", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.DB.datascriptQuery": mockTaskQueryResult });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.getOverdueTasks()).toEqual([]);
+    });
+  });
+
+  describe("getTasksDueSoon", () => {
+    it("returns tasks inside the window and excludes later ones", async () => {
+      const isoSoon = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+      const farOff = Date.now() + 60 * 86_400_000;
+
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": [
+          [
+            {
+              uuid: "t1",
+              title: "Due soon",
+              ":logseq.property/status": { ident: ":logseq.property/status.todo" },
+              ":logseq.property/deadline": Date.parse(`${isoSoon}T00:00:00Z`),
+            },
+            "Project",
+          ],
+          [
+            {
+              uuid: "t2",
+              title: "Way out",
+              ":logseq.property/status": { ident: ":logseq.property/status.todo" },
+              ":logseq.property/deadline": farOff,
+            },
+            "Project",
+          ],
+        ],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const tasks = await ops.getTasksDueSoon({ days: 7 });
+
+      expect(tasks.map((t) => t.title)).toEqual(["Due soon"]);
     });
   });
 });

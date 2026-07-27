@@ -3,12 +3,7 @@
  * @module
  */
 
-import type {
-  LogseqOperations,
-  GetTasksOptions,
-  SearchTasksOptions,
-  GetTasksDueSoonOptions,
-} from "@logseq-ai/core";
+import type { LogseqOperations } from "@logseq-ai/core";
 import type { ToolResult } from "../types.js";
 import { validate } from "../validation/index.js";
 import {
@@ -32,46 +27,56 @@ export async function handleTaskTools(
 ): Promise<ToolResult | null> {
   switch (name) {
     case "get_tasks": {
-      const validated = validate(getTasksSchema, args);
-      const tasks = await ops.getTasks(validated as GetTasksOptions);
+      const { pageName, statuses } = validate(getTasksSchema, args);
+      const tasks = await ops.getTasks({
+        ...(pageName && { pageName }),
+        ...(statuses && { statuses }),
+      });
       return {
         content: [{ type: "text", text: JSON.stringify(tasks, null, 2) }],
       };
     }
 
     case "create_task": {
-      const { pageName, content, priority, deadline, scheduled } = validate(createTaskSchema, args);
+      const { pageName, content, status, priority, deadline, scheduled } = validate(
+        createTaskSchema,
+        args
+      );
       const task = await ops.createTask({
         pageName,
         content,
+        ...(status && { status }),
         ...(priority && { priority }),
         ...(deadline && { deadline }),
         ...(scheduled && { scheduled }),
       });
       return {
-        content: [{ type: "text", text: `Created task: ${task.content}\nUUID: ${task.uuid}` }],
+        content: [
+          {
+            type: "text",
+            text: `Created task: ${task.title}\nStatus: ${task.status}\nUUID: ${task.uuid}`,
+          },
+        ],
       };
     }
 
     case "mark_task": {
-      const { uuid, marker } = validate(markTaskSchema, args);
-      await ops.markTask(uuid, marker);
+      const { uuid, status } = validate(markTaskSchema, args);
+      await ops.markTask(uuid, status);
       return {
-        content: [{ type: "text", text: `Marked task ${uuid} as ${marker}` }],
+        content: [{ type: "text", text: `Set task ${uuid} to ${status}` }],
       };
     }
 
     case "mark_tasks": {
-      const { uuids, marker } = validate(markTasksSchema, args);
-      const result = await ops.markTasks(uuids, marker);
+      const { uuids, status } = validate(markTasksSchema, args);
+      const result = await ops.markTasks(uuids, status);
 
-      const lines: string[] = [
-        `Marked ${result.success.length}/${uuids.length} tasks as ${marker}`,
-      ];
+      const lines: string[] = [`Set ${result.success.length}/${uuids.length} tasks to ${status}`];
       if (result.failed.length > 0) {
         lines.push(`\nFailed (${result.failed.length}):`);
-        for (const f of result.failed) {
-          lines.push(`  • ${f.uuid}: ${f.error}`);
+        for (const failure of result.failed) {
+          lines.push(`  • ${failure.uuid}: ${failure.error}`);
         }
       }
 
@@ -84,57 +89,76 @@ export async function handleTaskTools(
     case "set_task_priority": {
       const { uuid, priority } = validate(setTaskPrioritySchema, args);
       await ops.setTaskPriority(uuid, priority);
-      const message = priority
-        ? `Set priority of task ${uuid} to [#${priority}]`
-        : `Removed priority from task ${uuid}`;
       return {
-        content: [{ type: "text", text: message }],
+        content: [
+          {
+            type: "text",
+            text: priority
+              ? `Set priority of task ${uuid} to ${priority}`
+              : `Cleared priority of task ${uuid}`,
+          },
+        ],
       };
     }
 
     case "set_task_deadline": {
       const { uuid, date } = validate(setTaskDeadlineSchema, args);
       await ops.setTaskDeadline({ uuid, date });
-      const message = date
-        ? `Set deadline of task ${uuid} to ${date}`
-        : `Removed deadline from task ${uuid}`;
       return {
-        content: [{ type: "text", text: message }],
+        content: [
+          {
+            type: "text",
+            text: date
+              ? `Set deadline of task ${uuid} to ${date}`
+              : `Cleared deadline of task ${uuid}`,
+          },
+        ],
       };
     }
 
     case "set_task_scheduled": {
       const { uuid, date } = validate(setTaskScheduledSchema, args);
       await ops.setTaskScheduled({ uuid, date });
-      const message = date
-        ? `Set scheduled date of task ${uuid} to ${date}`
-        : `Removed scheduled date from task ${uuid}`;
       return {
-        content: [{ type: "text", text: message }],
+        content: [
+          {
+            type: "text",
+            text: date
+              ? `Set scheduled date of task ${uuid} to ${date}`
+              : `Cleared scheduled date of task ${uuid}`,
+          },
+        ],
       };
     }
 
     case "search_tasks": {
-      const validated = validate(searchTasksSchema, args);
-      const searchResults = await ops.searchTasks(validated as SearchTasksOptions);
+      const { query, statuses, pageName } = validate(searchTasksSchema, args);
+      const results = await ops.searchTasks({
+        query,
+        ...(statuses && { statuses }),
+        ...(pageName && { pageName }),
+      });
       return {
-        content: [{ type: "text", text: JSON.stringify(searchResults, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(results, null, 2) }],
       };
     }
 
     case "get_overdue_tasks": {
       validate(getOverdueTasksSchema, args);
-      const overdueTasks = await ops.getOverdueTasks();
+      const tasks = await ops.getOverdueTasks();
       return {
-        content: [{ type: "text", text: JSON.stringify(overdueTasks, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(tasks, null, 2) }],
       };
     }
 
     case "get_tasks_due_soon": {
-      const validated = validate(getTasksDueSoonSchema, args);
-      const dueSoonTasks = await ops.getTasksDueSoon(validated as GetTasksDueSoonOptions);
+      const { days, statuses } = validate(getTasksDueSoonSchema, args);
+      const tasks = await ops.getTasksDueSoon({
+        ...(days !== undefined && { days }),
+        ...(statuses && { statuses }),
+      });
       return {
-        content: [{ type: "text", text: JSON.stringify(dueSoonTasks, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(tasks, null, 2) }],
       };
     }
 

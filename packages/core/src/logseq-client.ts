@@ -1,61 +1,206 @@
 import type {
+  ApiErrorDetails,
   LogseqClientConfig,
   Page,
   Block,
+  PageData,
   SearchResult,
   QueryResult,
   ApiResponse,
 } from "./types.js";
-import { LogseqApiError, LogseqConnectionError } from "./errors.js";
+import { LogseqConnectionError } from "./errors.js";
 
 /**
- * Low-level HTTP client for Logseq's local API server.
- *
- * This client provides direct access to Logseq's HTTP API methods.
- * For most use cases, prefer {@link LogseqOperations} which provides
- * a higher-level interface with better error handling.
+ * Re-wraps a failed response so it can be returned under a different data type.
  *
  * @remarks
- * Requires Logseq HTTP API server to be enabled:
- * Settings → Features → HTTP APIs server
+ * On the failure path `data` is always absent, so only the error fields carry
+ * over - this keeps that fact explicit instead of casting across payload types.
+ *
+ * @internal
+ */
+function asError<T>(result: { error?: string; errorDetails?: ApiErrorDetails }): ApiResponse<T> {
+  const wrapped: ApiResponse<T> = { success: false };
+  if (result.error !== undefined) wrapped.error = result.error;
+  if (result.errorDetails !== undefined) wrapped.errorDetails = result.errorDetails;
+  return wrapped;
+}
+
+/** Logseq wraps search hits in these markers to show where the match landed. */
+const SEARCH_HIGHLIGHT_PATTERN = /\$pfts_2lqh>\$(.*?)\$<pfts_2lqh\$/g;
+
+/**
+ * Strips Logseq's search highlight markers from a string.
+ *
+ * @param text - Raw text from a search result
+ * @returns The text with `$pfts_2lqh>$...$<pfts_2lqh$` wrappers removed
+ */
+export function stripSearchHighlights(text: string): string {
+  return text.replace(SEARCH_HIGHLIGHT_PATTERN, "$1");
+}
+
+/**
+ * Raw block shape as returned by the HTTP API.
+ * @internal
+ */
+interface RawBlock {
+  id?: number;
+  uuid?: string;
+  title?: string;
+  /** Deprecated mirror of `title`, still emitted for backward compatibility. */
+  content?: string;
+  level?: number;
+  order?: string;
+  parent?: { id: number } | number;
+  page?: { id: number } | number;
+  children?: RawBlock[];
+  tags?: Array<{ id: number; ident?: string; title?: string } | number>;
+  [key: string]: unknown;
+}
+
+/**
+ * Normalizes a raw API block into a {@link Block}.
+ *
+ * @remarks
+ * The HTTP API is inconsistent about whether `parent`/`page` come back as
+ * `{id}` maps or bare numbers, and it emits both `title` and the deprecated
+ * `content`. This smooths both over.
+ *
+ * @internal
+ */
+export function normalizeBlock(raw: RawBlock): Block {
+  const toRef = (v: { id: number } | number | undefined): { id: number } | undefined => {
+    if (typeof v === "number") return { id: v };
+    return v;
+  };
+
+  const block: Block = {
+    id: raw.id ?? 0,
+    uuid: String(raw.uuid ?? ""),
+    title: raw.title ?? raw.content ?? "",
+  };
+
+  if (raw.level !== undefined) block.level = raw.level;
+  if (raw.order !== undefined) block.order = raw.order;
+
+  const parent = toRef(raw.parent);
+  if (parent) block.parent = parent;
+
+  const page = toRef(raw.page);
+  if (page) block.page = page;
+
+  if (raw.children) block.children = raw.children.map(normalizeBlock);
+
+  if (raw.tags) {
+    block.tags = raw.tags.map((t) => (typeof t === "number" ? { id: t } : t));
+  }
+
+  return block;
+}
+
+/**
+ * Normalizes a raw API page into a {@link Page}.
+ * @internal
+ */
+export function normalizePage(raw: Record<string, unknown>): Page {
+  const page: Page = {
+    id: (raw["id"] as number) ?? 0,
+    uuid: String(raw["uuid"] ?? ""),
+    name: String(raw["name"] ?? ""),
+    title: String(raw["title"] ?? raw["fullTitle"] ?? raw["name"] ?? ""),
+  };
+
+  const journalDay = (raw["journalDay"] ?? raw["journal-day"]) as number | undefined;
+  if (journalDay !== undefined) {
+    page.journalDay = journalDay;
+    page.journal = true;
+  }
+
+  const createdAt = (raw["createdAt"] ?? raw["created-at"]) as number | undefined;
+  if (createdAt !== undefined) page.createdAt = createdAt;
+
+  const updatedAt = (raw["updatedAt"] ?? raw["updated-at"]) as number | undefined;
+  if (updatedAt !== undefined) page.updatedAt = updatedAt;
+
+  const tags = raw["tags"] as Array<{ id: number } | number> | undefined;
+  if (tags) {
+    page.tags = tags.map((t) => (typeof t === "number" ? { id: t } : t));
+  }
+
+  return page;
+}
+
+/**
+ * Reports whether a raw entity sits in Logseq's recycle bin.
+ *
+ * @remarks
+ * `deletePage` does not erase a page - it stamps `:logseq.property/deleted-at`
+ * and hides it. The read APIs still return such pages, so callers that want
+ * "does this page exist" semantics have to filter them out.
+ *
+ * @internal
+ */
+export function isRecycled(raw: Record<string, unknown>): boolean {
+  return raw[":logseq.property/deleted-at"] !== undefined || raw["deleted-at"] !== undefined;
+}
+
+/**
+ * Low-level HTTP client for Logseq's local API server (Logseq 2.x DB graphs).
+ *
+ * Provides direct access to the `logseq.*` plugin API over HTTP. For most use
+ * cases prefer {@link LogseqOperations}, which adds typed errors and a more
+ * ergonomic surface.
+ *
+ * @remarks
+ * Requires the HTTP API server to be enabled:
+ * Settings -> Features -> HTTP APIs server.
  *
  * @example
  * ```typescript
  * const client = new LogseqClient({
  *   baseUrl: "http://localhost:12315",
- *   token: "your-api-token"
+ *   token: "your-api-token",
  * });
  *
  * const result = await client.getPage("My Page");
  * if (result.success) {
- *   console.log(result.data);
+ *   console.log(result.data?.title);
  * }
  * ```
  */
 export class LogseqClient {
   private baseUrl: string;
   private token?: string;
+  private timeoutMs: number;
 
   /**
-   * Creates a new LogseqClient instance.
-   *
    * @param config - Configuration options
    * @param config.baseUrl - API base URL (default: "http://localhost:12315")
-   * @param config.token - Optional authorization token for authenticated requests
+   * @param config.token - Authorization token
+   * @param config.timeoutMs - Per-request timeout (default: 30000)
    */
   constructor(config: LogseqClientConfig = {}) {
     this.baseUrl = config.baseUrl ?? "http://localhost:12315";
+    this.timeoutMs = config.timeoutMs ?? 30_000;
     if (config.token !== undefined) {
       this.token = config.token;
     }
   }
 
   /**
-   * Make an API call to Logseq
-   * @param method - The Logseq API method to call (e.g., "logseq.Editor.getPage")
-   * @param args - Arguments to pass to the method
+   * Invokes a Logseq API method.
+   *
+   * @param method - Method name, e.g. `"logseq.Editor.getPage"`
+   * @param args - Positional arguments for the method
+   *
+   * @remarks
+   * An empty response body means Logseq accepted the request but never
+   * answered - in practice this happens when the Logseq window is backgrounded
+   * and Chromium throttles the timers its internal request queue depends on.
+   * That case is reported as a timeout with an actionable message rather than
+   * as a generic parse failure.
    */
-  private async call<T>(method: string, args: unknown[] = []): Promise<ApiResponse<T>> {
+  async call<T>(method: string, args: unknown[] = []): Promise<ApiResponse<T>> {
     const url = `${this.baseUrl}/api`;
 
     try {
@@ -71,28 +216,62 @@ export class LogseqClient {
         method: "POST",
         headers,
         body: JSON.stringify({ method, args }),
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
 
+      const body = await response.text();
+
       if (!response.ok) {
-        const apiError = LogseqApiError.fromHttpError(method, response.status, response.statusText);
+        // Logseq reports handler failures as 500 with {"error": "..."}.
+        let message = `${response.status} ${response.statusText}`;
+        try {
+          const parsed = JSON.parse(body) as { error?: string };
+          if (parsed?.error) message = parsed.error;
+        } catch {
+          if (body) message = body;
+        }
+
         return {
           success: false,
-          error: apiError.message,
+          error: `Logseq API error: ${message}`,
           errorDetails: {
             type: "api",
             method,
             statusCode: response.status,
             statusText: response.statusText,
+            cause: message,
           },
         };
       }
 
-      const data = (await response.json()) as T;
-      return { success: true, data };
+      if (body === "") {
+        return {
+          success: false,
+          error:
+            `Logseq accepted "${method}" but returned no response. ` +
+            `This usually means the Logseq window is minimized or on another ` +
+            `desktop, which throttles its internal request queue. ` +
+            `Bring the Logseq window to the foreground and retry.`,
+          errorDetails: { type: "timeout", method, url },
+        };
+      }
+
+      return { success: true, data: JSON.parse(body) as T };
     } catch (error) {
-      const isNetworkError = error instanceof TypeError && error.message.includes("fetch");
+      if (error instanceof Error && error.name === "TimeoutError") {
+        return {
+          success: false,
+          error:
+            `Request to Logseq timed out after ${this.timeoutMs}ms ("${method}"). ` +
+            `If the Logseq window is minimized or on another desktop, bring it ` +
+            `to the foreground and retry.`,
+          errorDetails: { type: "timeout", method, url },
+        };
+      }
+
+      const isNetworkError = error instanceof TypeError;
       const connectionError = isNetworkError
-        ? LogseqConnectionError.fromNetworkError(url, error as Error)
+        ? LogseqConnectionError.fromNetworkError(url, error)
         : null;
 
       return {
@@ -108,234 +287,579 @@ export class LogseqClient {
     }
   }
 
-  /**
-   * Retrieves a page by its name.
-   *
-   * @param pageName - The name of the page to retrieve
-   * @returns The page data, or null if not found
-   *
-   * @example
-   * ```typescript
-   * const result = await client.getPage("My Notes");
-   * if (result.success && result.data) {
-   *   console.log(`Page UUID: ${result.data.uuid}`);
-   * }
-   * ```
-   */
-  async getPage(pageName: string): Promise<ApiResponse<Page | null>> {
-    return this.call<Page | null>("logseq.Editor.getPage", [pageName]);
-  }
-
-  /**
-   * Retrieves all pages in the current graph.
-   *
-   * @returns Array of all pages
-   *
-   * @remarks
-   * This can be slow on large graphs. Consider using {@link search} for
-   * finding specific pages.
-   */
-  async getAllPages(): Promise<ApiResponse<Page[]>> {
-    return this.call<Page[]>("logseq.Editor.getAllPages", []);
-  }
-
-  /**
-   * Retrieves the block tree for a page.
-   *
-   * @param pageName - The name of the page
-   * @returns Array of top-level blocks with nested children
-   *
-   * @remarks
-   * Blocks are returned as a tree structure. Each block may have a
-   * `children` array containing nested blocks.
-   */
-  async getPageBlocksTree(pageName: string): Promise<ApiResponse<Block[]>> {
-    return this.call<Block[]>("logseq.Editor.getPageBlocksTree", [pageName]);
-  }
-
-  /**
-   * Retrieves a block by its UUID.
-   *
-   * @param uuid - The UUID of the block
-   * @returns The block data, or null if not found
-   */
-  async getBlock(uuid: string): Promise<ApiResponse<Block | null>> {
-    return this.call<Block | null>("logseq.Editor.getBlock", [uuid]);
-  }
-
-  /**
-   * Creates a new page.
-   *
-   * @param pageName - The name for the new page
-   * @param properties - Optional page properties (key-value pairs)
-   * @param options - Creation options
-   * @param options.redirect - Whether to navigate to the new page in Logseq UI
-   * @param options.createFirstBlock - Whether to create an initial empty block
-   * @param options.journal - Whether this is a journal page
-   * @returns The created page, or null if creation failed
-   */
-  async createPage(
-    pageName: string,
-    properties?: Record<string, unknown>,
-    options?: { redirect?: boolean; createFirstBlock?: boolean; journal?: boolean }
-  ): Promise<ApiResponse<Page | null>> {
-    return this.call<Page | null>("logseq.Editor.createPage", [
-      pageName,
-      properties ?? {},
-      options ?? {},
-    ]);
-  }
-
-  /**
-   * Deletes a page by name.
-   *
-   * @param pageName - The name of the page to delete
-   *
-   * @remarks
-   * This permanently deletes the page and all its blocks. Use with caution.
-   */
-  async deletePage(pageName: string): Promise<ApiResponse<void>> {
-    return this.call<void>("logseq.Editor.deletePage", [pageName]);
-  }
-
-  /**
-   * Inserts a new block relative to an existing block.
-   *
-   * @param srcBlockUuid - UUID of the reference block
-   * @param content - Content for the new block (supports Markdown)
-   * @param options - Insertion options
-   * @param options.before - Insert before the reference block (default: after)
-   * @param options.sibling - Insert as sibling (default: as child)
-   * @param options.properties - Block properties
-   * @returns The created block
-   */
-  async insertBlock(
-    srcBlockUuid: string,
-    content: string,
-    options?: { before?: boolean; sibling?: boolean; properties?: Record<string, unknown> }
-  ): Promise<ApiResponse<Block | null>> {
-    return this.call<Block | null>("logseq.Editor.insertBlock", [
-      srcBlockUuid,
-      content,
-      options ?? {},
-    ]);
-  }
-
-  /**
-   * Appends a block to the end of a page.
-   *
-   * @param pageName - The name of the page
-   * @param content - Content for the new block (supports Markdown)
-   * @param options - Block options
-   * @param options.properties - Block properties
-   * @returns The created block
-   *
-   * @remarks
-   * The block is added as the last top-level block on the page.
-   */
-  async appendBlockToPage(
-    pageName: string,
-    content: string,
-    options?: { properties?: Record<string, unknown> }
-  ): Promise<ApiResponse<Block | null>> {
-    // Get the page first to find where to append
-    const pageResult = await this.getPage(pageName);
-    if (!pageResult.success || !pageResult.data) {
-      return { success: false, error: `Page not found: ${pageName}` };
-    }
-
-    return this.call<Block | null>("logseq.Editor.appendBlockInPage", [
-      pageName,
-      content,
-      options ?? {},
-    ]);
-  }
-
-  /**
-   * Updates an existing block's content.
-   *
-   * @param uuid - UUID of the block to update
-   * @param content - New content for the block
-   * @param options - Update options
-   * @param options.properties - Properties to set/update
-   */
-  async updateBlock(
-    uuid: string,
-    content: string,
-    options?: { properties?: Record<string, unknown> }
-  ): Promise<ApiResponse<void>> {
-    return this.call<void>("logseq.Editor.updateBlock", [uuid, content, options ?? {}]);
-  }
-
-  /**
-   * Deletes a block by UUID.
-   *
-   * @param uuid - UUID of the block to delete
-   *
-   * @remarks
-   * This also deletes all child blocks. Use with caution.
-   */
-  async deleteBlock(uuid: string): Promise<ApiResponse<void>> {
-    return this.call<void>("logseq.Editor.removeBlock", [uuid]);
-  }
-
-  /**
-   * Searches for pages and blocks matching a query.
-   *
-   * @param query - Search query string
-   * @returns Array of search results with page names and matching blocks
-   *
-   * @example
-   * ```typescript
-   * const result = await client.search("meeting notes");
-   * if (result.success) {
-   *   result.data?.forEach(r => console.log(r.page));
-   * }
-   * ```
-   */
-  async search(query: string): Promise<ApiResponse<SearchResult[]>> {
-    return this.call<SearchResult[]>("logseq.App.search", [query]);
-  }
-
-  /**
-   * Executes a Datalog query against the Logseq database.
-   *
-   * @param queryString - Datalog query string
-   * @returns Query results as nested arrays
-   *
-   * @example
-   * ```typescript
-   * // Find all TODO blocks
-   * const result = await client.query(`
-   *   [:find (pull ?b [*])
-   *    :where [?b :block/marker "TODO"]]
-   * `);
-   * ```
-   *
-   * @see https://docs.logseq.com/#/page/advanced%20queries for query syntax
-   */
-  async query(queryString: string): Promise<ApiResponse<QueryResult>> {
-    // Use datascriptQuery instead of q - the q method returns null via HTTP API
-    return this.call<QueryResult>("logseq.DB.datascriptQuery", [queryString]);
-  }
+  // ===========================================================================
+  // Graph
+  // ===========================================================================
 
   /**
    * Gets information about the currently open graph.
-   *
-   * @returns Graph name and file path, or null if no graph is open
    */
   async getCurrentGraph(): Promise<ApiResponse<{ name: string; path: string } | null>> {
     return this.call<{ name: string; path: string } | null>("logseq.App.getCurrentGraph", []);
   }
 
   /**
-   * Displays a message in the Logseq UI.
-   *
-   * @param message - Message text to display
-   * @param status - Message type: "success", "warning", or "error"
+   * Reports whether the open graph is a DB graph (Logseq 2.x).
    *
    * @remarks
-   * Messages appear as toast notifications in Logseq.
+   * This library targets DB graphs only. File graphs use a different schema
+   * (`:block/content`, `:block/marker`) and are not supported.
+   */
+  async checkCurrentIsDbGraph(): Promise<ApiResponse<boolean>> {
+    return this.call<boolean>("logseq.Editor.checkCurrentIsDbGraph", []);
+  }
+
+  // ===========================================================================
+  // Pages
+  // ===========================================================================
+
+  /**
+   * Retrieves a page by name or uuid.
+   *
+   * @returns The page, or null if it does not exist
+   */
+  async getPage(nameOrUuid: string): Promise<ApiResponse<Page | null>> {
+    const result = await this.call<Record<string, unknown> | null>("logseq.Editor.getPage", [
+      nameOrUuid,
+    ]);
+    if (!result.success) return asError<Page | null>(result);
+
+    if (!result.data) {
+      return { success: true, data: null };
+    }
+
+    if (!isRecycled(result.data)) {
+      return { success: true, data: normalizePage(result.data) };
+    }
+
+    // A name lookup can land on a page sitting in the recycle bin, shadowing a
+    // live page created later under the same title. Fall back to a direct
+    // database lookup for a page with that name that has not been deleted.
+    const name = String(result.data["name"] ?? nameOrUuid);
+    const live = await this.findLivePageUuidByName(name);
+    if (!live) {
+      return { success: true, data: null };
+    }
+
+    const retry = await this.call<Record<string, unknown> | null>("logseq.Editor.getPage", [live]);
+    if (!retry.success) return asError<Page | null>(retry);
+
+    return {
+      success: true,
+      data: retry.data && !isRecycled(retry.data) ? normalizePage(retry.data) : null,
+    };
+  }
+
+  /**
+   * Finds the uuid of a non-recycled page by its lowercased `:block/name`.
+   *
+   * @returns The uuid, or null if no live page has that name
+   * @internal
+   */
+  private async findLivePageUuidByName(name: string): Promise<string | null> {
+    const escaped = name.toLowerCase().replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+
+    const result = await this.query(`
+      [:find ?uuid
+       :where
+       [?p :block/name "${escaped}"]
+       [?p :block/uuid ?uuid]
+       (not [?p :logseq.property/deleted-at _])]
+    `);
+
+    if (!result.success) return null;
+    const row = result.data?.[0];
+    return row?.[0] ? String(row[0]) : null;
+  }
+
+  /**
+   * Retrieves a page together with its full block tree.
+   *
+   * @returns The page and its blocks, or null if the page doesn't exist
+   *
+   * @remarks
+   * Deliberately composed from {@link getPage} and {@link getPageBlocksTree}
+   * rather than Logseq's single-call `getPageData`. That endpoint flattens the
+   * block tree and drops `:block/children` as it does so, which silently loses
+   * every nested block; `getPageBlocksTree` preserves the hierarchy.
+   */
+  async getPageData(nameOrUuid: string): Promise<ApiResponse<PageData | null>> {
+    const pageResult = await this.getPage(nameOrUuid);
+    if (!pageResult.success) return asError<PageData | null>(pageResult);
+    if (!pageResult.data) return { success: true, data: null };
+
+    // Fetch blocks by uuid: a name can resolve to a recycled page.
+    const blocksResult = await this.getPageBlocksTree(pageResult.data.uuid);
+    if (!blocksResult.success) return asError<PageData | null>(blocksResult);
+
+    return {
+      success: true,
+      data: { page: pageResult.data, blocks: blocksResult.data ?? [] },
+    };
+  }
+
+  /**
+   * Retrieves a page and its blocks through Logseq's `getPageData` endpoint.
+   *
+   * @remarks
+   * Included for completeness, but note the endpoint returns blocks **flat**:
+   * it builds a tree internally then strips `:block/children`, so nested blocks
+   * are lost entirely. Prefer {@link getPageData}. Page-level properties do come
+   * through here, which is occasionally useful.
+   */
+  async getPageDataFlat(
+    nameOrUuid: string
+  ): Promise<ApiResponse<{ entity: Record<string, unknown>; blocks: Block[] } | null>> {
+    const result = await this.call<{
+      entity: Record<string, unknown>;
+      blocks: RawBlock[];
+    }>("logseq.Editor.getPageData", [nameOrUuid]);
+
+    if (!result.success) {
+      // A missing page is reported as a 500 with a "not found" message.
+      if (result.errorDetails?.statusCode === 500 && /not found/i.test(result.error ?? "")) {
+        return { success: true, data: null };
+      }
+      return asError<{ entity: Record<string, unknown>; blocks: Block[] } | null>(result);
+    }
+
+    if (!result.data?.entity || isRecycled(result.data.entity)) {
+      return { success: true, data: null };
+    }
+
+    return {
+      success: true,
+      data: {
+        entity: result.data.entity,
+        blocks: (result.data.blocks ?? []).map(normalizeBlock),
+      },
+    };
+  }
+
+  /**
+   * Retrieves all pages in the current graph.
+   *
+   * @remarks
+   * Includes Logseq's built-in schema pages (properties, classes). Use
+   * {@link listPages} for a lighter payload.
+   */
+  async getAllPages(): Promise<ApiResponse<Page[]>> {
+    const result = await this.call<Array<Record<string, unknown>>>("logseq.Editor.getAllPages", []);
+    if (!result.success) return asError<Page[]>(result);
+    return { success: true, data: (result.data ?? []).map(normalizePage) };
+  }
+
+  /**
+   * Lists pages as `{title, uuid}` pairs, excluding hidden pages.
+   *
+   * @param expand - Include timestamps as well as title and uuid
+   */
+  async listPages(expand = false): Promise<ApiResponse<Array<{ title: string; uuid: string }>>> {
+    return this.call<Array<{ title: string; uuid: string }>>("logseq.Editor.listPages", [
+      { expand },
+    ]);
+  }
+
+  /**
+   * Retrieves the block tree for a page.
+   */
+  async getPageBlocksTree(nameOrUuid: string): Promise<ApiResponse<Block[]>> {
+    const result = await this.call<RawBlock[] | null>("logseq.Editor.getPageBlocksTree", [
+      nameOrUuid,
+    ]);
+    if (!result.success) return asError<Block[]>(result);
+    return { success: true, data: (result.data ?? []).map(normalizeBlock) };
+  }
+
+  /**
+   * Creates a new page.
+   *
+   * @param pageName - Title for the new page
+   * @param properties - Property values to set on creation
+   * @param options - Creation options
+   * @param options.redirect - Navigate to the page in the Logseq UI
+   * @param options.createFirstBlock - Create an initial empty block
+   * @param options.journal - Create as a journal page
+   */
+  async createPage(
+    pageName: string,
+    properties?: Record<string, unknown>,
+    options?: { redirect?: boolean; createFirstBlock?: boolean; journal?: boolean }
+  ): Promise<ApiResponse<Page | null>> {
+    const result = await this.call<Record<string, unknown> | null>("logseq.Editor.createPage", [
+      pageName,
+      properties ?? {},
+      { redirect: false, ...options },
+    ]);
+    if (!result.success) return asError<Page | null>(result);
+    if (!result.data) return { success: true, data: null };
+
+    // Logseq resolves the title before creating and hands back whatever it
+    // finds - including a page sitting in the recycle bin, which it will not
+    // replace. Reporting that plainly beats returning a deleted page as if it
+    // were newly created.
+    if (isRecycled(result.data)) {
+      return {
+        success: false,
+        error:
+          `Cannot create page "${pageName}": a page with that title is in Logseq's ` +
+          `recycle bin, and Logseq will not reuse the title while it is there. ` +
+          `Restore it, rename it, or empty the recycle bin first.`,
+        errorDetails: { type: "validation", method: "logseq.Editor.createPage" },
+      };
+    }
+
+    return { success: true, data: normalizePage(result.data) };
+  }
+
+  /**
+   * Creates (or returns) the journal page for a date.
+   *
+   * @param date - Date in `YYYY-MM-DD` form
+   */
+  async createJournalPage(date: string): Promise<ApiResponse<Page | null>> {
+    const result = await this.call<Record<string, unknown> | null>(
+      "logseq.Editor.createJournalPage",
+      [date]
+    );
+    if (!result.success) return asError<Page | null>(result);
+    return { success: true, data: result.data ? normalizePage(result.data) : null };
+  }
+
+  /**
+   * Deletes a page and all of its blocks.
+   */
+  async deletePage(pageName: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.deletePage", [pageName]);
+  }
+
+  /**
+   * Gets a page's property values, keyed by property title.
+   */
+  async getPageProperties(
+    nameOrUuid: string
+  ): Promise<ApiResponse<Record<string, unknown> | null>> {
+    return this.call<Record<string, unknown> | null>("logseq.Editor.getPageProperties", [
+      nameOrUuid,
+    ]);
+  }
+
+  // ===========================================================================
+  // Blocks
+  // ===========================================================================
+
+  /**
+   * Retrieves a block by uuid.
+   */
+  async getBlock(uuid: string): Promise<ApiResponse<Block | null>> {
+    const result = await this.call<RawBlock | null>("logseq.Editor.getBlock", [uuid]);
+    if (!result.success) return asError<Block | null>(result);
+    return { success: true, data: result.data ? normalizeBlock(result.data) : null };
+  }
+
+  /**
+   * Inserts a block relative to an existing block.
+   *
+   * @param srcBlockUuid - Reference block
+   * @param content - Text for the new block
+   * @param options.before - Insert before the reference block (default: after)
+   * @param options.sibling - Insert as a sibling rather than a child
+   */
+  async insertBlock(
+    srcBlockUuid: string,
+    content: string,
+    options?: { before?: boolean; sibling?: boolean }
+  ): Promise<ApiResponse<Block | null>> {
+    const result = await this.call<RawBlock | null>("logseq.Editor.insertBlock", [
+      srcBlockUuid,
+      content,
+      options ?? {},
+    ]);
+    if (!result.success) return asError<Block | null>(result);
+    return { success: true, data: result.data ? normalizeBlock(result.data) : null };
+  }
+
+  /**
+   * Inserts a tree of blocks in one call.
+   *
+   * @param srcBlockUuid - Reference block
+   * @param batch - Block tree; each node is `{content, children?}`
+   * @param options.sibling - Insert as siblings of the reference block
+   * @returns Every created block, flattened
+   *
+   * @remarks
+   * Far cheaper than repeated {@link insertBlock} calls for structured content.
+   */
+  async insertBatchBlock(
+    srcBlockUuid: string,
+    batch: Array<{ content: string; children?: unknown[] }>,
+    options?: { before?: boolean; sibling?: boolean }
+  ): Promise<ApiResponse<Block[]>> {
+    const result = await this.call<RawBlock[] | null>("logseq.Editor.insertBatchBlock", [
+      srcBlockUuid,
+      batch,
+      options ?? {},
+    ]);
+    if (!result.success) return asError<Block[]>(result);
+    return { success: true, data: (result.data ?? []).map(normalizeBlock) };
+  }
+
+  /**
+   * Appends a block to the end of a page.
+   */
+  async appendBlockInPage(pageName: string, content: string): Promise<ApiResponse<Block | null>> {
+    const result = await this.call<RawBlock | null>("logseq.Editor.appendBlockInPage", [
+      pageName,
+      content,
+    ]);
+    if (!result.success) return asError<Block | null>(result);
+    return { success: true, data: result.data ? normalizeBlock(result.data) : null };
+  }
+
+  /**
+   * Prepends a block to the start of a page.
+   */
+  async prependBlockInPage(pageName: string, content: string): Promise<ApiResponse<Block | null>> {
+    const result = await this.call<RawBlock | null>("logseq.Editor.prependBlockInPage", [
+      pageName,
+      content,
+    ]);
+    if (!result.success) return asError<Block | null>(result);
+    return { success: true, data: result.data ? normalizeBlock(result.data) : null };
+  }
+
+  /**
+   * Replaces a block's text.
+   */
+  async updateBlock(uuid: string, content: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.updateBlock", [uuid, content]);
+  }
+
+  /**
+   * Deletes a block and its children.
+   */
+  async removeBlock(uuid: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.removeBlock", [uuid]);
+  }
+
+  // ===========================================================================
+  // Tags (classes)
+  // ===========================================================================
+
+  /**
+   * Applies a tag to a block.
+   *
+   * @param blockUuid - Target block
+   * @param tag - Class ident, uuid, or title
+   */
+  async addBlockTag(blockUuid: string, tag: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.addBlockTag", [blockUuid, tag]);
+  }
+
+  /**
+   * Removes a tag from a block.
+   */
+  async removeBlockTag(blockUuid: string, tag: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.removeBlockTag", [blockUuid, tag]);
+  }
+
+  /**
+   * Lists all tags (classes) in the graph.
+   */
+  async listTags(expand = false): Promise<ApiResponse<Array<{ title: string; uuid: string }>>> {
+    return this.call<Array<{ title: string; uuid: string }>>("logseq.Editor.listTags", [
+      { expand },
+    ]);
+  }
+
+  /**
+   * Creates a new tag (class).
+   */
+  async createTag(tagName: string): Promise<ApiResponse<Page | null>> {
+    const result = await this.call<Record<string, unknown> | null>("logseq.Editor.createTag", [
+      tagName,
+    ]);
+    if (!result.success) return asError<Page | null>(result);
+    return { success: true, data: result.data ? normalizePage(result.data) : null };
+  }
+
+  /**
+   * Gets every node carrying a given tag.
+   *
+   * @param tag - Class ident, uuid, or title
+   */
+  async getTagObjects(tag: string): Promise<ApiResponse<Block[]>> {
+    const result = await this.call<RawBlock[] | null>("logseq.Editor.getTagObjects", [tag]);
+    if (!result.success) return asError<Block[]>(result);
+    return { success: true, data: (result.data ?? []).map(normalizeBlock) };
+  }
+
+  // ===========================================================================
+  // Properties
+  // ===========================================================================
+
+  /**
+   * Sets a property value on a block.
+   *
+   * @param blockUuid - Target block
+   * @param key - Property `:db/ident` (e.g. `"logseq.property/status"`). A
+   *   namespaced key is used verbatim; a bare name becomes a plugin property.
+   * @param value - The value to store
+   *
+   * @remarks
+   * **Ref-valued properties must be passed the target's numeric `:db/id`.**
+   * Status and priority are ref-valued closed-value properties: passing the
+   * ident string or uuid silently does nothing. Resolve ids with
+   * {@link IdentResolver}.
+   */
+  async upsertBlockProperty(
+    blockUuid: string,
+    key: string,
+    value: unknown
+  ): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.upsertBlockProperty", [blockUuid, key, value]);
+  }
+
+  /**
+   * Removes a property from a block.
+   */
+  async removeBlockProperty(blockUuid: string, key: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.removeBlockProperty", [blockUuid, key]);
+  }
+
+  /**
+   * Gets all property values on a block.
+   */
+  async getBlockProperties(
+    blockUuid: string
+  ): Promise<ApiResponse<Record<string, unknown> | null>> {
+    return this.call<Record<string, unknown> | null>("logseq.Editor.getBlockProperties", [
+      blockUuid,
+    ]);
+  }
+
+  /**
+   * Lists all properties defined in the graph.
+   */
+  async listProperties(
+    expand = false
+  ): Promise<ApiResponse<Array<{ title: string; uuid: string }>>> {
+    return this.call<Array<{ title: string; uuid: string }>>("logseq.Editor.listProperties", [
+      { expand },
+    ]);
+  }
+
+  // ===========================================================================
+  // Search & query
+  // ===========================================================================
+
+  /**
+   * Full-text search across pages and blocks.
+   *
+   * @remarks
+   * Logseq returns pages and blocks in a single `blocks` array, distinguished
+   * by a `page?` flag, and wraps matched substrings in highlight markers. Both
+   * are normalized away here.
+   */
+  async search(query: string): Promise<ApiResponse<SearchResult[]>> {
+    const result = await this.call<{
+      blocks?: Array<{
+        uuid?: string;
+        title?: string;
+        content?: string;
+        "page?"?: boolean;
+        page?: string;
+      }>;
+    }>("logseq.App.search", [query]);
+
+    if (!result.success) return asError<SearchResult[]>(result);
+
+    const hits = result.data?.blocks ?? [];
+    const results: SearchResult[] = hits.map((hit) => {
+      const text = stripSearchHighlights(hit.title ?? hit.content ?? "");
+      const isPage = hit["page?"] === true;
+
+      if (isPage) {
+        return { page: text, isPage: true };
+      }
+
+      return {
+        page: hit.page ? String(hit.page) : "",
+        isPage: false,
+        block: { uuid: String(hit.uuid ?? ""), title: text },
+      };
+    });
+
+    return { success: true, data: results };
+  }
+
+  /**
+   * Executes a Datalog query against the graph database.
+   *
+   * @param queryString - Datalog query
+   * @returns Result rows
+   *
+   * @example
+   * ```typescript
+   * // Every task block
+   * const result = await client.query(`
+   *   [:find (pull ?b [:block/uuid :block/title])
+   *    :where
+   *    [?b :block/tags ?t]
+   *    [?t :db/ident :logseq.class/Task]]
+   * `);
+   * ```
+   *
+   * @remarks
+   * DB graphs store block text in `:block/title`; `:block/content` and
+   * `:block/marker` no longer exist. Query parameters (`:in`) are not passed
+   * through the HTTP bridge, so values must be inlined into the query text.
+   */
+  async query(queryString: string): Promise<ApiResponse<QueryResult>> {
+    return this.call<QueryResult>("logseq.DB.datascriptQuery", [queryString]);
+  }
+
+  // ===========================================================================
+  // Batch upsert
+  // ===========================================================================
+
+  /**
+   * Creates or edits pages, blocks, tags and properties in a single transaction.
+   *
+   * @param operations - Operation list; see the schema notes below
+   * @param options.dryRun - Validate without writing
+   * @returns A human-readable summary, e.g. `"Added: {:page 1, :block 2}."`
+   *
+   * @remarks
+   * Operation shape:
+   * - `operation`: `"add"` | `"edit"`
+   * - `entityType`: `"block"` | `"page"` | `"tag"` | `"property"`
+   * - `id`: correlation key for new entities; the block uuid for `edit`
+   * - `data.title`: required for every `add`
+   * - `data.page-id`: required for `add block` - either a page uuid or the `id`
+   *   of a page created in the same call
+   * - `data.tags`: class uuids to apply to a new block
+   *
+   * The summary does **not** include created uuids; look entities up by title
+   * afterwards if you need them. Editing pages, tags or properties is not yet
+   * supported by Logseq.
+   */
+  async upsertNodes(
+    operations: Array<Record<string, unknown>>,
+    options?: { dryRun?: boolean }
+  ): Promise<ApiResponse<string>> {
+    return this.call<string>("logseq.Editor.upsertNodes", [
+      operations,
+      options?.dryRun ? { "dry-run": true } : {},
+    ]);
+  }
+
+  // ===========================================================================
+  // UI
+  // ===========================================================================
+
+  /**
+   * Shows a toast notification in the Logseq UI.
    */
   async showMsg(
     message: string,

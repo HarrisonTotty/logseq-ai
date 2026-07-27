@@ -1,185 +1,251 @@
 /**
- * Task management operations for Logseq.
+ * Task operations for Logseq DB graphs.
+ *
+ * @remarks
+ * A task in a DB graph is a block tagged with the built-in Task class. Its
+ * state lives in properties rather than in the block text:
+ *
+ * | Aspect    | File graph (1.x)        | DB graph (2.x)                        |
+ * |-----------|-------------------------|---------------------------------------|
+ * | Is a task | `TODO ` text prefix     | `:logseq.class/Task` tag              |
+ * | Status    | `:block/marker`         | `:logseq.property/status` (ref)       |
+ * | Priority  | `[#A]` text markup      | `:logseq.property/priority` (ref)     |
+ * | Deadline  | `DEADLINE: <date>` text | `:logseq.property/deadline` (epoch ms)|
+ *
+ * Writing `"TODO buy milk"` into a DB graph does not create a task - it creates
+ * an ordinary block whose text happens to start with "TODO".
+ *
  * @module
  */
 
 import type {
   Task,
-  TaskMarker,
+  TaskStatus,
   TaskPriority,
   GetTasksOptions,
   CreateTaskOptions,
   SetTaskDeadlineOptions,
   SetTaskScheduledOptions,
-  CreateBlockOptions,
   SearchTasksOptions,
   TaskStats,
   GetTasksDueSoonOptions,
   MarkTasksResult,
 } from "../types.js";
-import { LogseqNotFoundError, LogseqValidationError } from "../errors.js";
+import { LogseqNotFoundError } from "../errors.js";
 import { LogseqOperations } from "./base.js";
 import {
-  parseTaskContent,
-  buildTaskContent,
-  formatLogseqDate,
-  parseLogseqDate,
+  TASK_CLASS_IDENT,
+  TASK_CLASS_UUID,
+  TASK_STATUSES,
+  TASK_PRIORITIES,
+  OPEN_TASK_STATUSES,
+  CLOSED_TASK_STATUSES,
+  STATUS_PROPERTY_IDENT,
+  PRIORITY_PROPERTY_IDENT,
+  DEADLINE_PROPERTY_IDENT,
+  SCHEDULED_PROPERTY_IDENT,
+  IDENT_TO_STATUS,
+  IDENT_TO_PRIORITY,
+} from "../db-idents.js";
+import {
+  escapeQueryString,
+  isoToEpochMs,
+  epochMsToIso,
   getTodayIso,
+  addDaysIso,
+  liveBlockOnLivePage,
 } from "./helpers.js";
 
 /**
- * Retrieves tasks from Logseq.
+ * Pull pattern covering everything a {@link Task} needs.
+ * @internal
  */
-export async function getTasks(
-  ops: LogseqOperations,
-  options: GetTasksOptions = {}
-): Promise<Task[]> {
-  const markers = options.markers ?? ["TODO", "DOING"];
-  const markerSet = markers.map((m) => `"${m}"`).join(" ");
-
-  let queryString: string;
-  if (options.pageName) {
-    const pageNameLower = options.pageName.toLowerCase();
-    queryString = `
-      [:find (pull ?b [*]) ?page-name
-       :where
-       [?b :block/marker ?m]
-       [?b :block/page ?p]
-       [?p :block/name ?page-name]
-       [(= ?page-name "${pageNameLower}")]
-       [(contains? #{${markerSet}} ?m)]]
-    `;
-  } else {
-    queryString = `
-      [:find (pull ?b [*]) ?page-name
-       :where
-       [?b :block/marker ?m]
-       [?b :block/page ?p]
-       [?p :block/name ?page-name]
-       [(contains? #{${markerSet}} ?m)]]
-    `;
-  }
-
-  const results = await ops.query(queryString);
-
-  return results.map((row) => {
-    const block = row[0] as Record<string, unknown>;
-    const pageName = row[1] as string;
-    const content = (block.content as string) ?? "";
-    const parsed = parseTaskContent(content);
-
-    const task: Task = {
-      uuid: block.uuid as string,
-      content,
-      marker: (block.marker as TaskMarker) ?? parsed.marker ?? "TODO",
-      description: parsed.description,
-      pageName,
-    };
-
-    if (parsed.priority) {
-      task.priority = parsed.priority;
-    }
-    const deadline = parseLogseqDate(block.deadline as string | undefined);
-    if (deadline) {
-      task.deadline = deadline;
-    }
-    const scheduled = parseLogseqDate(block.scheduled as string | undefined);
-    if (scheduled) {
-      task.scheduled = scheduled;
-    }
-
-    return task;
-  });
-}
+const TASK_PULL = `[:block/uuid :block/title
+                    {${STATUS_PROPERTY_IDENT} [:db/ident]}
+                    {${PRIORITY_PROPERTY_IDENT} [:db/ident]}
+                    ${DEADLINE_PROPERTY_IDENT}
+                    ${SCHEDULED_PROPERTY_IDENT}]`;
 
 /**
- * Creates a new task.
+ * Converts a pulled block into a {@link Task}.
+ * @internal
  */
-export async function createTask(ops: LogseqOperations, options: CreateTaskOptions): Promise<Task> {
-  // Build the task content with marker and priority
-  let blockContent = buildTaskContent("TODO", options.priority, options.content);
-
-  // Append SCHEDULED and DEADLINE as org-mode style timestamps (not properties)
-  // Logseq uses "SCHEDULED: <date>" and "DEADLINE: <date>" format (single colon, uppercase)
-  if (options.scheduled) {
-    blockContent += `\nSCHEDULED: ${formatLogseqDate(options.scheduled)}`;
-  }
-  if (options.deadline) {
-    blockContent += `\nDEADLINE: ${formatLogseqDate(options.deadline)}`;
-  }
-
-  const createOptions: CreateBlockOptions = {
-    pageName: options.pageName,
-    content: blockContent,
-  };
-
-  const block = await ops.createBlock(createOptions);
+function toTask(raw: Record<string, unknown>, pageName: string): Task {
+  const statusIdent = (raw[STATUS_PROPERTY_IDENT] as { ident?: string } | undefined)?.ident;
+  const priorityIdent = (raw[PRIORITY_PROPERTY_IDENT] as { ident?: string } | undefined)?.ident;
 
   const task: Task = {
-    uuid: block.uuid,
-    content: blockContent,
-    marker: "TODO",
-    description: options.content,
-    pageName: options.pageName,
+    uuid: String(raw["uuid"] ?? ""),
+    title: String(raw["title"] ?? ""),
+    pageName,
   };
 
-  if (options.priority) {
-    task.priority = options.priority;
-  }
-  if (options.deadline) {
-    task.deadline = options.deadline;
-  }
-  if (options.scheduled) {
-    task.scheduled = options.scheduled;
-  }
+  const status = statusIdent ? IDENT_TO_STATUS[statusIdent] : undefined;
+  if (status) task.status = status;
+
+  const priority = priorityIdent ? IDENT_TO_PRIORITY[priorityIdent] : undefined;
+  if (priority) task.priority = priority;
+
+  const deadline = epochMsToIso(raw[DEADLINE_PROPERTY_IDENT] as number | undefined);
+  if (deadline) task.deadline = deadline;
+
+  const scheduled = epochMsToIso(raw[SCHEDULED_PROPERTY_IDENT] as number | undefined);
+  if (scheduled) task.scheduled = scheduled;
 
   return task;
 }
 
 /**
- * Changes a task's marker (status).
+ * Fetches tasks, optionally limited to one page.
+ * @internal
+ */
+async function queryTasks(ops: LogseqOperations, pageName?: string): Promise<Task[]> {
+  const pageClause = pageName ? `[(= ?page-title "${escapeQueryString(pageName)}")]` : "";
+
+  const rows = await ops.query(`
+    [:find (pull ?b ${TASK_PULL}) ?page-title
+     :where
+     [?b :block/tags ?task-class]
+     [?task-class :db/ident ${TASK_CLASS_IDENT}]
+     [?b :block/page ?p]
+     [?p :block/title ?page-title]
+     ${liveBlockOnLivePage("?b", "?p")}
+     ${pageClause}]
+  `);
+
+  return rows.map((row) => toTask(row[0] as Record<string, unknown>, String(row[1])));
+}
+
+/**
+ * Retrieves tasks from the graph.
+ *
+ * @param options.pageName - Limit to one page
+ * @param options.statuses - Statuses to include (default: the open statuses)
+ *
+ * @remarks
+ * Status filtering happens client-side so that tasks carrying no status yet are
+ * still reported when the default open filter is used.
+ */
+export async function getTasks(
+  ops: LogseqOperations,
+  options: GetTasksOptions = {}
+): Promise<Task[]> {
+  const statuses = options.statuses ?? OPEN_TASK_STATUSES;
+  const wanted = new Set<TaskStatus>(statuses);
+
+  const tasks = await queryTasks(ops, options.pageName);
+
+  return tasks.filter((task) => {
+    // A Task-tagged block with no status set is treated as open.
+    if (!task.status) return statuses === OPEN_TASK_STATUSES;
+    return wanted.has(task.status);
+  });
+}
+
+/**
+ * Creates a task.
+ *
+ * @remarks
+ * Creates a block, tags it with the Task class, then sets status, priority and
+ * dates as properties. The text is stored verbatim - do not prefix it with
+ * "TODO".
+ *
+ * @example
+ * ```typescript
+ * await ops.createTask({
+ *   pageName: "Project X",
+ *   content: "Write the migration guide",
+ *   status: "Doing",
+ *   priority: "High",
+ *   deadline: "2026-08-15",
+ * });
+ * ```
+ */
+export async function createTask(ops: LogseqOperations, options: CreateTaskOptions): Promise<Task> {
+  const status = options.status ?? "Todo";
+
+  const block = await ops.createBlock({
+    pageName: options.pageName,
+    content: options.content,
+    tags: [TASK_CLASS_UUID],
+  });
+
+  await setStatus(ops, block.uuid, status);
+
+  if (options.priority) {
+    await setTaskPriority(ops, block.uuid, options.priority);
+  }
+  if (options.deadline) {
+    await setTaskDeadline(ops, { uuid: block.uuid, date: options.deadline });
+  }
+  if (options.scheduled) {
+    await setTaskScheduled(ops, { uuid: block.uuid, date: options.scheduled });
+  }
+
+  const task: Task = {
+    uuid: block.uuid,
+    title: options.content,
+    status,
+    pageName: options.pageName,
+  };
+
+  if (options.priority) task.priority = options.priority;
+  if (options.deadline) task.deadline = options.deadline;
+  if (options.scheduled) task.scheduled = options.scheduled;
+
+  return task;
+}
+
+/**
+ * Writes a task's status property.
+ * @internal
+ */
+async function setStatus(ops: LogseqOperations, uuid: string, status: TaskStatus): Promise<void> {
+  // Status is a ref-valued closed-value property: it must be written with the
+  // numeric entity id of the target value. An ident or uuid silently no-ops.
+  const statusId = await ops.resolveStatusId(status);
+  await ops.setBlockProperty(uuid, STATUS_PROPERTY_IDENT, statusId);
+}
+
+/**
+ * Changes a task's status.
+ *
+ * @throws {LogseqNotFoundError} If the block doesn't exist
  */
 export async function markTask(
   ops: LogseqOperations,
   uuid: string,
-  marker: TaskMarker
+  status: TaskStatus
 ): Promise<void> {
   const block = await ops.getBlock(uuid);
   if (!block) {
     throw new LogseqNotFoundError("task", uuid);
   }
 
-  const parsed = parseTaskContent(block.content);
-  const newContent = buildTaskContent(marker, parsed.priority, parsed.description);
-
-  await ops.updateBlock({ uuid, content: newContent });
+  // Tolerate a plain block: tagging it makes it a task, which is what the
+  // caller clearly wants when setting a status.
+  await ops.addTag(uuid, TASK_CLASS_UUID);
+  await setStatus(ops, uuid, status);
 }
 
 /**
- * Changes multiple tasks' markers (status) in a single operation.
+ * Changes the status of several tasks.
  *
- * @param ops - LogseqOperations instance
- * @param uuids - Array of task block UUIDs to update
- * @param marker - New marker for all tasks
- * @returns Result with successful and failed UUIDs
+ * @returns Which uuids succeeded and which failed
  *
  * @remarks
- * Tasks are processed sequentially. If a task fails, the error is recorded
- * but processing continues for remaining tasks.
+ * Processed sequentially; a failure is recorded and the rest continue.
  */
 export async function markTasks(
   ops: LogseqOperations,
   uuids: string[],
-  marker: TaskMarker
+  status: TaskStatus
 ): Promise<MarkTasksResult> {
-  const result: MarkTasksResult = {
-    success: [],
-    failed: [],
-  };
+  const result: MarkTasksResult = { success: [], failed: [] };
 
   for (const uuid of uuids) {
     try {
-      await markTask(ops, uuid, marker);
+      await markTask(ops, uuid, status);
       result.success.push(uuid);
     } catch (error) {
       result.failed.push({
@@ -193,7 +259,10 @@ export async function markTasks(
 }
 
 /**
- * Sets or removes a task's priority.
+ * Sets or clears a task's priority.
+ *
+ * @param priority - New priority, or null to remove it
+ * @throws {LogseqNotFoundError} If the block doesn't exist
  */
 export async function setTaskPriority(
   ops: LogseqOperations,
@@ -205,215 +274,159 @@ export async function setTaskPriority(
     throw new LogseqNotFoundError("task", uuid);
   }
 
-  const parsed = parseTaskContent(block.content);
-  if (!parsed.marker) {
-    throw new LogseqValidationError("Block is not a task (no marker found)", "uuid");
+  if (priority === null) {
+    await ops.removeBlockProperty(uuid, PRIORITY_PROPERTY_IDENT);
+    return;
   }
 
-  const newContent = buildTaskContent(parsed.marker, priority ?? undefined, parsed.description);
-  await ops.updateBlock({ uuid, content: newContent });
+  const priorityId = await ops.resolvePriorityId(priority);
+  await ops.setBlockProperty(uuid, PRIORITY_PROPERTY_IDENT, priorityId);
 }
 
 /**
- * Updates or removes an org-mode style timestamp (SCHEDULED: or DEADLINE:) in block content.
- */
-function updateOrgTimestamp(
-  content: string,
-  type: "SCHEDULED" | "DEADLINE",
-  date: string | null
-): string {
-  // Pattern to match existing timestamp line (case-insensitive)
-  const pattern = new RegExp(`^${type}:\\s*<[^>]+>\\s*$`, "im");
-
-  // Remove existing timestamp line if present
-  let newContent = content.replace(pattern, "").trim();
-
-  // Also remove property-style format if present (scheduled:: or deadline::)
-  const propertyPattern = new RegExp(`^${type.toLowerCase()}::\\s*<[^>]+>\\s*$`, "im");
-  newContent = newContent.replace(propertyPattern, "").trim();
-
-  // Add new timestamp if date provided
-  if (date) {
-    newContent += `\n${type}: ${date}`;
-  }
-
-  return newContent;
-}
-
-/**
- * Sets or removes a task's deadline.
+ * Sets or clears a task's deadline.
+ *
+ * @throws {LogseqNotFoundError} If the block doesn't exist
  */
 export async function setTaskDeadline(
   ops: LogseqOperations,
   options: SetTaskDeadlineOptions
 ): Promise<void> {
-  const block = await ops.getBlock(options.uuid);
-  if (!block) {
-    throw new LogseqNotFoundError("task", options.uuid);
-  }
-
-  const newDate = options.date ? formatLogseqDate(options.date) : null;
-  const newContent = updateOrgTimestamp(block.content, "DEADLINE", newDate);
-
-  await ops.updateBlock({ uuid: options.uuid, content: newContent });
+  await setDateProperty(ops, options.uuid, DEADLINE_PROPERTY_IDENT, options.date);
 }
 
 /**
- * Sets or removes a task's scheduled date.
+ * Sets or clears a task's scheduled date.
+ *
+ * @throws {LogseqNotFoundError} If the block doesn't exist
  */
 export async function setTaskScheduled(
   ops: LogseqOperations,
   options: SetTaskScheduledOptions
 ): Promise<void> {
-  const block = await ops.getBlock(options.uuid);
-  if (!block) {
-    throw new LogseqNotFoundError("task", options.uuid);
-  }
-
-  const newDate = options.date ? formatLogseqDate(options.date) : null;
-  const newContent = updateOrgTimestamp(block.content, "SCHEDULED", newDate);
-
-  await ops.updateBlock({ uuid: options.uuid, content: newContent });
+  await setDateProperty(ops, options.uuid, SCHEDULED_PROPERTY_IDENT, options.date);
 }
 
 /**
- * Searches for tasks matching a query string.
+ * Writes a datetime property from an ISO date, or removes it.
+ * @internal
+ */
+async function setDateProperty(
+  ops: LogseqOperations,
+  uuid: string,
+  ident: string,
+  date: string | null
+): Promise<void> {
+  const block = await ops.getBlock(uuid);
+  if (!block) {
+    throw new LogseqNotFoundError("task", uuid);
+  }
+
+  if (date === null) {
+    await ops.removeBlockProperty(uuid, ident);
+    return;
+  }
+
+  await ops.setBlockProperty(uuid, ident, isoToEpochMs(date));
+}
+
+/**
+ * Searches tasks by substring.
+ *
+ * @param options.query - Text to look for in the task title
+ * @param options.statuses - Statuses to include (default: all)
+ * @param options.pageName - Limit to one page
  */
 export async function searchTasks(
   ops: LogseqOperations,
   options: SearchTasksOptions
 ): Promise<Task[]> {
-  const markers = options.markers ?? ["TODO", "DOING", "DONE", "CANCELED"];
-  const markersSet = markers.map((m) => `"${m}"`).join(" ");
-  const searchTerm = options.query.replace(/"/g, '\\"');
+  const statuses = options.statuses ?? [...TASK_STATUSES];
+  const wanted = new Set<TaskStatus>(statuses);
+  const needle = options.query.toLowerCase();
 
-  let query: string;
+  const tasks = await queryTasks(ops, options.pageName);
 
-  if (options.pageName) {
-    query = `
-      [:find (pull ?b [*]) ?page-name
-       :where
-       [?b :block/marker ?m]
-       [?b :block/content ?c]
-       [?b :block/page ?p]
-       [?p :block/name ?page-name]
-       [(= ?page-name "${options.pageName.toLowerCase()}")]
-       [(contains? #{${markersSet}} ?m)]
-       [(clojure.string/includes? ?c "${searchTerm}")]]
-    `;
-  } else {
-    query = `
-      [:find (pull ?b [*]) ?page-name
-       :where
-       [?b :block/marker ?m]
-       [?b :block/content ?c]
-       [?b :block/page ?p]
-       [?p :block/name ?page-name]
-       [(contains? #{${markersSet}} ?m)]
-       [(clojure.string/includes? ?c "${searchTerm}")]]
-    `;
-  }
-
-  const result = await ops.query(query);
-  const tasks: Task[] = [];
-
-  for (const [blockData, pageName] of result as Array<[Record<string, unknown>, string]>) {
-    const content = blockData.content as string;
-    const parsed = parseTaskContent(content);
-
-    if (!parsed.marker) continue;
-
-    const task: Task = {
-      uuid: blockData.uuid as string,
-      content,
-      marker: parsed.marker,
-      description: parsed.description,
-      pageName,
-    };
-
-    if (parsed.priority) {
-      task.priority = parsed.priority;
-    }
-
-    const deadline = parseLogseqDate(blockData.deadline as number | undefined);
-    if (deadline) {
-      task.deadline = deadline;
-    }
-
-    const scheduled = parseLogseqDate(blockData.scheduled as number | undefined);
-    if (scheduled) {
-      task.scheduled = scheduled;
-    }
-
-    tasks.push(task);
-  }
-
-  return tasks;
+  return tasks.filter((task) => {
+    if (!task.title.toLowerCase().includes(needle)) return false;
+    if (!task.status) return true;
+    return wanted.has(task.status);
+  });
 }
 
 /**
- * Gets tasks that are past their deadline.
+ * Gets open tasks whose deadline has passed.
+ *
+ * @remarks
+ * Done and Canceled tasks are never overdue.
  */
 export async function getOverdueTasks(ops: LogseqOperations): Promise<Task[]> {
   const today = getTodayIso();
-  const allTasks = await getTasks(ops, { markers: ["TODO", "DOING"] });
+  const tasks = await getTasks(ops, { statuses: [...OPEN_TASK_STATUSES] });
 
-  return allTasks
+  return tasks
     .filter((task) => task.deadline && task.deadline < today)
     .sort((a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? ""));
 }
 
 /**
- * Gets tasks due within a specified number of days.
+ * Gets tasks whose deadline falls within the next N days.
+ *
+ * @param options.days - Days to look ahead (default: 7)
+ * @param options.statuses - Statuses to include (default: the open statuses)
  */
 export async function getTasksDueSoon(
   ops: LogseqOperations,
   options?: GetTasksDueSoonOptions
 ): Promise<Task[]> {
   const days = options?.days ?? 7;
-  const markers = options?.markers ?? ["TODO", "DOING"];
+  const statuses = options?.statuses ?? [...OPEN_TASK_STATUSES];
 
   const today = getTodayIso();
-  const futureDate = new Date();
-  futureDate.setDate(futureDate.getDate() + days);
-  const endDate = `${futureDate.getFullYear()}-${String(futureDate.getMonth() + 1).padStart(2, "0")}-${String(futureDate.getDate()).padStart(2, "0")}`;
+  const endDate = addDaysIso(today, days);
 
-  const allTasks = await getTasks(ops, { markers });
+  const tasks = await getTasks(ops, { statuses });
 
-  return allTasks
+  return tasks
     .filter((task) => task.deadline && task.deadline >= today && task.deadline <= endDate)
     .sort((a, b) => (a.deadline ?? "").localeCompare(b.deadline ?? ""));
 }
 
 /**
- * Gets aggregated statistics about tasks.
+ * Aggregates task counts by status and priority.
+ *
+ * @param pageName - Limit stats to one page
  */
 export async function getTaskStats(ops: LogseqOperations, pageName?: string): Promise<TaskStats> {
-  const options: GetTasksOptions = {
-    markers: ["TODO", "DOING", "DONE", "CANCELED"],
-  };
-  if (pageName) {
-    options.pageName = pageName;
-  }
-
-  const tasks = await getTasks(ops, options);
+  const tasks = await queryTasks(ops, pageName);
   const today = getTodayIso();
+
+  const byStatus = Object.fromEntries(TASK_STATUSES.map((s) => [s, 0])) as Record<
+    TaskStatus,
+    number
+  >;
+  const byPriority = Object.fromEntries([...TASK_PRIORITIES, "none"].map((p) => [p, 0])) as Record<
+    TaskPriority | "none",
+    number
+  >;
 
   const stats: TaskStats = {
     total: tasks.length,
-    byMarker: { TODO: 0, DOING: 0, DONE: 0, CANCELED: 0 },
-    byPriority: { A: 0, B: 0, C: 0, none: 0 },
+    byStatus,
+    byPriority,
     withDeadline: 0,
     overdue: 0,
   };
 
+  const closed = new Set<TaskStatus>(CLOSED_TASK_STATUSES);
+
   for (const task of tasks) {
-    stats.byMarker[task.marker]++;
+    if (task.status) stats.byStatus[task.status]++;
     stats.byPriority[task.priority ?? "none"]++;
 
     if (task.deadline) {
       stats.withDeadline++;
-      if (task.deadline < today && (task.marker === "TODO" || task.marker === "DOING")) {
+      if (task.deadline < today && !(task.status && closed.has(task.status))) {
         stats.overdue++;
       }
     }

@@ -91,7 +91,7 @@ export async function handlePageTools(
         `📄 **${context.page.name}**`,
         ``,
         `**Properties:**`,
-        ...Object.entries(context.page.properties).map(([k, v]) => `  ${k}:: ${v}`),
+        ...Object.entries(context.page.properties).map(([k, v]) => `  ${k}: ${v}`),
         ``,
         `**Content:**`,
         context.page.content || "(empty)",
@@ -124,20 +124,20 @@ export async function handlePageTools(
     case "list_pages": {
       validate(listPagesSchema, args);
       const pages = await ops.listPages();
-      const pageNames = pages.map((p) => p.name).sort();
       return {
-        content: [{ type: "text", text: JSON.stringify(pageNames, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(pages, null, 2) }],
       };
     }
 
     case "create_page": {
-      const { pageName, content, blocks } = validate(createPageSchema, args);
+      const { pageName, content, tags, properties, blocks } = validate(createPageSchema, args);
 
-      // Use options object if blocks provided, otherwise use simple signature
       if (blocks && blocks.length > 0) {
         const result = (await ops.createPage({
           pageName,
           content,
+          ...(tags && { tags }),
+          ...(properties && { properties }),
           blocks: blocks as BlockNode[],
         })) as CreatePageResult;
 
@@ -145,16 +145,20 @@ export async function handlePageTools(
           content: [
             {
               type: "text",
-              text: `Created page: ${result.page.name} with ${result.blocksCreated} blocks.\nRoot blocks:\n${JSON.stringify(result.rootBlocks, null, 2)}`,
+              text: `Created page: ${result.page.title} with ${result.blocksCreated} blocks.\nRoot blocks:\n${JSON.stringify(result.rootBlocks, null, 2)}`,
             },
           ],
         };
       }
 
-      // Simple case: no blocks
-      const page = (await ops.createPage(pageName, content)) as Page;
+      const page = (await ops.createPage({
+        pageName,
+        content,
+        ...(tags && { tags }),
+        ...(properties && { properties }),
+      })) as Page;
       return {
-        content: [{ type: "text", text: `Created page: ${page.name}` }],
+        content: [{ type: "text", text: `Created page: ${page.title}` }],
       };
     }
 
@@ -167,11 +171,16 @@ export async function handlePageTools(
     }
 
     case "create_block": {
-      const { content, pageName, parentBlockUuid } = validate(createBlockSchema, args);
+      const { content, pageName, parentBlockUuid, tags, properties } = validate(
+        createBlockSchema,
+        args
+      );
       const block = await ops.createBlock({
         content,
         ...(pageName && { pageName }),
         ...(parentBlockUuid && { parentBlockUuid }),
+        ...(tags && { tags }),
+        ...(properties && { properties }),
       });
       return {
         content: [{ type: "text", text: `Created block with UUID: ${block.uuid}` }],
@@ -179,8 +188,12 @@ export async function handlePageTools(
     }
 
     case "update_block": {
-      const { uuid, content } = validate(updateBlockSchema, args);
-      await ops.updateBlock({ uuid, content });
+      const { uuid, content, properties } = validate(updateBlockSchema, args);
+      await ops.updateBlock({
+        uuid,
+        ...(content !== undefined && { content }),
+        ...(properties && { properties }),
+      });
       return {
         content: [{ type: "text", text: `Updated block: ${uuid}` }],
       };
@@ -219,17 +232,18 @@ export async function handlePageTools(
     case "get_graph_stats": {
       validate(getGraphStatsSchema, args);
       const stats = await ops.getGraphStats();
-      const typeEntries = Object.entries(stats.pagesByType) as [string, number][];
+      const tagEntries = Object.entries(stats.pagesByTag) as [string, number][];
       const summary = [
         `📊 Graph Statistics`,
         ``,
         `Total Pages: ${stats.totalPages}`,
         `Journal Pages: ${stats.journalPages}`,
+        `Tasks: ${stats.tasks}`,
         `Orphan Pages: ${stats.orphanPages} (no incoming links)`,
-        `Missing Pages: ${stats.missingPages} (referenced but don't exist)`,
+        `Empty Referenced Pages: ${stats.missingPages}`,
         ``,
-        `Pages by Type:`,
-        ...typeEntries.sort((a, b) => b[1] - a[1]).map(([type, count]) => `  ${type}: ${count}`),
+        `Pages by Tag:`,
+        ...tagEntries.sort((a, b) => b[1] - a[1]).map(([tag, count]) => `  ${tag}: ${count}`),
       ].join("\n");
 
       return {
@@ -244,12 +258,14 @@ export async function handlePageTools(
 
       if (result.total === 0) {
         return {
-          content: [{ type: "text", text: `No missing pages found with ${minRefs}+ references.` }],
+          content: [
+            { type: "text", text: `No empty referenced pages found with ${minRefs}+ references.` },
+          ],
         };
       }
 
       const lines = [
-        `🔍 Found ${result.total} missing pages (min ${minRefs} references):`,
+        `🔍 Found ${result.total} empty referenced pages (min ${minRefs} references):`,
         ``,
         ...result.missingPages.map(
           (p) =>
@@ -303,9 +319,9 @@ export async function handlePageTools(
         `🏝️ Found ${result.total} orphan pages (no incoming links):`,
         ``,
         ...result.orphanPages.map((p) => {
-          const typeStr = p.type ? ` (${p.type})` : "";
+          const tagStr = p.tags && p.tags.length > 0 ? ` (${p.tags.join(", ")})` : "";
           const journalStr = p.isJournal ? " [journal]" : "";
-          return `• **${p.name}**${typeStr}${journalStr}`;
+          return `• **${p.name}**${tagStr}${journalStr}`;
         }),
       ];
 
@@ -322,7 +338,7 @@ export async function handlePageTools(
       const lines = [
         `✅ Updated properties on "${result.pageName}" (${result.changed} changed):`,
         ``,
-        ...propEntries.map(([k, v]) => `  ${k}:: ${v}`),
+        ...propEntries.map(([k, v]) => `  ${k}: ${v}`),
       ];
 
       return {

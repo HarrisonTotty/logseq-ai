@@ -1,13 +1,38 @@
 // Client
-export { LogseqClient } from "./logseq-client.js";
+export { LogseqClient, stripSearchHighlights } from "./logseq-client.js";
 
 // Operations
 export {
   LogseqOperations,
-  parseTaskContent,
-  buildTaskContent,
-  formatJournalName,
+  formatJournalTitle,
+  isoToEpochMs,
+  epochMsToIso,
+  journalDayToIso,
+  isoToJournalDay,
+  escapeQueryString,
 } from "./operations/index.js";
+
+// DB graph vocabulary
+export {
+  TASK_STATUSES,
+  TASK_PRIORITIES,
+  OPEN_TASK_STATUSES,
+  CLOSED_TASK_STATUSES,
+  STATUS_IDENTS,
+  PRIORITY_IDENTS,
+  IDENT_TO_STATUS,
+  IDENT_TO_PRIORITY,
+  TASK_CLASS_IDENT,
+  TASK_CLASS_UUID,
+  TEMPLATE_CLASS_IDENT,
+  STATUS_PROPERTY_IDENT,
+  PRIORITY_PROPERTY_IDENT,
+  DEADLINE_PROPERTY_IDENT,
+  SCHEDULED_PROPERTY_IDENT,
+  normalizeStatus,
+  normalizePriority,
+  IdentResolver,
+} from "./db-idents.js";
 
 // Errors
 export {
@@ -24,6 +49,7 @@ export {
 export type {
   Block,
   Page,
+  PageData,
   SearchResult,
   LogseqClientConfig,
   CreateBlockOptions,
@@ -33,16 +59,13 @@ export type {
   QueryResult,
   // Task types
   Task,
-  TaskMarker,
+  TaskStatus,
   TaskPriority,
   GetTasksOptions,
   CreateTaskOptions,
   SetTaskDeadlineOptions,
   SetTaskScheduledOptions,
-  // Search & Discovery types
   SearchTasksOptions,
-  PageLinks,
-  // Task Analytics types
   TaskStats,
   GetTasksDueSoonOptions,
   MarkTasksResult,
@@ -50,32 +73,28 @@ export type {
   JournalPage,
   GetRecentJournalsOptions,
   BlockBacklinks,
-  // Bulk block creation types
+  PageLinks,
+  // Bulk block creation
   BlockNode,
   CreateBlocksResult,
-  // Page creation types
+  // Page creation
   CreatePageOptions,
   CreatePageResult,
-  // Batch page retrieval types
+  // Batch page retrieval
   GetPagesResult,
   GetPagesResultItem,
-  // Graph stats types
+  // Graph analysis
   GraphStats,
-  // Missing pages types
   MissingPage,
   FindMissingPagesResult,
-  // Find pages by properties types
   FindPagesByPropertiesOptions,
   FindPagesByPropertiesResult,
   PageWithProperties,
-  // Orphan pages types
   FindOrphanPagesOptions,
   FindOrphanPagesResult,
   OrphanPage,
-  // Update page properties types
   UpdatePagePropertiesOptions,
   UpdatePagePropertiesResult,
-  // Page with context types
   PageWithContext,
   BacklinkReference,
   // Template types

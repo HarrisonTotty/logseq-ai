@@ -1,17 +1,30 @@
 /**
  * Template tool definitions.
+ *
+ * @remarks
+ * In a DB graph a template is a node tagged with Logseq's built-in Template
+ * class; its child blocks are the body. Placeholders use `{{name}}` syntax and
+ * are substituted textually when the template is applied.
+ *
  * @module
  */
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 
+const variablesSchema = {
+  type: "object" as const,
+  description:
+    "Values substituted for {{placeholder}} occurrences in the template body. " +
+    "Example: { project: 'Apollo' } replaces {{project}}.",
+  additionalProperties: { type: "string" as const },
+};
+
 export const templateTools: Tool[] = [
   {
     name: "list_templates",
     description:
-      "List all templates defined in the Logseq graph. " +
-      "Returns template names, whether they use Full House features, and fillable properties. " +
-      "Use this to discover available templates before using create_page_from_template.",
+      "List the graph's templates. A template is a node tagged with Logseq's Template class; " +
+      "its child blocks are the body that gets copied.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -20,15 +33,14 @@ export const templateTools: Tool[] = [
   {
     name: "get_template",
     description:
-      "Get detailed information about a specific template. " +
-      "Returns the template structure, Full House expressions used, and fillable properties. " +
-      "Use this to understand a template before creating a page from it.",
+      "Get one template's body and the {{placeholders}} it uses. " +
+      "Call this before applying a template to see which variables it expects.",
     inputSchema: {
       type: "object",
       properties: {
         name: {
           type: "string",
-          description: "Name of the template to retrieve",
+          description: "Name of the template (the template node's title)",
         },
       },
       required: ["name"],
@@ -37,10 +49,8 @@ export const templateTools: Tool[] = [
   {
     name: "create_page_from_template",
     description:
-      "Create a new page using a template. " +
-      "Fetches the template, substitutes variables into empty properties, and creates the page with template blocks. " +
-      "Full House expressions (like c.page.name, date.now) are preserved for Full House to render. " +
-      "Use list_templates to see available templates first.",
+      "Create a page and populate it with a template's blocks, substituting {{placeholders}}. " +
+      "Placeholders with no supplied value are left in the text and reported back.",
     inputSchema: {
       type: "object",
       properties: {
@@ -50,14 +60,9 @@ export const templateTools: Tool[] = [
         },
         template: {
           type: "string",
-          description: "Name of the template to use (e.g., 'person', 'project', 'jira')",
+          description: "Name of the template to apply",
         },
-        variables: {
-          type: "object",
-          description:
-            "Optional values to fill empty properties. Example: { 'job-title': 'Engineer', 'team': '[[MLOps]]' }",
-          additionalProperties: { type: "string" },
-        },
+        variables: variablesSchema,
       },
       required: ["pageName", "template"],
     },
@@ -65,38 +70,30 @@ export const templateTools: Tool[] = [
   {
     name: "create_blocks_from_template",
     description:
-      "Insert template blocks into an existing page. " +
-      "Use this to add structured content like meeting notes, task lists, or sections to a page. " +
-      "Can append to page, or insert under a specific heading. " +
-      "Full House expressions are preserved for Full House to render.",
+      "Add a template's blocks to an existing page, substituting {{placeholders}}. " +
+      "Insert at the end (append), the top (prepend), or nested under an existing heading block.",
     inputSchema: {
       type: "object",
       properties: {
         pageName: {
           type: "string",
-          description: "Name of the existing page to add blocks to",
+          description: "Page to add the blocks to (must already exist)",
         },
         template: {
           type: "string",
-          description: "Name of the template to use (e.g., 'meeting', 'daily')",
+          description: "Name of the template to apply",
         },
         insertPosition: {
           type: "string",
           enum: ["append", "prepend", "under-heading"],
-          description:
-            "Where to insert blocks: 'append' (default) adds to end, 'under-heading' adds as children of a heading block",
+          description: "Where to insert the blocks (default: append)",
         },
         heading: {
           type: "string",
           description:
-            "Heading to insert under (required if insertPosition is 'under-heading'). Example: '## Notes'",
+            "Heading block to nest the blocks under. Required when insertPosition is 'under-heading'.",
         },
-        variables: {
-          type: "object",
-          description:
-            "Optional values to fill empty properties. Example: { 'owner': '[[John]]', 'date': '2025-12-05' }",
-          additionalProperties: { type: "string" },
-        },
+        variables: variablesSchema,
       },
       required: ["pageName", "template"],
     },

@@ -1,159 +1,168 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
-import { LogseqOperations, parseTaskContent, buildTaskContent } from "../operations/index.js";
+import { LogseqOperations } from "../operations/index.js";
 import {
-  mockPage,
-  mockBlock,
-  mockTaskBlock,
-  mockTaskQueryResult,
-  createMockFetch,
-} from "./mocks.js";
+  normalizeStatus,
+  normalizePriority,
+  STATUS_IDENTS,
+  PRIORITY_IDENTS,
+  STATUS_PROPERTY_IDENT,
+  PRIORITY_PROPERTY_IDENT,
+  DEADLINE_PROPERTY_IDENT,
+  TASK_CLASS_UUID,
+  IdentResolver,
+} from "../db-idents.js";
+import { isoToEpochMs, epochMsToIso } from "../operations/helpers.js";
+import { mockTaskQueryResult, mockIdentResolutionResult } from "./mocks.js";
 
 // =============================================================================
-// Unit Tests for Task Parsing Helpers
+// Vocabulary normalization
 // =============================================================================
 
-describe("parseTaskContent", () => {
-  it("parses TODO with priority and description", () => {
-    const result = parseTaskContent("TODO [#A] Complete the report");
-    expect(result).toEqual({
-      marker: "TODO",
-      priority: "A",
-      description: "Complete the report",
-    });
+describe("normalizeStatus", () => {
+  it("accepts native names", () => {
+    expect(normalizeStatus("Doing")).toBe("Doing");
+    expect(normalizeStatus("In Review")).toBe("In Review");
   });
 
-  it("parses DOING without priority", () => {
-    const result = parseTaskContent("DOING Review pull request");
-    expect(result).toEqual({
-      marker: "DOING",
-      description: "Review pull request",
-    });
+  it("is case-insensitive", () => {
+    expect(normalizeStatus("doing")).toBe("Doing");
+    expect(normalizeStatus("BACKLOG")).toBe("Backlog");
   });
 
-  it("parses DONE with priority B", () => {
-    const result = parseTaskContent("DONE [#B] Write tests");
-    expect(result).toEqual({
-      marker: "DONE",
-      priority: "B",
-      description: "Write tests",
-    });
+  it("accepts the ident-style spelling", () => {
+    expect(normalizeStatus("in-review")).toBe("In Review");
+    expect(normalizeStatus("in_review")).toBe("In Review");
   });
 
-  it("parses CANCELED task", () => {
-    const result = parseTaskContent("CANCELED Old feature");
-    expect(result).toEqual({
-      marker: "CANCELED",
-      description: "Old feature",
-    });
+  it("maps legacy file-graph markers", () => {
+    expect(normalizeStatus("TODO")).toBe("Todo");
+    expect(normalizeStatus("DOING")).toBe("Doing");
+    expect(normalizeStatus("DONE")).toBe("Done");
+    expect(normalizeStatus("CANCELED")).toBe("Canceled");
+    expect(normalizeStatus("LATER")).toBe("Todo");
+    expect(normalizeStatus("NOW")).toBe("Doing");
+    expect(normalizeStatus("WAITING")).toBe("In Review");
   });
 
-  it("parses LATER marker", () => {
-    const result = parseTaskContent("LATER [#C] Low priority item");
-    expect(result).toEqual({
-      marker: "LATER",
-      priority: "C",
-      description: "Low priority item",
-    });
-  });
-
-  it("returns content as description when no marker", () => {
-    const result = parseTaskContent("Just a regular block");
-    expect(result).toEqual({
-      description: "Just a regular block",
-    });
-  });
-
-  it("handles empty content", () => {
-    const result = parseTaskContent("");
-    expect(result).toEqual({
-      description: "",
-    });
-  });
-
-  it("handles marker with no description", () => {
-    const result = parseTaskContent("TODO");
-    expect(result).toEqual({
-      marker: "TODO",
-      description: "",
-    });
-  });
-
-  it("handles marker with priority but no description", () => {
-    const result = parseTaskContent("TODO [#A]");
-    expect(result).toEqual({
-      marker: "TODO",
-      priority: "A",
-      description: "",
-    });
-  });
-
-  it("strips duplicate markers from description (DONE DOING bug)", () => {
-    // This was a bug where marking a DOING task as DONE would result in "DONE DOING task"
-    const result = parseTaskContent("DONE DOING **Meet your manager**");
-    expect(result).toEqual({
-      marker: "DONE",
-      description: "**Meet your manager**",
-    });
-  });
-
-  it("strips multiple duplicate markers", () => {
-    const result = parseTaskContent("DONE DOING TODO [#A] Some task");
-    expect(result).toEqual({
-      marker: "DONE",
-      description: "Some task",
-    });
-  });
-
-  it("strips duplicate markers case-insensitively", () => {
-    const result = parseTaskContent("DONE doing Some task");
-    expect(result).toEqual({
-      marker: "DONE",
-      description: "Some task",
-    });
+  it("returns undefined for unknown input", () => {
+    expect(normalizeStatus("NOPE")).toBeUndefined();
   });
 });
 
-describe("buildTaskContent", () => {
-  it("builds content with marker and priority", () => {
-    const result = buildTaskContent("TODO", "A", "Complete the report");
-    expect(result).toBe("TODO [#A] Complete the report");
+describe("normalizePriority", () => {
+  it("accepts native names case-insensitively", () => {
+    expect(normalizePriority("High")).toBe("High");
+    expect(normalizePriority("urgent")).toBe("Urgent");
   });
 
-  it("builds content without priority", () => {
-    const result = buildTaskContent("DOING", undefined, "Review PR");
-    expect(result).toBe("DOING Review PR");
+  it("maps legacy letters, folding A onto High", () => {
+    expect(normalizePriority("A")).toBe("High");
+    expect(normalizePriority("B")).toBe("Medium");
+    expect(normalizePriority("C")).toBe("Low");
   });
 
-  it("builds content with DONE marker", () => {
-    const result = buildTaskContent("DONE", "B", "Finished task");
-    expect(result).toBe("DONE [#B] Finished task");
-  });
-
-  it("builds content with CANCELED marker", () => {
-    const result = buildTaskContent("CANCELED", undefined, "Dropped feature");
-    expect(result).toBe("CANCELED Dropped feature");
-  });
-
-  it("handles empty description", () => {
-    const result = buildTaskContent("TODO", "A", "");
-    expect(result).toBe("TODO [#A] ");
+  it("returns undefined for unknown input", () => {
+    expect(normalizePriority("Z")).toBeUndefined();
   });
 });
 
 // =============================================================================
-// Integration Tests for Task Operations
+// Date conversion
 // =============================================================================
 
-describe("LogseqOperations - Task Management", () => {
-  let client: LogseqClient;
-  let ops: LogseqOperations;
+describe("date conversion", () => {
+  it("converts ISO dates to UTC-midnight epoch milliseconds", () => {
+    expect(isoToEpochMs("2026-07-27")).toBe(Date.UTC(2026, 6, 27));
+  });
+
+  it("round-trips through epoch milliseconds", () => {
+    expect(epochMsToIso(isoToEpochMs("2026-01-05"))).toBe("2026-01-05");
+  });
+
+  it("returns undefined for a missing value", () => {
+    expect(epochMsToIso(undefined)).toBeUndefined();
+    expect(epochMsToIso(null)).toBeUndefined();
+  });
+
+  it("rejects malformed dates", () => {
+    expect(() => isoToEpochMs("27/07/2026")).toThrow(/YYYY-MM-DD/);
+  });
+});
+
+// =============================================================================
+// IdentResolver
+// =============================================================================
+
+describe("IdentResolver", () => {
+  it("resolves status and priority idents to numeric entity ids", async () => {
+    const runQuery = vi.fn(async () => mockIdentResolutionResult);
+    const resolver = new IdentResolver(runQuery);
+
+    expect(await resolver.resolveStatus("Backlog")).toBe(75);
+    expect(await resolver.resolvePriority("Low")).toBe(82);
+  });
+
+  it("loads once and caches", async () => {
+    const runQuery = vi.fn(async () => mockIdentResolutionResult);
+    const resolver = new IdentResolver(runQuery);
+
+    await resolver.resolveStatus("Todo");
+    await resolver.resolveStatus("Doing");
+    await resolver.resolvePriority("High");
+
+    expect(runQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it("throws a graph-shaped error when a value is absent", async () => {
+    const resolver = new IdentResolver(async () => []);
+    await expect(resolver.resolveStatus("Todo")).rejects.toThrow(/DB graph/);
+  });
+
+  it("allows a retry after a failed load", async () => {
+    let calls = 0;
+    const resolver = new IdentResolver(async () => {
+      calls++;
+      if (calls === 1) throw new Error("boom");
+      return mockIdentResolutionResult;
+    });
+
+    await expect(resolver.resolveStatus("Todo")).rejects.toThrow("boom");
+    expect(await resolver.resolveStatus("Todo")).toBe(76);
+  });
+});
+
+// =============================================================================
+// Task operations
+// =============================================================================
+
+/**
+ * Records every API call and answers with canned responses keyed by method.
+ */
+function stubFetch(responses: Record<string, unknown>) {
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+
+  const fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
+    const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
+    calls.push({ method: body.method, args: body.args });
+
+    const value = Object.prototype.hasOwnProperty.call(responses, body.method)
+      ? responses[body.method]
+      : null;
+
+    return new Response(JSON.stringify(value ?? null), { status: 200 });
+  };
+
+  return { fetchImpl, calls };
+}
+
+describe("task operations", () => {
   let originalFetch: typeof global.fetch;
+  let ops: LogseqOperations;
 
   beforeEach(() => {
-    client = new LogseqClient({ baseUrl: "http://localhost:12315" });
-    ops = new LogseqOperations(client);
     originalFetch = global.fetch;
+    ops = new LogseqOperations(new LogseqClient({ baseUrl: "http://localhost:12315" }));
   });
 
   afterEach(() => {
@@ -162,287 +171,278 @@ describe("LogseqOperations - Task Management", () => {
   });
 
   describe("getTasks", () => {
-    it("returns all tasks when no options provided", async () => {
-      const responses = new Map([["logseq.DB.datascriptQuery", mockTaskQueryResult]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("maps status and priority idents back to names", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": mockTaskQueryResult,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const tasks = await ops.getTasks({ statuses: ["Todo", "Doing", "Done"] });
+
+      expect(tasks).toHaveLength(3);
+      expect(tasks[0]).toMatchObject({
+        title: "Complete the report",
+        status: "Todo",
+        priority: "High",
+        pageName: "Test Page",
+      });
+      expect(tasks[1]?.status).toBe("Doing");
+    });
+
+    it("filters by status", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": mockTaskQueryResult,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const tasks = await ops.getTasks({ statuses: ["Doing"] });
+
+      expect(tasks.map((t) => t.title)).toEqual(["Review PR"]);
+    });
+
+    it("excludes closed tasks by default", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": mockTaskQueryResult,
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
       const tasks = await ops.getTasks();
 
-      expect(tasks).toHaveLength(2);
-      const task0 = tasks[0]!;
-      const task1 = tasks[1]!;
-      expect(task0.uuid).toBe("task-uuid-001");
-      expect(task0.marker).toBe("TODO");
-      expect(task0.priority).toBe("A");
-      expect(task0.description).toBe("Complete the report");
-      expect(task1.uuid).toBe("task-uuid-002");
-      expect(task1.marker).toBe("DOING");
+      expect(tasks.map((t) => t.title)).toEqual(["Complete the report", "Review PR"]);
     });
 
-    it("filters by page name", async () => {
-      const responses = new Map([["logseq.DB.datascriptQuery", [mockTaskQueryResult[0]]]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("converts a deadline from epoch milliseconds to an ISO date", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": mockTaskQueryResult,
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      const tasks = await ops.getTasks({ pageName: "test page" });
+      const tasks = await ops.getTasks({ statuses: ["Done"] });
 
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]!.pageName).toBe("test page");
+      expect(tasks[0]?.deadline).toBe("2026-07-01");
     });
 
-    it("filters by markers", async () => {
-      const responses = new Map([["logseq.DB.datascriptQuery", [mockTaskQueryResult[1]]]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("scopes the query to a page when asked", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [],
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      const tasks = await ops.getTasks({ markers: ["DOING"] });
+      await ops.getTasks({ pageName: "Project" });
 
-      expect(tasks).toHaveLength(1);
-      expect(tasks[0]!.marker).toBe("DOING");
+      expect(calls[0]?.args[0]).toContain('(= ?page-title "Project")');
+    });
+
+    it("escapes quotes in the page name", async () => {
+      const { fetchImpl, calls } = stubFetch({ "logseq.DB.datascriptQuery": [] });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.getTasks({ pageName: 'He said "hi"' });
+
+      expect(calls[0]?.args[0]).toContain('\\"hi\\"');
     });
   });
 
   describe("createTask", () => {
-    it("creates a basic task", async () => {
-      const createdBlock = { ...mockBlock, uuid: "new-task-uuid", content: "TODO New task" };
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getPage", mockPage],
-        ["logseq.Editor.appendBlockInPage", createdBlock],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const task = await ops.createTask({
-        pageName: "Test Page",
-        content: "New task",
+    it("tags the block with the Task class and sets status by entity id", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.appendBlockInPage": { id: 1, uuid: "task-uuid", title: "Write docs" },
+        "logseq.DB.datascriptQuery": mockIdentResolutionResult,
       });
+      global.fetch = fetchImpl as typeof fetch;
 
-      expect(task.uuid).toBe("new-task-uuid");
-      expect(task.marker).toBe("TODO");
-      expect(task.description).toBe("New task");
+      const task = await ops.createTask({ pageName: "Project", content: "Write docs" });
+
+      const tagCall = calls.find((c) => c.method === "logseq.Editor.addBlockTag");
+      expect(tagCall?.args).toEqual(["task-uuid", TASK_CLASS_UUID]);
+
+      const statusCall = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
+      expect(statusCall?.args[1]).toBe(STATUS_PROPERTY_IDENT.replace(/^:/, ""));
+      // Ref-valued properties must be written with the numeric entity id.
+      expect(statusCall?.args[2]).toBe(76);
+
+      expect(task).toMatchObject({ uuid: "task-uuid", status: "Todo" });
     });
 
-    it("creates a task with priority", async () => {
-      const createdBlock = {
-        ...mockBlock,
-        uuid: "new-task-uuid",
-        content: "TODO [#A] Important task",
-      };
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getPage", mockPage],
-        ["logseq.Editor.appendBlockInPage", createdBlock],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const task = await ops.createTask({
-        pageName: "Test Page",
-        content: "Important task",
-        priority: "A",
+    it("does not put a TODO prefix in the block text", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.appendBlockInPage": { id: 1, uuid: "task-uuid", title: "Write docs" },
+        "logseq.DB.datascriptQuery": mockIdentResolutionResult,
       });
+      global.fetch = fetchImpl as typeof fetch;
 
-      expect(task.priority).toBe("A");
-      expect(task.content).toBe("TODO [#A] Important task");
+      await ops.createTask({ pageName: "Project", content: "Write docs" });
+
+      const appendCall = calls.find((c) => c.method === "logseq.Editor.appendBlockInPage");
+      expect(appendCall?.args[1]).toBe("Write docs");
     });
 
-    it("creates a task with deadline", async () => {
-      const createdBlock = {
-        ...mockBlock,
-        uuid: "new-task-uuid",
-        content: "TODO Task with deadline",
-      };
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getPage", mockPage],
-        ["logseq.Editor.appendBlockInPage", createdBlock],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("writes priority and deadline when supplied", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.appendBlockInPage": { id: 1, uuid: "task-uuid", title: "Ship it" },
+        "logseq.Editor.getBlock": { id: 1, uuid: "task-uuid", title: "Ship it" },
+        "logseq.DB.datascriptQuery": mockIdentResolutionResult,
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      const task = await ops.createTask({
-        pageName: "Test Page",
-        content: "Task with deadline",
-        deadline: "2024-12-15",
+      await ops.createTask({
+        pageName: "Project",
+        content: "Ship it",
+        priority: "Urgent",
+        deadline: "2026-08-15",
       });
 
-      expect(task.deadline).toBe("2024-12-15");
+      const propertyCalls = calls.filter((c) => c.method === "logseq.Editor.upsertBlockProperty");
+
+      const priorityCall = propertyCalls.find(
+        (c) => c.args[1] === PRIORITY_PROPERTY_IDENT.replace(/^:/, "")
+      );
+      expect(priorityCall?.args[2]).toBe(85);
+
+      const deadlineCall = propertyCalls.find(
+        (c) => c.args[1] === DEADLINE_PROPERTY_IDENT.replace(/^:/, "")
+      );
+      expect(deadlineCall?.args[2]).toBe(Date.UTC(2026, 7, 15));
     });
   });
 
   describe("markTask", () => {
-    it("marks task as DOING", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("sets the status property to the matching entity id", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getBlock": { id: 1, uuid: "task-uuid", title: "Some task" },
+        "logseq.DB.datascriptQuery": mockIdentResolutionResult,
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(ops.markTask("task-uuid-001", "DOING")).resolves.toBeUndefined();
+      await ops.markTask("task-uuid", "Done");
+
+      const statusCall = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
+      expect(statusCall?.args[2]).toBe(79);
     });
 
-    it("marks task as DONE", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("throws when the block does not exist", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.Editor.getBlock": null });
+      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(ops.markTask("task-uuid-001", "DONE")).resolves.toBeUndefined();
-    });
-
-    it("throws when task not found", async () => {
-      const responses = new Map([["logseq.Editor.getBlock", null]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      await expect(ops.markTask("nonexistent", "DONE")).rejects.toThrow("task not found");
+      await expect(ops.markTask("missing", "Done")).rejects.toThrow(/not found/);
     });
   });
 
   describe("markTasks", () => {
-    it("marks multiple tasks successfully", async () => {
-      // For multiple tasks, we need a dynamic mock that returns the right task for each getBlock call
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("reports per-uuid successes and failures", async () => {
+      const fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
+        const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
 
-      const result = await ops.markTasks(["task-1", "task-2", "task-3"], "DONE");
-
-      expect(result.success).toEqual(["task-1", "task-2", "task-3"]);
-      expect(result.failed).toEqual([]);
-    });
-
-    it("handles partial failures", async () => {
-      let getBlockCallCount = 0;
-      global.fetch = vi.fn(async (_url: string, options?: RequestInit) => {
-        const body = options?.body ? JSON.parse(options.body as string) : {};
-        const method = body.method as string;
-
-        if (method === "logseq.Editor.getBlock") {
-          getBlockCallCount++;
-          // First call succeeds, second returns null (not found)
-          if (getBlockCallCount === 1) {
-            return new Response(JSON.stringify(mockTaskBlock), { status: 200 });
-          }
-          return new Response(JSON.stringify(null), { status: 200 });
+        if (body.method === "logseq.Editor.getBlock") {
+          const uuid = body.args[0] as string;
+          const value = uuid === "bad" ? null : { id: 1, uuid, title: "t" };
+          return new Response(JSON.stringify(value), { status: 200 });
         }
-        if (method === "logseq.Editor.updateBlock") {
-          return new Response(JSON.stringify(null), { status: 200 });
+        if (body.method === "logseq.DB.datascriptQuery") {
+          return new Response(JSON.stringify(mockIdentResolutionResult), { status: 200 });
         }
         return new Response(JSON.stringify(null), { status: 200 });
-      }) as typeof fetch;
+      };
+      global.fetch = fetchImpl as typeof fetch;
 
-      const result = await ops.markTasks(["task-1", "nonexistent"], "DONE");
+      const result = await ops.markTasks(["good", "bad"], "Done");
 
-      expect(result.success).toEqual(["task-1"]);
+      expect(result.success).toEqual(["good"]);
       expect(result.failed).toHaveLength(1);
-      expect(result.failed[0]!.uuid).toBe("nonexistent");
-      expect(result.failed[0]!.error).toContain("not found");
-    });
-
-    it("handles empty array", async () => {
-      const result = await ops.markTasks([], "DONE");
-
-      expect(result.success).toEqual([]);
-      expect(result.failed).toEqual([]);
-    });
-
-    it("handles all failures", async () => {
-      const responses = new Map<string, unknown>([["logseq.Editor.getBlock", null]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      const result = await ops.markTasks(["bad-1", "bad-2"], "DONE");
-
-      expect(result.success).toEqual([]);
-      expect(result.failed).toHaveLength(2);
-      expect(result.failed[0]!.uuid).toBe("bad-1");
-      expect(result.failed[1]!.uuid).toBe("bad-2");
+      expect(result.failed[0]?.uuid).toBe("bad");
     });
   });
 
   describe("setTaskPriority", () => {
-    it("sets priority to A", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("removes the property when priority is null", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getBlock": { id: 1, uuid: "task-uuid", title: "t" },
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(ops.setTaskPriority("task-uuid-001", "A")).resolves.toBeUndefined();
-    });
+      await ops.setTaskPriority("task-uuid", null);
 
-    it("removes priority when null", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      await expect(ops.setTaskPriority("task-uuid-001", null)).resolves.toBeUndefined();
-    });
-
-    it("throws when block is not a task", async () => {
-      const regularBlock = { ...mockBlock, content: "Not a task" };
-      const responses = new Map([["logseq.Editor.getBlock", regularBlock]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      await expect(ops.setTaskPriority("block-uuid", "A")).rejects.toThrow("not a task");
+      const removeCall = calls.find((c) => c.method === "logseq.Editor.removeBlockProperty");
+      expect(removeCall?.args[1]).toBe(PRIORITY_PROPERTY_IDENT.replace(/^:/, ""));
     });
   });
 
   describe("setTaskDeadline", () => {
-    it("sets deadline", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("stores the date as epoch milliseconds", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getBlock": { id: 1, uuid: "task-uuid", title: "t" },
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(
-        ops.setTaskDeadline({ uuid: "task-uuid-001", date: "2024-12-15" })
-      ).resolves.toBeUndefined();
+      await ops.setTaskDeadline({ uuid: "task-uuid", date: "2026-12-25" });
+
+      const call = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
+      expect(call?.args[2]).toBe(Date.UTC(2026, 11, 25));
     });
 
-    it("removes deadline when null", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("removes the property when the date is null", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getBlock": { id: 1, uuid: "task-uuid", title: "t" },
+      });
+      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(
-        ops.setTaskDeadline({ uuid: "task-uuid-001", date: null })
-      ).resolves.toBeUndefined();
-    });
+      await ops.setTaskDeadline({ uuid: "task-uuid", date: null });
 
-    it("throws when task not found", async () => {
-      const responses = new Map([["logseq.Editor.getBlock", null]]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
-
-      await expect(
-        ops.setTaskDeadline({ uuid: "nonexistent", date: "2024-12-15" })
-      ).rejects.toThrow("task not found");
+      expect(calls.some((c) => c.method === "logseq.Editor.removeBlockProperty")).toBe(true);
     });
   });
 
-  describe("setTaskScheduled", () => {
-    it("sets scheduled date", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+  describe("searchTasks", () => {
+    it("matches on task text, case-insensitively", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.DB.datascriptQuery": mockTaskQueryResult });
+      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(
-        ops.setTaskScheduled({ uuid: "task-uuid-001", date: "2024-12-10" })
-      ).resolves.toBeUndefined();
+      const tasks = await ops.searchTasks({ query: "REPORT" });
+
+      expect(tasks.map((t) => t.title)).toEqual(["Complete the report"]);
     });
 
-    it("removes scheduled date when null", async () => {
-      const responses = new Map<string, unknown>([
-        ["logseq.Editor.getBlock", mockTaskBlock],
-        ["logseq.Editor.updateBlock", undefined],
-      ]);
-      global.fetch = createMockFetch(responses) as typeof fetch;
+    it("searches every status by default", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.DB.datascriptQuery": mockTaskQueryResult });
+      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(
-        ops.setTaskScheduled({ uuid: "task-uuid-001", date: null })
-      ).resolves.toBeUndefined();
+      const tasks = await ops.searchTasks({ query: "e" });
+
+      expect(tasks.length).toBe(3);
+    });
+  });
+
+  describe("getTaskStats", () => {
+    it("counts tasks by status and priority", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.DB.datascriptQuery": mockTaskQueryResult });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const stats = await ops.getTaskStats();
+
+      expect(stats.total).toBe(3);
+      expect(stats.byStatus.Todo).toBe(1);
+      expect(stats.byStatus.Doing).toBe(1);
+      expect(stats.byStatus.Done).toBe(1);
+      expect(stats.byPriority.High).toBe(1);
+      expect(stats.byPriority.none).toBe(2);
+      expect(stats.withDeadline).toBe(1);
+    });
+
+    it("does not count a Done task as overdue", async () => {
+      const { fetchImpl } = stubFetch({ "logseq.DB.datascriptQuery": mockTaskQueryResult });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const stats = await ops.getTaskStats();
+
+      // The only deadline in the fixture is in the past but its task is Done.
+      expect(stats.overdue).toBe(0);
+    });
+  });
+
+  describe("status ident mapping", () => {
+    it("covers every status and priority", () => {
+      expect(Object.keys(STATUS_IDENTS)).toHaveLength(6);
+      expect(Object.keys(PRIORITY_IDENTS)).toHaveLength(4);
     });
   });
 });

@@ -1,19 +1,23 @@
-# Logseq API Notes
+# Logseq API Notes (Logseq 2.x DB graphs)
 
-This document covers quirks, limitations, and best practices when working with the Logseq HTTP API.
+Quirks, limitations and gotchas when working with Logseq's local HTTP API.
+
+These notes target **Logseq 2.x DB graphs**. File graphs (Logseq 1.x) use a
+different schema and are not supported by this project — see
+[Migrating from file graphs](#migrating-from-file-graphs).
 
 ## Enabling the API
 
 1. Open Logseq Settings
 2. Go to **Features**
 3. Enable **HTTP APIs server**
-4. Optionally set an authorization token for security
+4. Optionally set an authorization token
 
 Default URL: `http://localhost:12315`
 
-## API Basics
+## API basics
 
-All API calls are POST requests to `/api` with a JSON body:
+All calls are `POST /api` with a JSON body:
 
 ```json
 {
@@ -22,112 +26,268 @@ All API calls are POST requests to `/api` with a JSON body:
 }
 ```
 
-## Known Quirks
+The full method surface is the Logseq plugin SDK
+(<https://plugins-doc.logseq.com>), exposed over HTTP.
 
-### Page Names are Case-Insensitive
+Check which graph type is open before doing anything else:
 
-Logseq treats page names as case-insensitive. `"My Page"` and `"my page"` refer to the same page.
-
-### Block UUIDs vs IDs
-
-- **UUID**: String identifier (e.g., `"64a1b2c3-..."`) - stable across sessions
-- **ID**: Numeric identifier - may change, don't rely on it
-
-Always use UUIDs when referencing blocks.
-
-### Journal Pages
-
-Journal pages have special naming conventions:
-- Format depends on user's configured date format
-- Default: `"Dec 4th, 2024"`
-- The `journalDay` property is a number like `20241204`
-
-### Empty Blocks
-
-- Blocks with empty content (`""`) are valid
-- Some operations may skip empty blocks in results
-
-### Block Content Format
-
-Block content is stored as Markdown with Logseq extensions:
-- `[[Page Name]]` - Page references
-- `((block-uuid))` - Block references
-- `#tag` - Tags
-- `TODO`/`DONE` - Task markers (must be at start of block)
-
-### Properties
-
-Block and page properties are stored as key-value pairs:
-```
-property-name:: value
+```json
+{ "method": "logseq.Editor.checkCurrentIsDbGraph", "args": [] }
 ```
 
-In the API, properties are returned as a `Record<string, unknown>`.
+---
 
-## Rate Limiting
+## The big change in 2.x: everything is data
 
-The local API doesn't have rate limiting, but rapid calls can cause:
-- UI lag in Logseq
-- Potential data consistency issues
+Logseq 1.x encoded structure in Markdown text. Logseq 2.x moves it into the
+database as entities, properties and tags.
 
-Recommendation: Add small delays between bulk operations.
+| Concept       | File graph (1.x)               | DB graph (2.x)                             |
+| ------------- | ------------------------------ | ------------------------------------------ |
+| Block text    | `:block/content`               | `:block/title`                             |
+| Page title    | `:block/original-name`         | `:block/title` (`:block/name` is lowercase) |
+| Task marker   | `TODO ` text prefix            | `:logseq.class/Task` tag                    |
+| Task status   | `:block/marker`                | `:logseq.property/status` → ref             |
+| Task priority | `[#A]` text markup             | `:logseq.property/priority` → ref           |
+| Deadline      | `DEADLINE: <2026-08-15 Sat>`   | `:logseq.property/deadline` (epoch ms)      |
+| Page property | `key:: value` in first block   | Property entity on the page                 |
+| Page type     | `type:: #person` convention    | `:block/tags` → class entity                |
+| Template      | `template:: name` property     | `:logseq.class/Template` tag                |
 
-## Datalog Queries
+**`:block/content` and `:block/marker` no longer exist.** A Datalog query using
+them returns an empty result rather than an error, which makes this a
+particularly quiet way to break.
 
-Logseq uses Datascript (a Datalog implementation). Common patterns:
+The HTTP API still emits a `content` field alongside `title` on blocks for
+backward compatibility, but it is deprecated — read `title`.
 
-### Find all pages
+### Writing `"TODO buy milk"` does not create a task
+
+It creates an ordinary block whose text begins with "TODO". Worse, `[#A]` in the
+text gets parsed as a **tag literally named `A]`**, creating a junk user class
+in the graph. To create a task:
+
+1. Create the block
+2. `logseq.Editor.addBlockTag(uuid, "00000002-1282-1814-5700-000000000000")`
+3. Set `:logseq.property/status` (see below)
+
+## Task status and priority
+
+Both are **closed-value ref properties**: the value is a reference to a built-in
+entity, not a string.
+
+| Status      | `:db/ident`                          |
+| ----------- | ------------------------------------ |
+| Backlog     | `:logseq.property/status.backlog`    |
+| Todo        | `:logseq.property/status.todo`       |
+| Doing       | `:logseq.property/status.doing`      |
+| In Review   | `:logseq.property/status.in-review`  |
+| Done        | `:logseq.property/status.done`       |
+| Canceled    | `:logseq.property/status.canceled`   |
+
+| Priority | `:db/ident`                        |
+| -------- | ---------------------------------- |
+| Low      | `:logseq.property/priority.low`    |
+| Medium   | `:logseq.property/priority.medium` |
+| High     | `:logseq.property/priority.high`   |
+| Urgent   | `:logseq.property/priority.urgent` |
+
+### Ref properties must be written with a numeric `:db/id`
+
+This is the single most surprising write-path gotcha:
+
+```jsonc
+// Silently does nothing — no error, no value stored:
+["<uuid>", "logseq.property/status", ":logseq.property/status.doing"]
+["<uuid>", "logseq.property/status", "00000002-1840-1229-0800-000000000000"]
+
+// Works:
+["<uuid>", "logseq.property/status", 77]
+```
+
+Entity ids are **not stable across graphs**, so resolve them at runtime:
+
 ```clojure
-[:find (pull ?p [*])
- :where [?p :block/name]]
+[:find (pull ?e [:db/id :db/ident])
+ :where
+ [?e :db/ident ?ident]
+ [(contains? #{:logseq.property/status.todo :logseq.property/status.doing} ?ident)]]
 ```
 
-### Find TODOs
+`IdentResolver` in `@logseq-ai/core` does this and caches the result.
+
+Deadline and scheduled are `datetime` properties — plain **epoch milliseconds**
+(this project writes UTC midnight, matching Logseq's own `journal-day->utc-ms`).
+
+## Property creation permissions
+
+`upsertBlockProperty` behaves differently depending on whether the property
+already exists:
+
+- **Setting a value on an existing property** — always allowed, any ident.
+  This is why built-ins like `:logseq.property/status` can be written.
+- **Creating a new property** — only inside the caller's own namespace.
+  Over HTTP there is no real plugin identity, so new properties land under
+  `:plugin.property._test_plugin/`. Attempting anything else fails with
+  `"Plugins can only upsert its own properties"`.
+
+Pre-creating a property in the Logseq UI gives it a cleaner ident.
+
+## Deleted content lives in a recycle bin
+
+`deletePage` does **not** erase anything. It stamps
+`:logseq.property/deleted-at` and hides the page. Consequences:
+
+- Raw Datalog queries still return deleted pages and their blocks. Filter with
+  `(not [?p :logseq.property/deleted-at _])`.
+- **Deleting a page does not touch its blocks.** A block-only filter still
+  surfaces content from deleted pages — join to the page and filter that too.
+- `logseq.Editor.getPage("Some Name")` can resolve to a recycled page, shadowing
+  a live page created later under the same title.
+- `logseq.Editor.createPage` resolves the title *before* creating and returns
+  whatever it finds — including a recycled page, which it will not replace. So
+  **you cannot reuse a title held by a page in the recycle bin.** Restore it,
+  rename it, or empty the bin.
+
+## `getPageData` flattens the block tree
+
+`logseq.Editor.getPageData` builds a block tree internally and then strips
+`:block/children` on the way out, so **every nested block is lost**. Only
+top-level blocks come back.
+
+Use `logseq.Editor.getPageBlocksTree` when you need the hierarchy.
+(`getPageData` is still useful for page-level properties and for its clean
+"not found" error.)
+
+## Background throttling
+
+If the Logseq window is minimized or on another virtual desktop, Chromium
+throttles the timers Logseq's internal request queue depends on. Symptoms:
+
+- Requests hang and the connection is dropped — the client sees an **empty
+  response body**, not an HTTP error.
+- Queued writes may all execute at once later, when the window regains focus.
+
+This affects any API that resolves a block through `db-async/<get-block`:
+`getPage`, `getBlock`, `createPage`, `updateBlock`, `upsertBlockProperty`, and
+friends. Pure query paths (`datascriptQuery`, `getAllPages`) are unaffected.
+
+`LogseqClient` reports this as a timeout with an actionable message. There is no
+workaround beyond keeping the Logseq window visible.
+
+## Search results
+
+`logseq.App.search` returns pages and blocks in one array:
+
+```json
+{ "blocks": [ { "uuid": "...", "title": "...", "page?": true } ], "hasMore?": false }
+```
+
+- Pages are flagged with `"page?": true`; there is no separate `pages` array.
+- Matched substrings are wrapped in `$pfts_2lqh>$...$<pfts_2lqh$` markers, which
+  must be stripped before display.
+
+## Datalog queries
+
+Logseq uses Datascript. Useful patterns for DB graphs:
+
 ```clojure
-[:find (pull ?b [*])
- :where [?b :block/marker "TODO"]]
+;; User content pages (excludes journals, tags, properties, built-ins, deleted)
+[:find ?title
+ :where
+ [?p :block/title ?title]
+ [?p :block/tags ?c]
+ [?c :db/ident :logseq.class/Page]
+ (not [?p :logseq.property/deleted-at _])
+ (not [?p :logseq.property/built-in? true])]
+
+;; Open tasks with their status
+[:find (pull ?b [:block/uuid :block/title {:logseq.property/status [:db/ident]}])
+ :where
+ [?b :block/tags ?c]
+ [?c :db/ident :logseq.class/Task]]
+
+;; Journals by date (YYYYMMDD integer)
+[:find ?title ?day
+ :where
+ [?p :block/journal-day ?day]
+ [?p :block/title ?title]]
 ```
 
-### Find blocks with specific property
-```clojure
-[:find (pull ?b [*])
- :where [?b :block/properties ?props]
-        [(get ?props :status) ?status]
-        [(= ?status "in-progress")]]
+### Query parameters are not supported over HTTP
+
+`:in` bindings are dropped by the HTTP bridge — this returns nothing:
+
+```json
+{ "method": "logseq.DB.datascriptQuery",
+  "args": ["[:find ?t :in $ ?n :where [?p :block/name ?n] [?p :block/title ?t]]", "matroid"] }
 ```
 
-### Search in content
-```clojure
-[:find (pull ?b [*])
- :where [?b :block/content ?c]
-        [(clojure.string/includes? ?c "search term")]]
-```
+Inline values into the query text instead, and **escape them** (see
+`escapeQueryString` / `assertUuid` in `@logseq-ai/core`). An unescaped quote in
+a page title turns into a syntax error or, worse, a query that quietly matches
+the wrong thing.
 
-## Error Handling
+### JSON serialization of query results
 
-### Common Errors
+- `:block/*` attributes lose their namespace: `:block/title` → `"title"`.
+- Other namespaced attributes keep it: `":logseq.property/status"`.
+- Pulled refs become objects: `{"ident": ":logseq.property/status.doing"}`.
+- `:db/ident` → `"ident"`, `:db/id` → `"id"`.
 
-| Error | Cause | Solution |
-|-------|-------|----------|
-| Connection refused | Logseq not running or API disabled | Start Logseq, enable API |
-| 401 Unauthorized | Missing/invalid token | Check `LOGSEQ_API_TOKEN` |
-| Page not found | Page doesn't exist | Check page name spelling |
-| Block not found | Invalid UUID | Verify UUID exists |
+## Batch writes: `upsertNodes`
 
-### Network Errors
+`logseq.Editor.upsertNodes(operations, opts)` creates pages, blocks, tags and
+properties in one transaction. Schema:
 
-The API server only accepts local connections by default. Remote access requires additional configuration.
+- `operation`: `"add"` | `"edit"`
+- `entityType`: `"block"` | `"page"` | `"tag"` | `"property"`
+- `id`: correlation key for new entities; the block uuid for `edit`
+- `data.title`: required on every `add`
+- `data.page-id`: required for `add block` — a page uuid, or the `id` of a page
+  created in the same call
+- `data.tags`: class uuids to apply to a new block
 
-## Best Practices
+`opts` accepts `{"dry-run": true}`. The call returns a human-readable summary
+(`"Added: {:page 1, :block 2}."`) and **not** the created uuids — look entities
+up by title afterwards if you need them. Editing pages, tags or properties is
+not supported yet.
 
-1. **Use LogseqOperations** - It handles errors and provides a cleaner API
-2. **Check for null** - Many methods return `null` for missing resources
-3. **Batch operations carefully** - Too many rapid calls can cause issues
-4. **Use search over getAllPages** - More efficient for large graphs
-5. **Handle connection errors** - Logseq may not always be running
+## Error semantics
+
+| Situation                  | Response                                  |
+| -------------------------- | ----------------------------------------- |
+| Page not found (`getPage`) | `200` with `null`                         |
+| Handler threw              | `500` with `{"error": "..."}`             |
+| Invalid tool arguments     | `500` with a malli validation message     |
+| Missing/invalid token      | `401`                                     |
+| Window backgrounded        | Connection dropped, **empty body**        |
+| Logseq not running         | Connection refused                        |
+
+## Other notes
+
+- **Page names are case-insensitive.** `:block/name` is the lowercased lookup
+  key; `:block/title` is what to display.
+- **Prefer UUIDs over `:db/id`.** Entity ids are not stable across sessions.
+- **`##` heading markup is absorbed.** Creating a block with `"## Section A"`
+  stores the title as `"Section A"` plus a heading property.
+- **`:block/order` is a fractional index** (`"a0"`, `"a1"`, `"b1V"`). Sort
+  lexically to recover document order.
+- **Bulk operations can lag the UI.** Prefer `insertBatchBlock` over repeated
+  `insertBlock` calls.
+
+## Migrating from file graphs
+
+This project targets DB graphs only. `LogseqOperations` calls
+`checkCurrentIsDbGraph` once and raises a clear error on a file graph rather
+than returning silently empty results.
+
+If you need file-graph support, the queries in `packages/core/src/operations/`
+would need `:block/content` / `:block/marker` variants selected at runtime.
 
 ## Resources
 
-- [Logseq Plugin API Docs](https://plugins-doc.logseq.com/)
-- [Logseq Advanced Queries](https://docs.logseq.com/#/page/advanced%20queries)
-- [Datascript Documentation](https://github.com/tonsky/datascript)
+- [Logseq Plugin API docs](https://plugins-doc.logseq.com/)
+- [`@logseq/libs` on npm](https://www.npmjs.com/package/@logseq/libs) — the
+  `0.3.x` line ships the DB-graph guides under `guides/`
+- [Datascript](https://github.com/tonsky/datascript)

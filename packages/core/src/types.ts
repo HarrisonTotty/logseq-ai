@@ -1,88 +1,136 @@
 /**
- * Logseq block representation
+ * Type definitions for Logseq 2.x DB graphs.
+ * @module
+ */
+
+import type { TASK_STATUSES, TASK_PRIORITIES } from "./db-idents.js";
+
+/**
+ * Logseq block representation.
+ *
+ * @remarks
+ * In DB graphs a block's text lives in `:block/title`. The HTTP API still emits
+ * a `content` mirror for backward compatibility, but `title` is authoritative -
+ * `content` is deprecated and may be dropped.
  */
 export interface Block {
+  /** Numeric entity id. Not stable across sessions - prefer {@link Block.uuid}. */
   id: number;
+  /** Stable block identifier. */
   uuid: string;
-  content: string;
-  left: { id: number };
-  parent: { id: number };
-  page: { id: number };
+  /** Block text. */
+  title: string;
+  /** Nesting depth within the page, 1-based. */
+  level?: number;
+  /** Fractional index used for sibling ordering. */
+  order?: string;
+  parent?: { id: number };
+  page?: { id: number };
   children?: Block[];
+  /** Tags (classes) applied to this block. */
+  tags?: Array<{ id: number; ident?: string; title?: string }>;
+  /** Property values keyed by `:db/ident`. */
   properties?: Record<string, unknown>;
 }
 
 /**
- * Logseq page representation
+ * Logseq page representation.
+ *
+ * @remarks
+ * `name` is the lowercased lookup key; `title` is the display name. Logseq 1.x
+ * called the latter `originalName`.
  */
 export interface Page {
   id: number;
   uuid: string;
+  /** Lowercased lookup key, e.g. `"my notes"`. */
   name: string;
-  originalName: string;
-  file?: { id: number };
-  journal?: boolean;
+  /** Display title, e.g. `"My Notes"`. */
+  title: string;
+  /** Journal date as a `YYYYMMDD` integer, when this is a journal page. */
   journalDay?: number;
+  /** True when this page is a journal. */
+  journal?: boolean;
+  createdAt?: number;
+  updatedAt?: number;
+  tags?: Array<{ id: number; ident?: string; title?: string }>;
   properties?: Record<string, unknown>;
 }
 
 /**
- * Search result item
+ * A single search hit.
+ *
+ * @remarks
+ * Logseq returns pages and blocks in one list; {@link SearchResult.isPage}
+ * distinguishes them.
  */
 export interface SearchResult {
+  /** Name of the page containing the hit (or the page itself). */
   page: string;
+  /** True when the hit is a page rather than a block within one. */
+  isPage: boolean;
   block?: {
     uuid: string;
-    content: string;
+    /** Matching text, with Logseq's search highlight markers removed. */
+    title: string;
   };
 }
 
 /**
- * Configuration for LogseqClient
+ * Configuration for LogseqClient.
  */
 export interface LogseqClientConfig {
   /** API base URL (default: http://localhost:12315) */
   baseUrl?: string;
   /** Authorization token */
   token?: string;
+  /**
+   * Per-request timeout in milliseconds (default: 30000).
+   *
+   * @remarks
+   * Requests can queue for a long time while the Logseq window is in the
+   * background - see the "background throttling" note in
+   * `doc/logseq-api-notes.md`.
+   */
+  timeoutMs?: number;
 }
 
 /**
- * Options for creating a block
+ * Options for creating a block.
  */
 export interface CreateBlockOptions {
-  /** Parent block UUID (if creating nested block) */
+  /** Parent block UUID (if creating a nested block) */
   parentBlockUuid?: string;
-  /** Page name (if creating top-level block) */
+  /** Page name (if creating a top-level block) */
   pageName?: string;
-  /** Block content */
+  /** Block text */
   content: string;
-  /** Block properties */
+  /** Tags to apply, by class ident, uuid, or title */
+  tags?: string[];
+  /** Property values keyed by `:db/ident` */
   properties?: Record<string, unknown>;
-  /** Insert before sibling (default: append) */
+  /** Insert before the reference block instead of after */
   before?: boolean;
-  /** Sibling block UUID for positioning */
-  sibling?: string;
 }
 
 /**
- * Options for updating a block
+ * Options for updating a block.
  */
 export interface UpdateBlockOptions {
   /** Block UUID */
   uuid: string;
-  /** New content */
+  /** New text */
   content?: string;
-  /** Properties to update */
+  /** Property values to set, keyed by `:db/ident` */
   properties?: Record<string, unknown>;
 }
 
 /**
- * Detailed error information for debugging
+ * Detailed error information for debugging.
  */
 export interface ApiErrorDetails {
-  /** Error type: api, connection, validation, or unknown */
-  type: "api" | "connection" | "validation" | "unknown";
+  /** Error type: api, connection, validation, timeout, or unknown */
+  type: "api" | "connection" | "validation" | "timeout" | "unknown";
   /** The API method that was called */
   method?: string;
   /** HTTP status code (for API errors) */
@@ -96,7 +144,7 @@ export interface ApiErrorDetails {
 }
 
 /**
- * Logseq API response wrapper
+ * Logseq API response wrapper.
  */
 export interface ApiResponse<T> {
   success: boolean;
@@ -107,64 +155,78 @@ export interface ApiResponse<T> {
 }
 
 /**
- * Datalog query result
+ * Datalog query result rows.
  */
 export type QueryResult = unknown[][];
+
+/**
+ * A page plus its block tree, as returned by `logseq.Editor.getPageData`.
+ */
+export interface PageData {
+  page: Page;
+  blocks: Block[];
+}
 
 // =============================================================================
 // Task Management Types
 // =============================================================================
 
 /**
- * Task marker states in Logseq
+ * Task status in a DB graph.
+ *
+ * @remarks
+ * Replaces the file-graph marker set. `Backlog` and `In Review` are new in 2.x.
  */
-export type TaskMarker = "TODO" | "DOING" | "DONE" | "CANCELED";
+export type TaskStatus = (typeof TASK_STATUSES)[number];
 
 /**
- * Task priority levels (A is highest, C is lowest)
+ * Task priority in a DB graph.
+ *
+ * @remarks
+ * Replaces the file-graph `[#A]`/`[#B]`/`[#C]` markup with four named levels.
  */
-export type TaskPriority = "A" | "B" | "C";
+export type TaskPriority = (typeof TASK_PRIORITIES)[number];
 
 /**
- * A Logseq task (block with a marker)
+ * A Logseq task: a block tagged with the built-in Task class.
  */
 export interface Task {
   /** Block UUID */
   uuid: string;
-  /** Full block content including marker and priority */
-  content: string;
-  /** Task marker (TODO, DOING, etc.) */
-  marker: TaskMarker;
-  /** Task priority if set */
+  /** Task text */
+  title: string;
+  /** Current status, or undefined when the block carries no status yet */
+  status?: TaskStatus;
+  /** Priority, when set */
   priority?: TaskPriority;
-  /** Task description (content without marker/priority) */
-  description: string;
-  /** Deadline date in ISO format */
+  /** Deadline as an ISO date (YYYY-MM-DD) */
   deadline?: string;
-  /** Scheduled date in ISO format */
+  /** Scheduled date as an ISO date (YYYY-MM-DD) */
   scheduled?: string;
-  /** Name of the page containing this task */
+  /** Display title of the page containing this task */
   pageName: string;
 }
 
 /**
- * Options for retrieving tasks
+ * Options for retrieving tasks.
  */
 export interface GetTasksOptions {
   /** Filter to a specific page (if omitted, searches all pages) */
   pageName?: string;
-  /** Filter by marker types (default: ["TODO", "DOING"]) */
-  markers?: TaskMarker[];
+  /** Filter by status (default: the open statuses - Backlog, Todo, Doing, In Review) */
+  statuses?: TaskStatus[];
 }
 
 /**
- * Options for creating a new task
+ * Options for creating a new task.
  */
 export interface CreateTaskOptions {
   /** Page to create the task on */
   pageName: string;
-  /** Task description (without TODO prefix) */
+  /** Task text */
   content: string;
+  /** Initial status (default: Todo) */
+  status?: TaskStatus;
   /** Optional priority */
   priority?: TaskPriority;
   /** Optional deadline in ISO format (YYYY-MM-DD) */
@@ -174,7 +236,7 @@ export interface CreateTaskOptions {
 }
 
 /**
- * Options for setting a task's deadline
+ * Options for setting a task's deadline.
  */
 export interface SetTaskDeadlineOptions {
   /** Block UUID of the task */
@@ -184,7 +246,7 @@ export interface SetTaskDeadlineOptions {
 }
 
 /**
- * Options for setting a task's scheduled date
+ * Options for setting a task's scheduled date.
  */
 export interface SetTaskScheduledOptions {
   /** Block UUID of the task */
@@ -193,27 +255,23 @@ export interface SetTaskScheduledOptions {
   date: string | null;
 }
 
-// =============================================================================
-// Search & Discovery Types
-// =============================================================================
-
 /**
- * Options for searching tasks by keyword
+ * Options for searching tasks by keyword.
  */
 export interface SearchTasksOptions {
   /** Search query string */
   query: string;
-  /** Filter by task markers */
-  markers?: TaskMarker[];
+  /** Filter by status (default: all) */
+  statuses?: TaskStatus[];
   /** Filter to a specific page */
   pageName?: string;
 }
 
 /**
- * Links to and from a page
+ * Links to and from a page.
  */
 export interface PageLinks {
-  /** Name of the page */
+  /** Display title of the page */
   pageName: string;
   /** Pages that link TO this page */
   backlinks: string[];
@@ -221,38 +279,34 @@ export interface PageLinks {
   forwardLinks: string[];
 }
 
-// =============================================================================
-// Task Analytics Types
-// =============================================================================
-
 /**
- * Aggregated task statistics
+ * Aggregated task statistics.
  */
 export interface TaskStats {
   /** Total number of tasks */
   total: number;
-  /** Count by marker (TODO, DOING, DONE, CANCELED) */
-  byMarker: Record<TaskMarker, number>;
-  /** Count by priority (A, B, C, none) */
+  /** Count by status */
+  byStatus: Record<TaskStatus, number>;
+  /** Count by priority, plus tasks with none set */
   byPriority: Record<TaskPriority | "none", number>;
   /** Number of tasks with a deadline set */
   withDeadline: number;
-  /** Number of tasks past their deadline */
+  /** Number of open tasks past their deadline */
   overdue: number;
 }
 
 /**
- * Options for getting tasks due soon
+ * Options for getting tasks due soon.
  */
 export interface GetTasksDueSoonOptions {
   /** Number of days to look ahead (default: 7) */
   days?: number;
-  /** Filter by task markers (default: TODO, DOING) */
-  markers?: TaskMarker[];
+  /** Filter by status (default: the open statuses) */
+  statuses?: TaskStatus[];
 }
 
 /**
- * Result of marking multiple tasks
+ * Result of updating multiple tasks.
  */
 export interface MarkTasksResult {
   /** UUIDs of successfully updated tasks */
@@ -266,7 +320,7 @@ export interface MarkTasksResult {
 // =============================================================================
 
 /**
- * A journal page with its date and content
+ * A journal page with its date and content.
  */
 export interface JournalPage {
   /** The page object */
@@ -278,7 +332,7 @@ export interface JournalPage {
 }
 
 /**
- * Options for getting recent journal entries
+ * Options for getting recent journal entries.
  */
 export interface GetRecentJournalsOptions {
   /** Number of days to retrieve (default: 7) */
@@ -288,7 +342,7 @@ export interface GetRecentJournalsOptions {
 }
 
 /**
- * Backlinks to a specific block
+ * Backlinks to a specific block.
  */
 export interface BlockBacklinks {
   /** UUID of the target block */
@@ -297,8 +351,8 @@ export interface BlockBacklinks {
   backlinks: Array<{
     /** UUID of the referencing block */
     uuid: string;
-    /** Content of the referencing block */
-    content: string;
+    /** Text of the referencing block */
+    title: string;
     /** Page containing the referencing block */
     pageName: string;
   }>;
@@ -312,64 +366,59 @@ export interface BlockBacklinks {
  * A node in a block tree for bulk creation.
  *
  * @remarks
- * Each node represents a single block. The `content` should be one logical unit
- * (one heading, one paragraph, one list item) - do NOT include multiple headings
- * or markdown lists within a single block's content.
+ * Each node is a single block. `content` should be one logical unit (one
+ * heading, one paragraph, one list item) - do not pack multiple headings or a
+ * whole Markdown list into a single block.
  *
  * @example
  * ```typescript
  * const blocks: BlockNode[] = [
  *   {
  *     content: "## Section Title",
- *     children: [
- *       { content: "First point" },
- *       { content: "Second point" },
- *     ]
- *   }
+ *     children: [{ content: "First point" }, { content: "Second point" }],
+ *   },
  * ];
  * ```
  */
 export interface BlockNode {
-  /** Content for this block (should be one logical unit) */
+  /** Text for this block (one logical unit) */
   content: string;
   /** Child blocks nested under this block */
   children?: BlockNode[];
 }
 
 /**
- * Result of bulk block creation
+ * Result of bulk block creation.
  */
 export interface CreateBlocksResult {
   /** Total number of blocks created */
   created: number;
-  /** Information about the top-level blocks created */
+  /** The top-level blocks created */
   rootBlocks: Array<{
-    /** UUID of the created block */
     uuid: string;
-    /** Content of the block (truncated if long) */
+    /** Block text, truncated if long */
     content: string;
   }>;
 }
 
 /**
- * Result for a single page in batch get operation
+ * Result for a single page in a batch get operation.
  */
 export interface GetPagesResultItem {
-  /** Name of the page */
+  /** Name of the page as requested */
   name: string;
   /** Whether the page exists */
   exists: boolean;
-  /** Page content as plain text (if exists) */
+  /** Page content as plain text (if it exists) */
   content?: string | undefined;
-  /** Parsed properties from first block (if exists) */
+  /** Page-level property values keyed by property title (if it exists) */
   properties?: Record<string, unknown> | undefined;
 }
 
 /**
- * Result of batch page retrieval
+ * Result of batch page retrieval.
  */
 export interface GetPagesResult {
-  /** Array of page results */
   pages: GetPagesResultItem[];
   /** Number of pages that exist */
   found: number;
@@ -378,77 +427,74 @@ export interface GetPagesResult {
 }
 
 /**
- * A missing page (referenced but doesn't exist)
+ * A page that is referenced but does not exist.
  */
 export interface MissingPage {
-  /** Name of the missing page */
+  /** Display title of the missing page */
   name: string;
-  /** Number of times this page is referenced */
+  /** Number of distinct pages referencing it */
   referenceCount: number;
-  /** Names of pages that reference this missing page */
+  /** Names of pages that reference it */
   referencedBy: string[];
 }
 
 /**
- * Result of find_missing_pages operation
+ * Result of find_missing_pages.
  */
 export interface FindMissingPagesResult {
-  /** Array of missing pages sorted by reference count */
+  /** Missing pages, most-referenced first */
   missingPages: MissingPage[];
-  /** Total count of missing pages */
   total: number;
 }
 
 /**
- * Options for finding pages by properties
+ * Options for finding pages by properties.
  */
 export interface FindPagesByPropertiesOptions {
-  /** Properties to match (key-value pairs) */
+  /** Properties to match, keyed by property title or `:db/ident` */
   properties?: Record<string, string> | undefined;
-  /** Properties that must be missing from the page */
+  /** Properties that must be absent from the page */
   missingProperties?: string[] | undefined;
   /** Maximum number of results to return */
   limit?: number | undefined;
 }
 
 /**
- * A page with its properties
+ * A page with its property values.
  */
 export interface PageWithProperties {
-  /** Name of the page */
+  /** Display title of the page */
   name: string;
-  /** Properties found on the page */
+  /** Property values keyed by property title */
   properties: Record<string, string>;
 }
 
 /**
- * Result of find_pages_by_properties operation
+ * Result of find_pages_by_properties.
  */
 export interface FindPagesByPropertiesResult {
-  /** Array of matching pages */
   pages: PageWithProperties[];
-  /** Total count of matching pages */
   total: number;
 }
 
 /**
- * An orphan page (no incoming links)
+ * A page with no incoming links.
  */
 export interface OrphanPage {
-  /** Name of the orphan page */
+  /** Display title of the page */
   name: string;
-  /** Type property if present */
-  type?: string | undefined;
+  /** Tags applied to the page, if any */
+  tags?: string[] | undefined;
   /** Whether this is a journal page */
   isJournal: boolean;
 }
 
 /**
- * Options for finding orphan pages
+ * Options for finding orphan pages.
  */
 export interface FindOrphanPagesOptions {
-  /** Filter by type property */
-  type?: string | undefined;
+  /** Only include pages carrying this tag (by title or ident) */
+  tag?: string | undefined;
   /** Include journal pages (default: false) */
   includeJournals?: boolean | undefined;
   /** Maximum number of results to return */
@@ -456,106 +502,103 @@ export interface FindOrphanPagesOptions {
 }
 
 /**
- * Result of find_orphan_pages operation
+ * Result of find_orphan_pages.
  */
 export interface FindOrphanPagesResult {
-  /** Array of orphan pages */
   orphanPages: OrphanPage[];
-  /** Total count of orphan pages */
   total: number;
 }
 
 /**
- * Options for updating page properties
+ * Options for updating page properties.
  */
 export interface UpdatePagePropertiesOptions {
   /** Name of the page to update */
   pageName: string;
-  /** Properties to set or update */
+  /** Properties to set, keyed by property title or `:db/ident` */
   properties: Record<string, string>;
-  /** If true, merge with existing properties; if false, replace all (default: true) */
-  merge?: boolean | undefined;
 }
 
 /**
- * Result of update_page_properties operation
+ * Result of update_page_properties.
  */
 export interface UpdatePagePropertiesResult {
-  /** Name of the updated page */
   pageName: string;
-  /** Properties after update */
+  /** Properties after the update */
   properties: Record<string, string>;
   /** Number of properties changed */
   changed: number;
 }
 
 /**
- * A backlink reference to a page
+ * A backlink reference to a page.
  */
 export interface BacklinkReference {
-  /** Name of the page containing the reference */
+  /** Display title of the page containing the reference */
   pageName: string;
-  /** Content of the block containing the reference */
+  /** Text of the referencing block */
   blockContent: string;
   /** UUID of the referencing block */
   blockUuid: string;
 }
 
 /**
- * Result of get_page_with_context operation
+ * Result of get_page_with_context.
  */
 export interface PageWithContext {
-  /** The page data */
   page: {
     name: string;
     content: string;
     properties: Record<string, string>;
   };
-  /** Pages that link TO this page (backlinks) */
+  /** Pages that link TO this page */
   backlinks: BacklinkReference[];
-  /** Pages that this page links TO (forward links) */
+  /** Pages this page links TO */
   forwardLinks: string[];
 }
 
 /**
- * Graph statistics result
+ * Graph statistics.
  */
 export interface GraphStats {
-  /** Total number of pages in the graph */
+  /** Total number of user pages (built-in schema pages excluded) */
   totalPages: number;
-  /** Count of pages by type property (e.g., "#person", "#Team") */
-  pagesByType: Record<string, number>;
+  /** Count of pages by tag */
+  pagesByTag: Record<string, number>;
   /** Number of pages with no incoming links */
   orphanPages: number;
   /** Number of referenced pages that don't exist */
   missingPages: number;
   /** Number of journal pages */
   journalPages: number;
+  /** Number of task blocks */
+  tasks: number;
 }
 
 /**
- * Options for creating a page with optional blocks
+ * Options for creating a page.
  */
 export interface CreatePageOptions {
   /** Name of the page to create */
   pageName: string;
-  /** Initial content for the first block (typically properties) */
+  /** Text for an initial block */
   content?: string | undefined;
-  /** Page properties */
+  /** Tags to apply to the page, by title, ident, or uuid */
+  tags?: string[] | undefined;
+  /** Property values keyed by property title or `:db/ident` */
   properties?: Record<string, unknown> | undefined;
-  /** Optional blocks to add after the initial content */
+  /** Blocks to add after the initial content */
   blocks?: BlockNode[] | undefined;
 }
 
 /**
- * Result of page creation with blocks
+ * Result of page creation.
  */
 export interface CreatePageResult {
-  /** The created page */
   page: Page;
-  /** Number of blocks created (including initial content block) */
+  /** Number of blocks created */
   blocksCreated: number;
-  /** Root block UUIDs if blocks were provided */
+  /** Root block UUIDs, when blocks were provided */
   rootBlocks?: Array<{
     uuid: string;
     content: string;
@@ -567,117 +610,104 @@ export interface CreatePageResult {
 // ============================================================================
 
 /**
- * Information about a template in the graph
+ * A template in a DB graph: a node tagged with the built-in Template class.
+ *
+ * @remarks
+ * Logseq 1.x marked templates with a `template::` property on a block. In DB
+ * graphs a template is a first-class node tagged `:logseq.class/Template`, and
+ * its body is that node's child blocks.
  */
 export interface TemplateInfo {
-  /** Template name (from template:: property) */
+  /** Template name (the node's title) */
   name: string;
-  /** UUID of the template block */
+  /** UUID of the template node */
   uuid: string;
-  /** Whether the template contains Full House expressions */
-  hasFullHouseFeatures: boolean;
-  /** List of properties defined in the template (empty values) */
-  properties: string[];
+  /** Tags this template is automatically applied to */
+  appliedTo: string[];
 }
 
 /**
- * Result of list_templates operation
+ * Result of list_templates.
  */
 export interface ListTemplatesResult {
-  /** List of templates found */
   templates: TemplateInfo[];
-  /** Total count */
   total: number;
 }
 
 /**
- * A block in a template with its children
+ * A block within a template, with its children.
  */
 export interface TemplateBlock {
-  /** Block content */
+  /** Block text */
   content: string;
-  /** Block UUID */
   uuid: string;
-  /** Child blocks */
   children: TemplateBlock[];
 }
 
 /**
- * Detailed template information
+ * Detailed template information.
  */
 export interface Template {
-  /** Template name */
   name: string;
-  /** UUID of the template block */
   uuid: string;
-  /** Whether the template contains Full House expressions */
-  hasFullHouseFeatures: boolean;
-  /** Full House expressions found (e.g., "c.page.name", "date.now") */
-  fullHouseExpressions: string[];
-  /** Properties that can be filled (empty property values) */
-  fillableProperties: string[];
-  /** Child blocks of the template */
+  /** Tags this template is automatically applied to */
+  appliedTo: string[];
+  /** Body blocks of the template */
   blocks: TemplateBlock[];
+  /** Placeholder names found in the body, e.g. `{{name}}` */
+  variables: string[];
 }
 
 /**
- * Options for creating a page from a template
+ * Options for creating a page from a template.
  */
 export interface CreatePageFromTemplateOptions {
   /** Name of the page to create */
   pageName: string;
   /** Name of the template to use */
   template: string;
-  /** Optional variable values to fill empty properties */
+  /** Values substituted for `{{placeholder}}` occurrences */
   variables?: Record<string, string> | undefined;
 }
 
 /**
- * Result of create_page_from_template operation
+ * Result of create_page_from_template.
  */
 export interface CreatePageFromTemplateResult {
-  /** The created page */
   page: Page;
-  /** Template that was used */
   templateName: string;
-  /** Number of blocks created */
   blocksCreated: number;
-  /** Properties that were filled with variables */
-  filledProperties: string[];
-  /** Whether the template has Full House expressions that need rendering */
-  hasUnprocessedExpressions: boolean;
+  /** Placeholders that were substituted */
+  filledVariables: string[];
+  /** Placeholders left in the output because no value was supplied */
+  unfilledVariables: string[];
 }
 
 /**
- * Options for creating blocks from a template
+ * Options for creating blocks from a template.
  */
 export interface CreateBlocksFromTemplateOptions {
   /** Name of the page to add blocks to */
   pageName: string;
   /** Name of the template to use */
   template: string;
-  /** Where to insert the blocks */
+  /** Where to insert the blocks (default: append) */
   insertPosition?: "append" | "prepend" | "under-heading" | undefined;
-  /** Heading to insert under (required if insertPosition is "under-heading") */
+  /** Heading to insert under (required when insertPosition is "under-heading") */
   heading?: string | undefined;
-  /** Optional variable values to fill empty properties */
+  /** Values substituted for `{{placeholder}}` occurrences */
   variables?: Record<string, string> | undefined;
 }
 
 /**
- * Result of create_blocks_from_template operation
+ * Result of create_blocks_from_template.
  */
 export interface CreateBlocksFromTemplateResult {
-  /** Name of the page blocks were added to */
   pageName: string;
-  /** Template that was used */
   templateName: string;
-  /** Number of blocks created */
   blocksCreated: number;
-  /** Properties that were filled with variables */
-  filledProperties: string[];
-  /** Whether the template has Full House expressions that need rendering */
-  hasUnprocessedExpressions: boolean;
-  /** UUIDs of root blocks created */
+  filledVariables: string[];
+  unfilledVariables: string[];
+  /** UUIDs of the root blocks created */
   rootBlockUuids: string[];
 }

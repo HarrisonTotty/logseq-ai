@@ -3,8 +3,41 @@
  * @module
  */
 
-import type { LogseqOperations } from "@logseq-ai/core";
+import type { LogseqOperations, TemplateBlock } from "@logseq-ai/core";
 import type { ToolResult } from "../types.js";
+import { validate } from "../validation/index.js";
+import {
+  listTemplatesSchema,
+  getTemplateSchema,
+  createPageFromTemplateSchema,
+  createBlocksFromTemplateSchema,
+} from "../validation/template-schemas.js";
+
+/**
+ * Renders a template body as an indented outline for display.
+ */
+function renderBody(blocks: TemplateBlock[], indent = 0): string[] {
+  const lines: string[] = [];
+  for (const block of blocks) {
+    lines.push(`${"  ".repeat(indent)}- ${block.content}`);
+    lines.push(...renderBody(block.children, indent + 1));
+  }
+  return lines;
+}
+
+/**
+ * Summarizes which placeholders were and weren't filled.
+ */
+function variableSummary(filled: string[], unfilled: string[]): string[] {
+  const lines: string[] = [];
+  if (filled.length > 0) {
+    lines.push(`Filled: ${filled.join(", ")}`);
+  }
+  if (unfilled.length > 0) {
+    lines.push(`⚠️ Left unfilled (no value supplied): ${unfilled.join(", ")}`);
+  }
+  return lines;
+}
 
 export async function handleTemplateTools(
   ops: LogseqOperations,
@@ -13,15 +46,29 @@ export async function handleTemplateTools(
 ): Promise<ToolResult | null> {
   switch (name) {
     case "list_templates": {
+      validate(listTemplatesSchema, args);
       const result = await ops.listTemplates();
+
+      if (result.total === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "No templates found. In a DB graph, a template is a node tagged with the " +
+                "built-in Template class; its child blocks form the body.",
+            },
+          ],
+        };
+      }
 
       const lines = [
         `📋 Found ${result.total} templates:`,
         ``,
         ...result.templates.map((t) => {
-          const fh = t.hasFullHouseFeatures ? " 🏛️" : "";
-          const props = t.properties.length > 0 ? ` (${t.properties.join(", ")})` : "";
-          return `  • **${t.name}**${fh}${props}`;
+          const appliedTo =
+            t.appliedTo.length > 0 ? ` — auto-applied to: ${t.appliedTo.join(", ")}` : "";
+          return `  • **${t.name}**${appliedTo}`;
         }),
       ];
 
@@ -31,7 +78,7 @@ export async function handleTemplateTools(
     }
 
     case "get_template": {
-      const templateName = args?.name as string;
+      const { name: templateName } = validate(getTemplateSchema, args);
       const template = await ops.getTemplate(templateName);
 
       if (!template) {
@@ -42,36 +89,18 @@ export async function handleTemplateTools(
       }
 
       const lines = [
-        `📄 Template: **${template.name}**`,
+        `📋 **${template.name}**`,
+        `UUID: ${template.uuid}`,
+        ...(template.appliedTo.length > 0
+          ? [`Auto-applied to: ${template.appliedTo.join(", ")}`]
+          : []),
+        ...(template.variables.length > 0
+          ? [`Variables: ${template.variables.map((v) => `{{${v}}}`).join(", ")}`]
+          : [`Variables: none`]),
         ``,
-        `**Full House Features:** ${template.hasFullHouseFeatures ? "Yes 🏛️" : "No"}`,
+        `**Body:**`,
+        ...(template.blocks.length > 0 ? renderBody(template.blocks) : ["(empty)"]),
       ];
-
-      if (template.fullHouseExpressions.length > 0) {
-        lines.push(`**Expressions:** ${template.fullHouseExpressions.join(", ")}`);
-      }
-
-      if (template.fillableProperties.length > 0) {
-        lines.push(`**Fillable Properties:** ${template.fillableProperties.join(", ")}`);
-      }
-
-      lines.push(``, `**Structure:**`);
-
-      const formatBlocks = (blocks: typeof template.blocks, indent = 0): string[] => {
-        const result: string[] = [];
-        for (const block of blocks) {
-          const prefix = "  ".repeat(indent) + "- ";
-          const content =
-            block.content.length > 60 ? block.content.substring(0, 60) + "..." : block.content;
-          result.push(prefix + content.replace(/\n/g, " "));
-          if (block.children.length > 0) {
-            result.push(...formatBlocks(block.children, indent + 1));
-          }
-        }
-        return result;
-      };
-
-      lines.push(...formatBlocks(template.blocks));
 
       return {
         content: [{ type: "text", text: lines.join("\n") }],
@@ -79,32 +108,18 @@ export async function handleTemplateTools(
     }
 
     case "create_page_from_template": {
-      const pageName = args?.pageName as string;
-      const template = args?.template as string;
-      const variables = (args?.variables as Record<string, string>) || {};
-
+      const { pageName, template, variables } = validate(createPageFromTemplateSchema, args);
       const result = await ops.createPageFromTemplate({
         pageName,
         template,
-        variables,
+        ...(variables && { variables }),
       });
 
       const lines = [
-        `✅ Created page "**${pageName}**" from template "${result.templateName}"`,
-        ``,
-        `**Blocks created:** ${result.blocksCreated}`,
+        `✅ Created page "${result.page.title}" from template "${result.templateName}"`,
+        `Blocks created: ${result.blocksCreated}`,
+        ...variableSummary(result.filledVariables, result.unfilledVariables),
       ];
-
-      if (result.filledProperties.length > 0) {
-        lines.push(`**Properties filled:** ${result.filledProperties.join(", ")}`);
-      }
-
-      if (result.hasUnprocessedExpressions) {
-        lines.push(
-          ``,
-          `⚠️ Template contains Full House expressions that will be rendered when you view the page in Logseq.`
-        );
-      }
 
       return {
         content: [{ type: "text", text: lines.join("\n") }],
@@ -112,41 +127,24 @@ export async function handleTemplateTools(
     }
 
     case "create_blocks_from_template": {
-      const pageName = args?.pageName as string;
-      const template = args?.template as string;
-      const insertPosition =
-        (args?.insertPosition as "append" | "prepend" | "under-heading") || "append";
-      const heading = args?.heading as string | undefined;
-      const variables = (args?.variables as Record<string, string>) || {};
-
+      const { pageName, template, insertPosition, heading, variables } = validate(
+        createBlocksFromTemplateSchema,
+        args
+      );
       const result = await ops.createBlocksFromTemplate({
         pageName,
         template,
-        insertPosition,
-        heading,
-        variables,
+        ...(insertPosition && { insertPosition }),
+        ...(heading && { heading }),
+        ...(variables && { variables }),
       });
 
       const lines = [
-        `✅ Added blocks from template "${result.templateName}" to "**${pageName}**"`,
+        `✅ Added ${result.blocksCreated} blocks from template "${result.templateName}" to "${result.pageName}"`,
+        ...variableSummary(result.filledVariables, result.unfilledVariables),
         ``,
-        `**Blocks created:** ${result.blocksCreated}`,
+        `Root block UUIDs: ${result.rootBlockUuids.join(", ")}`,
       ];
-
-      if (insertPosition === "under-heading" && heading) {
-        lines.push(`**Inserted under:** ${heading}`);
-      }
-
-      if (result.filledProperties.length > 0) {
-        lines.push(`**Properties filled:** ${result.filledProperties.join(", ")}`);
-      }
-
-      if (result.hasUnprocessedExpressions) {
-        lines.push(
-          ``,
-          `⚠️ Template contains Full House expressions that will be rendered when you view the page in Logseq.`
-        );
-      }
 
       return {
         content: [{ type: "text", text: lines.join("\n") }],

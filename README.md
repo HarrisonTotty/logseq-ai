@@ -10,7 +10,30 @@ AI-powered interactions with Logseq through two interfaces:
 ## Prerequisites
 
 - Node.js 18+
-- Logseq desktop app with HTTP API server enabled (Settings → Features → HTTP APIs server)
+- **Logseq 2.x with a DB graph.** File graphs (Logseq 1.x) are not supported —
+  they use the older `:block/content` / `:block/marker` schema. The tools detect
+  the graph type and fail with a clear message rather than returning empty
+  results.
+- HTTP API server enabled (Settings → Features → HTTP APIs server)
+
+> **Keep the Logseq window visible while the MCP server is in use.** When the
+> window is minimized or on another virtual desktop, Chromium throttles the
+> timers Logseq's request queue depends on, and write calls hang until it
+> regains focus. See [doc/logseq-api-notes.md](doc/logseq-api-notes.md).
+
+### Task model in 2.x
+
+Logseq 2.x replaced text markers with properties, so the task tools use
+Logseq's native vocabulary:
+
+| | Values |
+|---|---|
+| **Status** | `Backlog`, `Todo`, `Doing`, `In Review`, `Done`, `Canceled` |
+| **Priority** | `Low`, `Medium`, `High`, `Urgent` |
+
+Legacy spellings are still accepted on input and normalized (`TODO` → `Todo`,
+`A` → `High`), so existing prompts keep working. Writing `"TODO buy milk"` as
+block *text*, however, no longer creates a task — use `create_task`.
 
 ## Setup
 
@@ -68,10 +91,14 @@ const result = await ops.createBlocks("My Notes", [
 ]);
 console.log(`Created ${result.created} blocks`);
 
-// Run a Datalog query to find TODOs
-const todos = await ops.query(`
-  [:find (pull ?b [*])
-   :where [?b :block/marker "TODO"]]
+// Run a Datalog query to find tasks.
+// DB graphs store block text in :block/title; :block/content and
+// :block/marker no longer exist.
+const tasks = await ops.query(`
+  [:find (pull ?b [:block/uuid :block/title])
+   :where
+   [?b :block/tags ?t]
+   [?t :db/ident :logseq.class/Task]]
 `);
 ```
 
@@ -83,31 +110,34 @@ import { LogseqClient, LogseqOperations } from "@logseq-ai/core";
 const client = new LogseqClient();
 const ops = new LogseqOperations(client);
 
-// Get all active tasks
+// Get open tasks (Backlog, Todo, Doing, In Review)
 const tasks = await ops.getTasks();
+
+// Or filter to specific statuses
+const inFlight = await ops.getTasks({ statuses: ["Doing", "In Review"] });
 
 // Get tasks from a specific page
 const projectTasks = await ops.getTasks({ pageName: "Project A" });
 
-// Create a new task with priority and deadline
+// Create a task. In a DB graph this is a block tagged with Logseq's Task
+// class - do NOT prefix the content with "TODO", that is just literal text.
 const task = await ops.createTask({
   pageName: "Project A",
   content: "Review pull request",
-  priority: "A",
-  deadline: "2024-12-15"
+  priority: "High",       // Low | Medium | High | Urgent
+  deadline: "2026-08-15"
 });
 
-// Mark task as in progress
-await ops.markTask(task.uuid, "DOING");
-
-// Complete the task
-await ops.markTask(task.uuid, "DONE");
+// Move it through the workflow
+await ops.markTask(task.uuid, "Doing");
+await ops.markTask(task.uuid, "In Review");
+await ops.markTask(task.uuid, "Done");
 
 // Set/change priority
-await ops.setTaskPriority(task.uuid, "B");
+await ops.setTaskPriority(task.uuid, "Medium");
 
 // Set scheduled date
-await ops.setTaskScheduled({ uuid: task.uuid, date: "2024-12-10" });
+await ops.setTaskScheduled({ uuid: task.uuid, date: "2026-08-10" });
 
 // Remove deadline
 await ops.setTaskDeadline({ uuid: task.uuid, date: null });
@@ -126,10 +156,10 @@ const dueSoon = await ops.getTasksDueSoon({ days: 7 });
 // Get task statistics
 const stats = await ops.getTaskStats();
 console.log(`Total: ${stats.total}, Overdue: ${stats.overdue}`);
-console.log(`By status:`, stats.byMarker);
+console.log(`By status:`, stats.byStatus);
 
 // Search tasks by keyword
-const reviewTasks = await ops.searchTasks({ query: "review", markers: ["TODO"] });
+const reviewTasks = await ops.searchTasks({ query: "review", statuses: ["Todo"] });
 ```
 
 ### Journal Operations
@@ -137,7 +167,7 @@ const reviewTasks = await ops.searchTasks({ query: "review", markers: ["TODO"] }
 ```typescript
 // Get or create today's journal
 const today = await ops.getToday();
-console.log(`Today's journal: ${today.page.name}`);
+console.log(`Today's journal: ${today.page.title}`);
 
 // Quick capture to today's journal
 await ops.appendToToday("Meeting notes: discussed Q1 roadmap");
@@ -272,7 +302,7 @@ Add to your MCP configuration:
 **Task Management**
 | Tool | Description |
 |------|-------------|
-| `get_tasks` | Get TODO/DOING tasks |
+| `get_tasks` | Get open tasks (Backlog/Todo/Doing/In Review) |
 | `create_task` | Create a new task |
 | `mark_task` | Change task status |
 | `mark_tasks` | Change multiple tasks' status (batch) |
@@ -280,7 +310,7 @@ Add to your MCP configuration:
 | `get_overdue_tasks` | Get tasks past deadline |
 | `get_tasks_due_soon` | Get tasks due within N days |
 | `get_task_stats` | Get task statistics |
-| `set_task_priority` | Set task priority (A/B/C) |
+| `set_task_priority` | Set task priority (Low/Medium/High/Urgent) |
 | `set_task_deadline` | Set task deadline |
 | `set_task_scheduled` | Set task scheduled date |
 
@@ -292,7 +322,7 @@ When creating pages with multiple sections, use `create_blocks` for efficiency:
 User: Create a page about Python with sections for Overview, Features, and Links
 
 AI uses:
-1. create_page("Python", "type:: #Technology\ntags:: #Programming")
+1. create_page({ pageName: "Python", tags: ["Technology"], properties: { Topic: "Programming" } })
 2. create_blocks("Python", [
      {
        content: "## Overview",
