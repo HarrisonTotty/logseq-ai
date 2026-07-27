@@ -9,6 +9,7 @@
   ],
   "scripts": {
     "build": "pnpm -r build",
+    "clean": "pnpm -r clean && rm -f tsconfig.tsbuildinfo packages/*/tsconfig.tsbuildinfo",
     "dev:mcp": "pnpm --filter @logseq-ai/mcp-server dev",
     "dev:plugin": "pnpm --filter logseq-lain dev",
     "lint": "eslint packages/*/src",
@@ -16,8 +17,8 @@
     "format": "prettier --write \"packages/*/src/**/*.ts\"",
     "format:check": "prettier --check \"packages/*/src/**/*.ts\"",
     "test": "pnpm -r test",
-    "test:coverage": "pnpm --filter @logseq-ai/core test:coverage",
-    "typecheck": "tsc --build"
+    "test:coverage": "pnpm -r test:coverage",
+    "typecheck": "tsc --build && tsc --noEmit -p packages/logseq-plugin"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",

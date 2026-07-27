@@ -1,0 +1,558 @@
+/**
+ * Tests for the MCP tool handlers.
+ *
+ * Handlers sit between Zod validation and the core operations. The behaviour
+ * worth pinning down here is the mapping: which operation gets called, with
+ * what arguments, and how its result is turned into text for the client.
+ */
+
+import { describe, it, expect } from "vitest";
+import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "@logseq-ai/core";
+import { handleToolCall } from "../handlers/index.js";
+import { makeStubOps, PAGE, BLOCK, TASK } from "./stub-ops.js";
+import type { StubOps } from "./stub-ops.js";
+
+/** Runs a tool and returns its single text payload. */
+async function callText(
+  ops: StubOps,
+  name: string,
+  args?: Record<string, unknown>
+): Promise<string> {
+  const result = await handleToolCall(ops, name, args);
+  return result.content[0]?.text ?? "";
+}
+
+const UUID = TASK.uuid;
+
+describe("Page handlers", () => {
+  it("returns page content verbatim", async () => {
+    const ops = makeStubOps();
+    expect(await callText(ops, "get_page", { pageName: "Meeting Notes" })).toBe("- a block");
+    expect(ops.getPageContent).toHaveBeenCalledWith("Meeting Notes");
+  });
+
+  it("flags a missing page as an error", async () => {
+    const ops = makeStubOps();
+    ops.getPageContent.mockResolvedValue(null);
+    const result = await handleToolCall(ops, "get_page", { pageName: "Nope" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe("Page not found: Nope");
+  });
+
+  it("summarizes found vs missing in get_pages", async () => {
+    const ops = makeStubOps();
+    ops.getPages.mockResolvedValue({ found: 1, missing: 1, pages: [] });
+    const text = await callText(ops, "get_pages", { pageNames: ["A", "B"] });
+    expect(text).toContain("Found 1 of 2 pages (1 missing).");
+  });
+
+  it("creates a plain page when no blocks are given", async () => {
+    const ops = makeStubOps();
+    expect(await callText(ops, "create_page", { pageName: "Meeting Notes" })).toBe(
+      "Created page: Meeting Notes"
+    );
+    expect(ops.createPage).toHaveBeenCalledWith({ pageName: "Meeting Notes", content: undefined });
+  });
+
+  it("reports block count when a page is created with blocks", async () => {
+    const ops = makeStubOps();
+    ops.createPage.mockResolvedValue({
+      page: PAGE,
+      blocksCreated: 2,
+      rootBlocks: [{ uuid: BLOCK.uuid, content: "## Overview" }],
+    });
+    const text = await callText(ops, "create_page", {
+      pageName: "Meeting Notes",
+      blocks: [{ content: "## Overview" }],
+    });
+    expect(text).toContain("Created page: Meeting Notes with 2 blocks.");
+  });
+
+  it("passes tags and properties through to createPage", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "create_page", {
+      pageName: "Ada",
+      tags: ["Person"],
+      properties: { Team: "Platform" },
+    });
+    expect(ops.createPage).toHaveBeenCalledWith({
+      pageName: "Ada",
+      content: undefined,
+      tags: ["Person"],
+      properties: { Team: "Platform" },
+    });
+  });
+
+  it("omits optional keys it was not given", async () => {
+    // The handlers use conditional spreads so that core never sees an explicit
+    // `undefined`, which `exactOptionalPropertyTypes` would reject.
+    const ops = makeStubOps();
+    await callText(ops, "create_block", { content: "hi", pageName: "Meeting Notes" });
+    expect(ops.createBlock).toHaveBeenCalledWith({ content: "hi", pageName: "Meeting Notes" });
+    expect(Object.keys(ops.createBlock.mock.calls[0]?.[0] as object)).not.toContain(
+      "parentBlockUuid"
+    );
+  });
+
+  it("updates a block with an empty string content", async () => {
+    // Empty content is meaningful (clear the block), so it must not be dropped
+    // by a truthiness check the way an absent value is.
+    const ops = makeStubOps();
+    await callText(ops, "update_block", { uuid: UUID, content: "" });
+    expect(ops.updateBlock).toHaveBeenCalledWith({ uuid: UUID, content: "" });
+  });
+
+  it("reports no graph as an error", async () => {
+    const ops = makeStubOps();
+    ops.getCurrentGraph.mockResolvedValue(null);
+    const result = await handleToolCall(ops, "get_current_graph", {});
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe("No graph currently open");
+  });
+
+  it("sorts graph stats tags by descending count", async () => {
+    const ops = makeStubOps();
+    ops.getGraphStats.mockResolvedValue({
+      totalPages: 10,
+      pagesByTag: { Rare: 1, Common: 9, Mid: 5 },
+      orphanPages: 0,
+      missingPages: 0,
+      journalPages: 0,
+      tasks: 0,
+    });
+    const text = await callText(ops, "get_graph_stats", {});
+    expect(text.indexOf("Common: 9")).toBeLessThan(text.indexOf("Mid: 5"));
+    expect(text.indexOf("Mid: 5")).toBeLessThan(text.indexOf("Rare: 1"));
+  });
+
+  it("defaults find_missing_pages to a minimum of one reference", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "find_missing_pages", {});
+    expect(ops.findMissingPages).toHaveBeenCalledWith(1);
+  });
+
+  it.each([
+    ["find_missing_pages", "No empty referenced pages found"],
+    ["find_pages_by_properties", "No pages found matching the criteria."],
+    ["find_orphan_pages", "No orphan pages found matching the criteria."],
+  ])("gives %s a plain-language empty result", async (tool, expected) => {
+    expect(await callText(makeStubOps(), tool, {})).toContain(expected);
+  });
+
+  it("lists missing pages with their reference counts", async () => {
+    const ops = makeStubOps();
+    ops.findMissingPages.mockResolvedValue({
+      total: 1,
+      missingPages: [{ name: "Stub", referenceCount: 7, referencedBy: ["A", "B"] }],
+    });
+    const text = await callText(ops, "find_missing_pages", { minReferences: 2 });
+    expect(ops.findMissingPages).toHaveBeenCalledWith(2);
+    expect(text).toContain("**Stub** (7 refs)");
+    expect(text).toContain("Referenced by: A, B");
+  });
+
+  it("caps the referenced-by list at five names", async () => {
+    const ops = makeStubOps();
+    ops.findMissingPages.mockResolvedValue({
+      total: 1,
+      missingPages: [
+        {
+          name: "Stub",
+          referenceCount: 8,
+          referencedBy: Array.from({ length: 8 }, (_, i) => `P${i}`),
+        },
+      ],
+    });
+    expect(await callText(ops, "find_missing_pages", {})).toContain("(+3 more)");
+  });
+
+  it("lists matched pages with their properties", async () => {
+    const ops = makeStubOps();
+    ops.findPagesByProperties.mockResolvedValue({
+      total: 1,
+      pages: [{ name: "Ada", properties: { Team: "Platform", Role: "Eng" } }],
+    });
+    const text = await callText(ops, "find_pages_by_properties", {
+      properties: { Team: "Platform" },
+    });
+    expect(ops.findPagesByProperties).toHaveBeenCalledWith({ properties: { Team: "Platform" } });
+    expect(text).toContain("Found 1 pages:");
+    expect(text).toContain("Team: Platform, Role: Eng");
+  });
+
+  it("marks orphan pages with their tags and journal status", async () => {
+    const ops = makeStubOps();
+    ops.findOrphanPages.mockResolvedValue({
+      total: 2,
+      orphanPages: [
+        { name: "Ada", tags: ["Person"], isJournal: false },
+        { name: "2026-07-01", tags: [], isJournal: true },
+      ],
+    });
+    const text = await callText(ops, "find_orphan_pages", { includeJournals: true });
+    expect(text).toContain("**Ada** (Person)");
+    expect(text).toContain("**2026-07-01** [journal]");
+  });
+
+  it("reports how many properties changed", async () => {
+    const ops = makeStubOps();
+    ops.updatePageProperties.mockResolvedValue({
+      pageName: "Ada",
+      changed: 2,
+      properties: { Team: "Platform", Role: "Eng" },
+    });
+    const text = await callText(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { Team: "Platform", Role: "Eng" },
+    });
+    expect(text).toContain('Updated properties on "Ada" (2 changed)');
+    expect(text).toContain("Team: Platform");
+  });
+
+  it("rejects an empty property map", async () => {
+    const result = await handleToolCall(makeStubOps(), "update_page_properties", {
+      pageName: "Ada",
+      properties: {},
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("At least one property is required");
+  });
+
+  it("reports the number of blocks created", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "create_blocks", {
+      pageName: "Meeting Notes",
+      blocks: [{ content: "## Overview" }],
+    });
+    expect(ops.createBlocks).toHaveBeenCalledWith("Meeting Notes", [{ content: "## Overview" }]);
+    expect(text).toContain("Created 2 blocks.");
+  });
+
+  it("requires either a page or a parent block", async () => {
+    const result = await handleToolCall(makeStubOps(), "create_block", { content: "orphaned" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("Either pageName or parentBlockUuid");
+  });
+
+  it("truncates long backlink and forward-link lists", async () => {
+    const ops = makeStubOps();
+    ops.getPageWithContext.mockResolvedValue({
+      page: { name: "Hub", content: "", properties: {} },
+      backlinks: Array.from({ length: 12 }, (_, i) => ({
+        pageName: `P${i}`,
+        blockContent: "x",
+      })),
+      forwardLinks: Array.from({ length: 25 }, (_, i) => `F${i}`),
+    });
+    const text = await callText(ops, "get_page_with_context", { pageName: "Hub" });
+    expect(text).toContain("... and 2 more");
+    expect(text).toContain("... and 5 more");
+  });
+
+  it("shows (empty) for a page with no content", async () => {
+    const ops = makeStubOps();
+    ops.getPageWithContext.mockResolvedValue({
+      page: { name: "Blank", content: "", properties: {} },
+      backlinks: [],
+      forwardLinks: [],
+    });
+    expect(await callText(ops, "get_page_with_context", { pageName: "Blank" })).toContain(
+      "(empty)"
+    );
+  });
+});
+
+describe("Task handlers", () => {
+  it("creates a task and echoes its status and uuid", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "create_task", {
+      pageName: "Meeting Notes",
+      content: "Write the report",
+      status: "Doing",
+      priority: "High",
+      deadline: "2026-08-15",
+    });
+    expect(text).toContain("Created task: Write the report");
+    expect(text).toContain("Status: Doing");
+    expect(text).toContain(`UUID: ${TASK.uuid}`);
+    expect(ops.createTask).toHaveBeenCalledWith({
+      pageName: "Meeting Notes",
+      content: "Write the report",
+      status: "Doing",
+      priority: "High",
+      deadline: "2026-08-15",
+    });
+  });
+
+  it.each([
+    ["DONE", "Done"],
+    ["LATER", "Todo"],
+    ["NOW", "Doing"],
+    ["WAITING", "In Review"],
+    ["CANCELLED", "Canceled"],
+  ])("normalizes the legacy marker %s to %s", async (input, expected) => {
+    // Clients written against file graphs still send TODO/LATER/DONE. The Zod
+    // transform maps them before core ever sees them.
+    const ops = makeStubOps();
+    const text = await callText(ops, "mark_task", { uuid: UUID, status: input });
+    expect(ops.markTask).toHaveBeenCalledWith(UUID, expected);
+    expect(text).toBe(`Set task ${UUID} to ${expected}`);
+  });
+
+  it.each([
+    ["A", "High"],
+    ["B", "Medium"],
+    ["C", "Low"],
+  ])("normalizes the legacy priority %s to %s", async (input, expected) => {
+    const ops = makeStubOps();
+    await callText(ops, "set_task_priority", { uuid: UUID, priority: input });
+    expect(ops.setTaskPriority).toHaveBeenCalledWith(UUID, expected);
+  });
+
+  it("rejects an unknown status with the accepted values", async () => {
+    const result = await handleToolCall(makeStubOps(), "mark_task", {
+      uuid: UUID,
+      status: "Sideways",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('Unknown status "Sideways"');
+    expect(result.content[0]?.text).toContain("In Review");
+  });
+
+  it("rejects an unknown priority with the accepted values", async () => {
+    const result = await handleToolCall(makeStubOps(), "set_task_priority", {
+      uuid: UUID,
+      priority: "Critical",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('Unknown priority "Critical"');
+    expect(result.content[0]?.text).toContain("Urgent");
+  });
+
+  it("clears a priority when passed null", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "set_task_priority", { uuid: UUID, priority: null });
+    expect(ops.setTaskPriority).toHaveBeenCalledWith(UUID, null);
+    expect(text).toBe(`Cleared priority of task ${UUID}`);
+  });
+
+  it.each([
+    ["set_task_deadline", (o: StubOps) => o.setTaskDeadline, "deadline"],
+    ["set_task_scheduled", (o: StubOps) => o.setTaskScheduled, "scheduled date"],
+  ] as const)("clears a %s when passed null", async (tool, pick, label) => {
+    const ops = makeStubOps();
+    const text = await callText(ops, tool, { uuid: UUID, date: null });
+    expect(pick(ops)).toHaveBeenCalledWith({ uuid: UUID, date: null });
+    expect(text).toBe(`Cleared ${label} of task ${UUID}`);
+  });
+
+  it("rejects a non-ISO date", async () => {
+    const result = await handleToolCall(makeStubOps(), "set_task_deadline", {
+      uuid: UUID,
+      date: "15/08/2026",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("YYYY-MM-DD");
+  });
+
+  it("reports a partial batch as a success with a failure list", async () => {
+    const ops = makeStubOps();
+    ops.markTasks.mockResolvedValue({
+      success: ["a"],
+      failed: [{ uuid: "b", error: "not a task" }],
+    });
+    const result = await handleToolCall(ops, "mark_tasks", {
+      uuids: ["a", "b"],
+      status: "Done",
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]?.text).toContain("Set 1/2 tasks to Done");
+    expect(result.content[0]?.text).toContain("b: not a task");
+  });
+
+  it("reports a wholly failed batch as an error", async () => {
+    const ops = makeStubOps();
+    ops.markTasks.mockResolvedValue({
+      success: [],
+      failed: [{ uuid: "a", error: "not a task" }],
+    });
+    const result = await handleToolCall(ops, "mark_tasks", { uuids: ["a"], status: "Done" });
+    expect(result.isError).toBe(true);
+  });
+
+  it("passes a day count through to getTasksDueSoon", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "get_tasks_due_soon", { days: 14 });
+    expect(ops.getTasksDueSoon).toHaveBeenCalledWith({ days: 14 });
+  });
+
+  it("omits days entirely when not supplied, leaving core's default", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "get_tasks_due_soon", {});
+    expect(ops.getTasksDueSoon).toHaveBeenCalledWith({});
+  });
+
+  it("returns task stats as JSON", async () => {
+    const stats = JSON.parse(await callText(makeStubOps(), "get_task_stats", {})) as {
+      byStatus: Record<string, number>;
+    };
+    expect(stats.byStatus["Doing"]).toBe(1);
+  });
+});
+
+describe("Journal handlers", () => {
+  it("appends to today and returns the new block uuid", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "append_to_today", { content: "note" });
+    expect(ops.appendToToday).toHaveBeenCalledWith("note");
+    expect(text).toContain(`Block UUID: ${BLOCK.uuid}`);
+  });
+
+  it("rejects empty journal content", async () => {
+    const result = await handleToolCall(makeStubOps(), "append_to_today", { content: "" });
+    expect(result.isError).toBe(true);
+  });
+});
+
+describe("Template handlers", () => {
+  it("explains the DB-graph template model when there are none", async () => {
+    const text = await callText(makeStubOps(), "list_templates", {});
+    expect(text).toContain("tagged with the built-in Template class");
+  });
+
+  it("lists templates with what they are auto-applied to", async () => {
+    const ops = makeStubOps();
+    ops.listTemplates.mockResolvedValue({
+      total: 1,
+      templates: [{ name: "Daily", appliedTo: ["Journal"] }],
+    });
+    const text = await callText(ops, "list_templates", {});
+    expect(text).toContain("**Daily** — auto-applied to: Journal");
+  });
+
+  it("flags a missing template as an error", async () => {
+    const result = await handleToolCall(makeStubOps(), "get_template", { name: "Nope" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe("Template not found: Nope");
+  });
+
+  it("renders a template body as a nested outline", async () => {
+    const ops = makeStubOps();
+    ops.getTemplate.mockResolvedValue({
+      name: "Daily",
+      uuid: BLOCK.uuid,
+      appliedTo: [],
+      variables: ["name"],
+      blocks: [{ content: "## Log", children: [{ content: "{{name}}", children: [] }] }],
+    });
+    const text = await callText(ops, "get_template", { name: "Daily" });
+    expect(text).toContain("Variables: {{name}}");
+    expect(text).toContain("- ## Log");
+    expect(text).toContain("  - {{name}}");
+  });
+
+  it("says variables: none when a template has no placeholders", async () => {
+    const ops = makeStubOps();
+    ops.getTemplate.mockResolvedValue({
+      name: "Flat",
+      uuid: BLOCK.uuid,
+      appliedTo: [],
+      variables: [],
+      blocks: [],
+    });
+    const text = await callText(ops, "get_template", { name: "Flat" });
+    expect(text).toContain("Variables: none");
+    expect(text).toContain("(empty)");
+  });
+
+  it("warns about placeholders left unfilled", async () => {
+    const text = await callText(makeStubOps(), "create_blocks_from_template", {
+      pageName: "Meeting Notes",
+      template: "Daily",
+    });
+    expect(text).toContain("Left unfilled (no value supplied): name");
+  });
+
+  it("reports which placeholders were filled", async () => {
+    const text = await callText(makeStubOps(), "create_page_from_template", {
+      pageName: "Meeting Notes",
+      template: "Daily",
+      variables: { name: "Ada" },
+    });
+    expect(text).toContain("Filled: name");
+    expect(text).not.toContain("Left unfilled");
+  });
+
+  it("requires a heading when inserting under one", async () => {
+    const result = await handleToolCall(makeStubOps(), "create_blocks_from_template", {
+      pageName: "Meeting Notes",
+      template: "Daily",
+      insertPosition: "under-heading",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("heading is required");
+  });
+});
+
+describe("Error handling", () => {
+  it("formats a validation error with the offending field", async () => {
+    const result = await handleToolCall(makeStubOps(), "get_page", {});
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("Validation error:");
+    expect(result.content[0]?.text).toContain("pageName");
+  });
+
+  it("includes context from a Logseq API error", async () => {
+    const ops = makeStubOps();
+    ops.getPageContent.mockRejectedValue(
+      LogseqApiError.fromMethodError("logseq.Editor.getPage", "boom")
+    );
+    const result = await handleToolCall(ops, "get_page", { pageName: "X" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("boom");
+    expect(result.content[0]?.text).toContain("logseq.Editor.getPage");
+  });
+
+  it("surfaces a not-found error from core", async () => {
+    const ops = makeStubOps();
+    ops.deletePage.mockRejectedValue(new LogseqNotFoundError("page", "Ghost"));
+    const result = await handleToolCall(ops, "delete_page", { pageName: "Ghost" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("page not found: Ghost");
+  });
+
+  it("surfaces the file-graph rejection from core", async () => {
+    // ensureDbGraph throws this when pointed at a 1.x graph. It has to reach
+    // the client intact, otherwise the failure looks like an empty graph.
+    const ops = makeStubOps();
+    ops.listPages.mockRejectedValue(
+      new LogseqValidationError("This MCP server requires a Logseq 2.x DB graph.")
+    );
+    const result = await handleToolCall(ops, "list_pages", {});
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("requires a Logseq 2.x DB graph");
+  });
+
+  it("handles a plain Error", async () => {
+    const ops = makeStubOps();
+    ops.listPages.mockRejectedValue(new Error("network down"));
+    const result = await handleToolCall(ops, "list_pages", {});
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe("Error: network down");
+  });
+
+  it("handles a thrown non-Error", async () => {
+    const ops = makeStubOps();
+    ops.listPages.mockRejectedValue("just a string");
+    const result = await handleToolCall(ops, "list_pages", {});
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe("Error: just a string");
+  });
+
+  it("treats undefined args as an empty object", async () => {
+    const ops = makeStubOps();
+    const result = await handleToolCall(ops, "list_pages", undefined);
+    expect(result.isError).toBeFalsy();
+    expect(ops.listPages).toHaveBeenCalled();
+  });
+});

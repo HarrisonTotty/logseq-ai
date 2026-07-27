@@ -45,6 +45,9 @@ pnpm install
 pnpm build
 ```
 
+With [just](https://github.com/casey/just) installed, `just install` and
+`just build` do the same; see [Development](#development) for the full list.
+
 ## Quick Start
 
 ### Using the Core Library
@@ -372,19 +375,36 @@ See [doc/architecture.md](doc/architecture.md) for detailed architecture documen
 
 ## Development
 
+Common tasks are wrapped in a [justfile](justfile). Run `just` to see them all.
+
 ```bash
-# Build everything
-pnpm build
-
-# Run all tests (188 tests)
-pnpm test
-
-# Type check all packages
-pnpm typecheck
-
-# Lint
-pnpm lint
+just check          # format-check, lint, typecheck, test — everything CI enforces
+just test           # run all test suites (332 tests)
+just typecheck      # tsc across all three packages
+just lint           # eslint
+just format-check   # prettier, without writing
+just coverage       # tests with a coverage report
+just fix            # apply formatting and fixable lint rules, then re-check
+just build          # compile every package
 ```
+
+Each recipe is a thin wrapper over the equivalent `pnpm` script, so
+`pnpm test`, `pnpm typecheck` and friends still work on their own.
+
+`just check` orders its steps cheapest-failure-first, so a formatting slip
+surfaces before the test suite runs.
+
+### Test layout
+
+| Package      | Tests | Covers                                                          |
+| ------------ | ----- | --------------------------------------------------------------- |
+| `core`       | 162   | Client transport, DB idents, operations, tasks, templates, errors |
+| `mcp-server` | 170   | Tool registry wiring, Zod validation, handler dispatch and output |
+
+The `mcp-server` tests run against a stubbed `LogseqOperations`, so they need
+no running Logseq. The tool-registry tests assert that every advertised tool
+resolves to a handler — a tool without one is otherwise invisible until a
+client calls it and gets `Unknown tool`.
 
 ## License
 

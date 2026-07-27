@@ -1,0 +1,132 @@
+/**
+ * Tests for the tool registry.
+ *
+ * These are wiring invariants rather than behaviour: a tool that is advertised
+ * over MCP but has no handler case is invisible until a client calls it and
+ * gets "Unknown tool". These tests catch that at build time instead.
+ */
+
+import { describe, it, expect } from "vitest";
+import { TASK_STATUSES, TASK_PRIORITIES } from "@logseq-ai/core";
+import { tools } from "../tools/index.js";
+import { pageTools } from "../tools/page-tools.js";
+import { taskTools } from "../tools/task-tools.js";
+import { journalTools } from "../tools/journal-tools.js";
+import { templateTools } from "../tools/template-tools.js";
+import { handleToolCall } from "../handlers/index.js";
+import { makeStubOps } from "./stub-ops.js";
+
+/** Shape of a JSON Schema object as used in tool definitions. */
+type InputSchema = {
+  type: string;
+  properties?: Record<string, { type?: unknown; enum?: unknown[]; description?: string }>;
+  required?: string[];
+};
+
+const schemaOf = (name: string): InputSchema => {
+  const tool = tools.find((t) => t.name === name);
+  if (!tool) throw new Error(`no such tool: ${name}`);
+  return tool.inputSchema as InputSchema;
+};
+
+describe("Tool registry", () => {
+  it("aggregates every domain's tools", () => {
+    expect(tools).toHaveLength(
+      pageTools.length + taskTools.length + journalTools.length + templateTools.length
+    );
+  });
+
+  it("has no duplicate tool names", () => {
+    const names = tools.map((t) => t.name);
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it("names every tool in snake_case", () => {
+    for (const tool of tools) {
+      expect(tool.name).toMatch(/^[a-z][a-z0-9_]*$/);
+    }
+  });
+
+  it("gives every tool a description", () => {
+    for (const tool of tools) {
+      expect(tool.description, `${tool.name} has no description`).toBeTruthy();
+    }
+  });
+
+  it("declares an object input schema for every tool", () => {
+    for (const tool of tools) {
+      const schema = tool.inputSchema as InputSchema;
+      expect(schema.type, `${tool.name} schema is not an object`).toBe("object");
+      expect(schema.properties, `${tool.name} has no properties`).toBeDefined();
+    }
+  });
+
+  it("only marks properties required if they are declared", () => {
+    for (const tool of tools) {
+      const schema = tool.inputSchema as InputSchema;
+      for (const key of schema.required ?? []) {
+        expect(
+          schema.properties?.[key],
+          `${tool.name} requires "${key}" but never declares it`
+        ).toBeDefined();
+      }
+    }
+  });
+
+  it("documents every property", () => {
+    for (const tool of tools) {
+      const schema = tool.inputSchema as InputSchema;
+      for (const [key, prop] of Object.entries(schema.properties ?? {})) {
+        expect(prop.description, `${tool.name}.${key} has no description`).toBeTruthy();
+      }
+    }
+  });
+});
+
+describe("Tool routing", () => {
+  // The dispatcher walks four handlers in order and falls through to an
+  // "Unknown tool" error. Every advertised tool must be claimed by one of them.
+  it.each(tools.map((t) => t.name))("routes %s to a handler", async (name) => {
+    const result = await handleToolCall(makeStubOps(), name, {});
+    expect(result.content[0]?.text).not.toContain(`Unknown tool: ${name}`);
+  });
+
+  it("reports an unadvertised tool as unknown", async () => {
+    const result = await handleToolCall(makeStubOps(), "no_such_tool", {});
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe("Unknown tool: no_such_tool");
+  });
+});
+
+describe("Task vocabulary in schemas", () => {
+  // The enums MCP clients see must track core's vocabulary. If core gains a
+  // status and the tool schema doesn't, clients can never send the new value.
+  it.each(["create_task", "mark_task", "mark_tasks"])("exposes core statuses in %s", (name) => {
+    expect(schemaOf(name).properties?.status?.enum).toEqual([...TASK_STATUSES]);
+  });
+
+  it.each(["get_tasks", "search_tasks", "get_tasks_due_soon"])(
+    "exposes core statuses in %s's status filter",
+    (name) => {
+      const items = schemaOf(name).properties?.statuses as { items?: { enum?: unknown[] } };
+      expect(items.items?.enum).toEqual([...TASK_STATUSES]);
+    }
+  );
+
+  it("exposes core priorities in create_task", () => {
+    expect(schemaOf("create_task").properties?.priority?.enum).toEqual([...TASK_PRIORITIES]);
+  });
+
+  it("allows null alongside priorities in set_task_priority", () => {
+    expect(schemaOf("set_task_priority").properties?.priority?.enum).toEqual([
+      ...TASK_PRIORITIES,
+      null,
+    ]);
+  });
+
+  it("steers callers away from the file-graph TODO prefix", () => {
+    // A 1.x-trained client would write "TODO buy milk"; in a DB graph that
+    // prefix is literal text, so the description has to say so.
+    expect(tools.find((t) => t.name === "create_task")?.description).toContain("TODO");
+  });
+});

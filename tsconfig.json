@@ -1,0 +1,10 @@
+{
+  // Solution-style root config: no sources of its own, just the build graph.
+  // `tsc --build` here builds core then mcp-server in dependency order.
+  //
+  // The plugin is intentionally absent: it is bundled by Vite, so it has no
+  // composite/declaration output for `tsc --build` to reference. `just typecheck`
+  // checks it separately with `tsc --noEmit`.
+  "files": [],
+  "references": [{ "path": "./packages/core" }, { "path": "./packages/mcp-server" }]
+}
