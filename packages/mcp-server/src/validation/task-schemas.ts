@@ -18,6 +18,7 @@ import {
   normalizePriority,
 } from "@logseq-ai/core";
 import type { TaskStatus, TaskPriority } from "@logseq-ai/core";
+import { blockContent } from "./block-content.js";
 
 /**
  * Accepts a task status by native name, ident spelling, or legacy marker.
@@ -68,7 +69,9 @@ export const getTasksSchema = z.object({
 /** create_task - pageName and content required */
 export const createTaskSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
-  content: z.string().min(1, "Task content is required"),
+  // A task's text is block text: the status lives in a property, not in a
+  // "TODO " prefix, and the priority in another, not in "[#A]".
+  content: blockContent,
   status: taskStatus.optional(),
   priority: taskPriority.optional(),
   deadline: isoDate.optional(),

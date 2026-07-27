@@ -388,6 +388,22 @@ export interface BlockNode {
 }
 
 /**
+ * Where a tree of blocks should be written.
+ *
+ * @remarks
+ * Exactly one destination applies: `pageName` adds the tree as top-level
+ * blocks on a page, `parentBlockUuid` nests it under an existing block.
+ */
+export interface CreateBlocksOptions {
+  /** Page to add the blocks to, by title or uuid (must already exist) */
+  pageName?: string | undefined;
+  /** Block to nest the tree under (must already exist) */
+  parentBlockUuid?: string | undefined;
+  /** Block tree to create, in document order */
+  blocks: BlockNode[];
+}
+
+/**
  * Result of bulk block creation.
  */
 export interface CreateBlocksResult {

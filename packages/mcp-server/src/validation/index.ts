@@ -45,6 +45,7 @@ export function isValidationError(error: unknown): error is z.ZodError {
 export { z };
 
 // Re-export schemas from domain modules
+export * from "./block-content.js";
 export * from "./page-schemas.js";
 export * from "./task-schemas.js";
 export * from "./journal-schemas.js";

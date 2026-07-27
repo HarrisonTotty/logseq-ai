@@ -60,7 +60,9 @@ export const taskTools: Tool[] = [
         },
         content: {
           type: "string",
-          description: "Task text (no TODO prefix)",
+          description:
+            "Task text only - no 'TODO ' prefix and no [#A] markup; status and priority are " +
+            "separate arguments",
         },
         status: {
           ...statusEnum,

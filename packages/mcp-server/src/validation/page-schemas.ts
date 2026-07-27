@@ -4,32 +4,28 @@
  */
 
 import { z } from "zod";
+import { blockContent, blockContentOrEmpty } from "./block-content.js";
+
+/** A node in a block tree, validated to any depth. */
+export interface BlockNodeInput {
+  content: string;
+  children?: BlockNodeInput[] | undefined;
+}
 
 /**
- * Rejects Roam-style piped links.
+ * A block and its children.
  *
- * Logseq has no `[[Page|label]]` syntax. It stores the whole string as the
- * page title, so the reference silently dangles instead of failing. Caught here
- * because a dangling ref is invisible until someone looks for the backlink.
+ * @remarks
+ * Recursive so that nested content is held to the same formatting rules as the
+ * top level - a malformed grandchild is exactly as broken as a malformed root,
+ * and just as quiet about it.
  */
-const PIPED_LINK = /\[\[[^\][]*\|[^\][]*\]\]/;
-
-const noPipedLink = <T extends z.ZodType<string>>(schema: T) =>
-  schema.refine((text) => !PIPED_LINK.test(text), {
-    message:
-      "Logseq does not support [[Page|label]]. Write [[Page]], " +
-      "or [label]([[Page]]) to show different link text.",
-  });
-
-/** Text of a single block. */
-const blockContent = noPipedLink(z.string().min(1, "Block content is required"));
-
-// Block node schema - children validation is shallow (Zod recursive types are complex)
-// The actual recursive structure is validated by the core library
-const blockNode = z.object({
-  content: blockContent,
-  children: z.array(z.unknown()).optional(),
-});
+const blockNode: z.ZodType<BlockNodeInput, BlockNodeInput> = z.lazy(() =>
+  z.object({
+    content: blockContent,
+    children: z.array(blockNode).optional(),
+  })
+);
 
 /** Tags to apply, by title, :db/ident, or uuid. */
 const tags = z.array(z.string().min(1)).optional();
@@ -63,7 +59,7 @@ export const listPagesSchema = z.object({});
 // create_page - pageName required
 export const createPageSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
-  content: noPipedLink(z.string()).optional(),
+  content: blockContentOrEmpty.optional(),
   tags,
   properties,
   blocks: z.array(blockNode).optional(),
@@ -74,24 +70,42 @@ export const deletePageSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
 });
 
-// create_block - content required, one of pageName or parentBlockUuid
-export const createBlockSchema = z
-  .object({
+/**
+ * A block goes on a page or under a parent block, never both.
+ *
+ * @remarks
+ * Accepting both would mean quietly dropping one destination - the same class
+ * of silent misfire the content rules exist to catch.
+ */
+const oneDestination = <
+  T extends z.ZodType<{ pageName?: string | undefined; parentBlockUuid?: string | undefined }>,
+>(
+  schema: T
+) =>
+  schema
+    .refine((data) => data.pageName || data.parentBlockUuid, {
+      message: "Either pageName or parentBlockUuid must be provided",
+    })
+    .refine((data) => !(data.pageName && data.parentBlockUuid), {
+      message: "Provide either pageName or parentBlockUuid, not both",
+    });
+
+// create_block - content required, exactly one of pageName or parentBlockUuid
+export const createBlockSchema = oneDestination(
+  z.object({
     content: blockContent,
-    pageName: z.string().optional(),
-    parentBlockUuid: z.string().optional(),
+    pageName: z.string().min(1).optional(),
+    parentBlockUuid: z.string().min(1).optional(),
     tags,
     properties,
   })
-  .refine((data) => data.pageName || data.parentBlockUuid, {
-    message: "Either pageName or parentBlockUuid must be provided",
-  });
+);
 
 // update_block - uuid required, plus content and/or properties
 export const updateBlockSchema = z
   .object({
     uuid: z.string().min(1, "UUID is required"),
-    content: noPipedLink(z.string()).optional(),
+    content: blockContentOrEmpty.optional(),
     properties,
   })
   .refine((data) => data.content !== undefined || data.properties !== undefined, {
@@ -141,8 +155,11 @@ export const updatePagePropertiesSchema = z.object({
   }),
 });
 
-// create_blocks - pageName and blocks required
-export const createBlocksSchema = z.object({
-  pageName: z.string().min(1, "Page name is required"),
-  blocks: z.array(blockNode).min(1, "At least one block is required"),
-});
+// create_blocks - blocks required, plus exactly one of pageName or parentBlockUuid
+export const createBlocksSchema = oneDestination(
+  z.object({
+    pageName: z.string().min(1).optional(),
+    parentBlockUuid: z.string().min(1).optional(),
+    blocks: z.array(blockNode).min(1, "At least one block is required"),
+  })
+);

@@ -268,6 +268,14 @@ describe("LogseqOperations", () => {
         /pageName or parentBlockUuid/
       );
     });
+
+    // Honouring one and dropping the other is the silent-misfire shape this
+    // layer exists to catch.
+    it("throws when both pageName and parentBlockUuid are given", async () => {
+      await expect(
+        ops.createBlock({ content: "x", pageName: "Page", parentBlockUuid: "parent" })
+      ).rejects.toThrow(/not both/);
+    });
   });
 
   describe("updateBlock", () => {
@@ -397,6 +405,59 @@ describe("LogseqOperations", () => {
       await expect(ops.createBlocks("Missing", [{ content: "x" }])).rejects.toThrow(
         /page not found/i
       );
+    });
+
+    describe("under an existing block", () => {
+      it("nests the whole tree beneath the parent", async () => {
+        const { fetchImpl, calls } = stubFetch({
+          "logseq.Editor.getBlock": { id: 7, uuid: "parent", title: "## Section" },
+          "logseq.Editor.insertBatchBlock": [
+            { id: 8, uuid: "c1", title: "One" },
+            { id: 9, uuid: "c2", title: "Two" },
+          ],
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const result = await ops.createBlocks({
+          parentBlockUuid: "parent",
+          blocks: [{ content: "One" }, { content: "Two", children: [{ content: "Deep" }] }],
+        });
+
+        expect(result.created).toBe(3);
+        expect(result.rootBlocks.map((b) => b.uuid)).toEqual(["c1", "c2"]);
+
+        // sibling:false is what makes the tree land *inside* the parent rather
+        // than after it.
+        const batch = calls.find((c) => c.method === "logseq.Editor.insertBatchBlock");
+        expect(batch?.args[0]).toBe("parent");
+        expect((batch?.args[2] as { sibling: boolean }).sibling).toBe(false);
+
+        // No page lookup is involved: the parent block names the destination.
+        expect(calls.some((c) => c.method === "logseq.Editor.appendBlockInPage")).toBe(false);
+      });
+
+      it("throws when the parent block does not exist", async () => {
+        const { fetchImpl } = stubFetch({ "logseq.Editor.getBlock": null });
+        global.fetch = fetchImpl as typeof fetch;
+
+        await expect(
+          ops.createBlocks({ parentBlockUuid: "gone", blocks: [{ content: "x" }] })
+        ).rejects.toThrow(/block not found/i);
+      });
+
+      it("throws when neither or both destinations are given", async () => {
+        await expect(ops.createBlocks({ blocks: [{ content: "x" }] })).rejects.toThrow(
+          /pageName or parentBlockUuid/
+        );
+
+        await expect(
+          ops.createBlocks({
+            pageName: "Page",
+            parentBlockUuid: "parent",
+            blocks: [{ content: "x" }],
+          })
+        ).rejects.toThrow(/pageName or parentBlockUuid/);
+      });
     });
 
     // insertBatchBlock writes [[Page]] as text without creating the target

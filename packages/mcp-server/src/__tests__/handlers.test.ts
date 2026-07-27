@@ -244,14 +244,56 @@ describe("Page handlers", () => {
       pageName: "Meeting Notes",
       blocks: [{ content: "## Overview" }],
     });
-    expect(ops.createBlocks).toHaveBeenCalledWith("Meeting Notes", [{ content: "## Overview" }]);
-    expect(text).toContain("Created 2 blocks.");
+    expect(ops.createBlocks).toHaveBeenCalledWith({
+      pageName: "Meeting Notes",
+      blocks: [{ content: "## Overview" }],
+    });
+    expect(text).toContain('Created 2 blocks under page "Meeting Notes"');
+  });
+
+  it("nests a block tree under an existing block", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "create_blocks", {
+      parentBlockUuid: "parent-uuid",
+      blocks: [{ content: "First point" }, { content: "Second point" }],
+    });
+    expect(ops.createBlocks).toHaveBeenCalledWith({
+      parentBlockUuid: "parent-uuid",
+      blocks: [{ content: "First point" }, { content: "Second point" }],
+    });
+    expect(text).toContain("under block parent-uuid");
+  });
+
+  it("requires exactly one destination for a block tree", async () => {
+    const missing = await handleToolCall(makeStubOps(), "create_blocks", {
+      blocks: [{ content: "Homeless" }],
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.content[0]?.text).toContain("Either pageName or parentBlockUuid");
+
+    const both = await handleToolCall(makeStubOps(), "create_blocks", {
+      pageName: "Meeting Notes",
+      parentBlockUuid: "parent-uuid",
+      blocks: [{ content: "Ambiguous" }],
+    });
+    expect(both.isError).toBe(true);
+    expect(both.content[0]?.text).toContain("not both");
   });
 
   it("requires either a page or a parent block", async () => {
     const result = await handleToolCall(makeStubOps(), "create_block", { content: "orphaned" });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("Either pageName or parentBlockUuid");
+  });
+
+  it("rejects a block addressed to both a page and a parent block", async () => {
+    const result = await handleToolCall(makeStubOps(), "create_block", {
+      content: "ambiguous",
+      pageName: "Meeting Notes",
+      parentBlockUuid: "parent-uuid",
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("not both");
   });
 
   it("truncates long backlink and forward-link lists", async () => {

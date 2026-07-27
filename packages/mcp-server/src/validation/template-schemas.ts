@@ -4,9 +4,16 @@
  */
 
 import { z } from "zod";
+import { blockContentFragment } from "./block-content.js";
 
-/** Values substituted for `{{placeholder}}` occurrences. */
-const variables = z.record(z.string(), z.string()).optional();
+/**
+ * Values substituted for `{{placeholder}}` occurrences.
+ *
+ * @remarks
+ * Substitution is textual, so a value carrying unsupported markup lands in the
+ * rendered block just as it would if it had been written there directly.
+ */
+const variables = z.record(z.string(), blockContentFragment).optional();
 
 /** list_templates - no params */
 export const listTemplatesSchema = z.object({});

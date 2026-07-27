@@ -4,6 +4,7 @@
  */
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { CONTENT_RULES } from "./content-rules.js";
 
 /** Shared schema for a node in a block tree. */
 const blockNodeSchema = {
@@ -11,7 +12,7 @@ const blockNodeSchema = {
   properties: {
     content: {
       type: "string",
-      description: "Text for this block (one logical unit - one heading, paragraph, or list item)",
+      description: `Text for this block (one logical unit - one heading, paragraph, or list item). ${CONTENT_RULES}`,
     },
     children: {
       type: "array",
@@ -130,9 +131,7 @@ export const pageTools: Tool[] = [
         },
         content: {
           type: "string",
-          description:
-            "Text for an initial block on the page. One logical unit - " +
-            "no markdown lists or multiple headings.",
+          description: `Text for an initial block on the page. One logical unit. ${CONTENT_RULES}`,
         },
         tags: tagsSchema,
         properties: propertiesSchema,
@@ -175,20 +174,19 @@ export const pageTools: Tool[] = [
       properties: {
         content: {
           type: "string",
-          description:
-            "Text for the block - one heading, one paragraph, or one list item. " +
-            "Do NOT include multiple headings or bullet lists.",
+          description: `Text for the block - one heading, one paragraph, or one list item. ${CONTENT_RULES}`,
         },
         pageName: {
           type: "string",
           description:
-            "Page to append the block to as a top-level block (use this OR parentBlockUuid)",
+            "Page to append the block to as a top-level block " +
+            "(exactly one of pageName or parentBlockUuid)",
         },
         parentBlockUuid: {
           type: "string",
           description:
-            "Parent block to nest under as a child (use this OR pageName). " +
-            "Use for hierarchy - e.g. list items under a heading block.",
+            "Parent block to nest under as a child (exactly one of pageName or " +
+            "parentBlockUuid). Use for hierarchy - e.g. list items under a heading block.",
         },
         tags: tagsSchema,
         properties: propertiesSchema,
@@ -210,7 +208,7 @@ export const pageTools: Tool[] = [
         },
         content: {
           type: "string",
-          description: "New text for the block - one logical unit",
+          description: `New text for the block - one logical unit. ${CONTENT_RULES}`,
         },
         properties: propertiesSchema,
       },
@@ -364,9 +362,10 @@ export const pageTools: Tool[] = [
   {
     name: "create_blocks",
     description:
-      "Create multiple blocks at once with parent/child hierarchy. " +
+      "Create multiple blocks at once with parent/child hierarchy, either at the top level " +
+      "of a page (pageName) or nested under an existing block (parentBlockUuid). " +
       "MORE EFFICIENT than repeated create_block calls - prefer it for structured content. " +
-      "Each array entry becomes a top-level block on the page and may have nested children. " +
+      "Each array entry becomes one block at the destination and may have nested children. " +
       "Each block's content should still be one logical unit. " +
       "Example: [{content: '## Section', children: [{content: 'Point 1'}, {content: 'Point 2'}]}]",
     inputSchema: {
@@ -374,7 +373,16 @@ export const pageTools: Tool[] = [
       properties: {
         pageName: {
           type: "string",
-          description: "Page to add blocks to (must already exist)",
+          description:
+            "Page to add the blocks to as top-level blocks, by name or uuid (must already " +
+            "exist; exactly one of pageName or parentBlockUuid)",
+        },
+        parentBlockUuid: {
+          type: "string",
+          description:
+            "Existing block to nest the whole tree under (exactly one of pageName or " +
+            "parentBlockUuid). Use for adding a subtree beneath a heading block you " +
+            "already created.",
         },
         blocks: {
           type: "array",
@@ -382,7 +390,7 @@ export const pageTools: Tool[] = [
           items: blockNodeSchema,
         },
       },
-      required: ["pageName", "blocks"],
+      required: ["blocks"],
     },
   },
 ];

@@ -30,6 +30,8 @@ import {
   getRecentJournalsSchema,
   findRelatedPagesSchema,
 } from "../validation/journal-schemas.js";
+import { createPageFromTemplateSchema } from "../validation/template-schemas.js";
+import { checkBlockContent } from "../validation/block-content.js";
 
 describe("Validation Utilities", () => {
   describe("validate", () => {
@@ -359,14 +361,15 @@ describe("Page Schemas", () => {
       expect(result.parentBlockUuid).toBe("uuid-123");
     });
 
-    it("accepts both pageName and parentBlockUuid", () => {
-      const result = createBlockSchema.parse({
-        content: "Test",
-        pageName: "MyPage",
-        parentBlockUuid: "uuid-123",
-      });
-      expect(result.pageName).toBe("MyPage");
-      expect(result.parentBlockUuid).toBe("uuid-123");
+    // Accepting both would mean silently dropping one destination.
+    it("rejects both pageName and parentBlockUuid", () => {
+      expect(() =>
+        createBlockSchema.parse({
+          content: "Test",
+          pageName: "MyPage",
+          parentBlockUuid: "uuid-123",
+        })
+      ).toThrow(/not both/);
     });
   });
 
@@ -423,6 +426,184 @@ describe("Page Schemas", () => {
         properties: { type: "#person", team: "[[Engineering]]" },
       });
       expect(result.properties.type).toBe("#person");
+    });
+  });
+});
+
+// Logseq stores unsupported markup verbatim rather than rejecting it, so every
+// rule here covers something that fails silently in the graph.
+describe("Block Content Format", () => {
+  describe("checkBlockContent", () => {
+    it("accepts ordinary block text", () => {
+      expect(checkBlockContent("A single thought about [[Matroid]]")).toEqual([]);
+    });
+
+    it("accepts a lone heading", () => {
+      expect(checkBlockContent("## Overview")).toEqual([]);
+    });
+
+    it("accepts multi-line prose", () => {
+      expect(
+        checkBlockContent("First line of the note.\nSecond line of the same thought.")
+      ).toEqual([]);
+    });
+
+    it("accepts a markdown table row", () => {
+      expect(checkBlockContent("| a | b |")).toEqual([]);
+    });
+
+    it("exempts fenced code from the prose rules", () => {
+      const content = [
+        "```bash",
+        "# a comment",
+        "- not a list",
+        "type:: not a property",
+        "```",
+      ].join("\n");
+      expect(checkBlockContent(content)).toEqual([]);
+    });
+
+    it("rejects empty or whitespace-only text", () => {
+      expect(checkBlockContent("")).toHaveLength(1);
+      expect(checkBlockContent("   \n  ")[0]).toMatch(/cannot be empty/i);
+    });
+
+    it("allows empty text when clearing a block", () => {
+      expect(checkBlockContent("", { allowEmpty: true })).toEqual([]);
+    });
+
+    it("rejects a legacy task marker prefix", () => {
+      const problems = checkBlockContent("TODO Buy milk");
+      expect(problems[0]).toMatch(/does not create a task/i);
+      expect(problems[0]).toContain("create_task");
+    });
+
+    it("ignores a task marker that is not a prefix", () => {
+      expect(checkBlockContent("Decide what to do about the TODO list")).toEqual([]);
+    });
+
+    it("rejects legacy priority markup", () => {
+      const problems = checkBlockContent("Ship the release [#A]");
+      // [#A] parses as a tag literally named "A]", which adds a junk class.
+      expect(problems[0]).toContain('named "A]"');
+      expect(problems[0]).toContain("set_task_priority");
+    });
+
+    it("rejects markdown list markers", () => {
+      expect(checkBlockContent("- First\n- Second")[0]).toMatch(/outliner/i);
+      expect(checkBlockContent("1. First\n2. Second")[0]).toMatch(/outliner/i);
+      expect(checkBlockContent("- A single mistaken bullet")[0]).toMatch(/outliner/i);
+    });
+
+    it("does not mistake a horizontal rule or a dash for a list", () => {
+      expect(checkBlockContent("---")).toEqual([]);
+      expect(checkBlockContent("Cost - benefit analysis")).toEqual([]);
+    });
+
+    it("rejects several headings in one block", () => {
+      expect(checkBlockContent("## One\n## Two")[0]).toMatch(/2 headings/);
+    });
+
+    it("rejects a heading mixed with other content", () => {
+      expect(checkBlockContent("## Overview\nThe details go here.")[0]).toMatch(/mixes a heading/i);
+    });
+
+    it("rejects file-graph property syntax", () => {
+      expect(checkBlockContent("type:: person")[0]).toMatch(/file-graph/i);
+      expect(checkBlockContent("Job title:: Engineer")[0]).toMatch(/'properties' argument/);
+    });
+
+    it("does not mistake a namespaced identifier for a property", () => {
+      expect(checkBlockContent("std::vector is the one to use")).toEqual([]);
+    });
+
+    it("rejects an unclosed page reference", () => {
+      expect(checkBlockContent("See [[Matroid for details")[0]).toMatch(/unbalanced/i);
+    });
+
+    it("reports every problem at once", () => {
+      // One call should tell the caller everything that needs fixing.
+      expect(checkBlockContent("TODO Ship it [#A]\n- and this")).toHaveLength(3);
+    });
+
+    it("skips block-level rules for a substituted fragment", () => {
+      expect(checkBlockContent("TODO", { fragment: true })).toEqual([]);
+      expect(checkBlockContent("[[A|b]]", { fragment: true })).toHaveLength(1);
+    });
+  });
+
+  describe("schema wiring", () => {
+    it("trims surrounding whitespace", () => {
+      expect(createBlockSchema.parse({ content: "  Padded  ", pageName: "P" }).content).toBe(
+        "Padded"
+      );
+    });
+
+    it("checks create_block content", () => {
+      expect(() => createBlockSchema.parse({ content: "TODO Buy milk", pageName: "P" })).toThrow(
+        /does not create a task/i
+      );
+    });
+
+    it("checks update_block content", () => {
+      expect(() => updateBlockSchema.parse({ uuid: "u", content: "- a\n- b" })).toThrow(
+        /outliner/i
+      );
+    });
+
+    it("still allows clearing a block", () => {
+      expect(updateBlockSchema.parse({ uuid: "u", content: "" }).content).toBe("");
+    });
+
+    it("checks create_page content and blocks", () => {
+      expect(() => createPageSchema.parse({ pageName: "P", content: "x:: y" })).toThrow(
+        /file-graph/i
+      );
+      expect(() =>
+        createPageSchema.parse({ pageName: "P", blocks: [{ content: "## A\n## B" }] })
+      ).toThrow(/headings/);
+    });
+
+    it("checks nested children to any depth", () => {
+      expect(() =>
+        createBlocksSchema.parse({
+          pageName: "P",
+          blocks: [
+            {
+              content: "## Section",
+              children: [{ content: "Point", children: [{ content: "TODO nested" }] }],
+            },
+          ],
+        })
+      ).toThrow(/does not create a task/i);
+    });
+
+    it("checks task content", () => {
+      expect(() =>
+        createTaskSchema.parse({ pageName: "P", content: "Ship the release [#A]" })
+      ).toThrow(/priority markup/i);
+    });
+
+    it("checks journal content", () => {
+      expect(() => appendToTodaySchema.parse({ content: "- a\n- b" })).toThrow(/outliner/i);
+    });
+
+    it("checks template variable values", () => {
+      expect(() =>
+        createPageFromTemplateSchema.parse({
+          pageName: "P",
+          template: "Daily",
+          variables: { who: "[[Ada|Ada L]]" },
+        })
+      ).toThrow(/does not support/i);
+
+      expect(
+        createPageFromTemplateSchema.parse({
+          pageName: "P",
+          template: "Daily",
+          variables: { who: "[[Ada]]" },
+        }).variables
+      ).toEqual({ who: "[[Ada]]" });
     });
   });
 });

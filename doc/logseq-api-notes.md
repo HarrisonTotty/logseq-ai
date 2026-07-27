@@ -180,8 +180,33 @@ Piped links are a Roam convention. Logseq stores the whole string — pipe and
 label included — as the page title, which produces a dangling reference rather
 than an error. Use `[[Page]]`, or `[label]([[Page]])` for different link text.
 
-The MCP layer rejects piped links in block content instead of passing them
-through.
+## Block text is accepted as-is, whatever it says
+
+This is the theme behind several of the gotchas above: Logseq validates almost
+nothing about block text. Markup it no longer understands is stored verbatim,
+the write reports success, and the mistake only shows up when someone looks at
+the block — or, worse, when a query that should have matched it doesn't.
+
+`validation/block-content.ts` in the MCP server rejects the known-silent cases
+before they reach the graph, on every tool that accepts block text
+(`create_block`, `create_blocks`, `create_page`, `update_block`,
+`append_to_today`, `create_task`, and template variable values, which are
+substituted into block text):
+
+| Rejected                    | What Logseq does with it                              |
+| --------------------------- | ----------------------------------------------------- |
+| `[[Page\|label]]`           | Stores the whole string as a page title; ref dangles   |
+| Unbalanced `[[`             | Stores literal text; no link, no ref                   |
+| `[#A]`                      | Creates a tag literally named `A]`                     |
+| Leading `TODO `/`DOING `…   | An ordinary block whose text starts with "TODO"        |
+| `- item` / `1. item` lines  | One block containing the markers; no bullets           |
+| Two headings, or a heading plus body text | One block; the outline is lost         |
+| `key:: value`               | Literal text; no property entity                       |
+| Empty / whitespace-only     | An empty block                                         |
+
+Text inside a fenced code block is exempt from all of it — that is the one
+place the markup is meant literally. Multi-line prose is fine; it is list and
+heading *structure* that has to be split across blocks.
 
 ## Deleted content lives in a recycle bin
 

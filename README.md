@@ -278,7 +278,7 @@ Add to your MCP configuration:
 | `create_page` | Create a new page (optionally with blocks) |
 | `delete_page` | Delete a page |
 | `create_block` | Create a single block |
-| `create_blocks` | Create multiple blocks with hierarchy |
+| `create_blocks` | Create multiple blocks with hierarchy, on a page or under a block |
 | `update_block` | Update a block's content |
 | `delete_block` | Delete a block |
 | `query_logseq` | Run Datalog queries |
@@ -326,29 +326,66 @@ User: Create a page about Python with sections for Overview, Features, and Links
 
 AI uses:
 1. create_page({ pageName: "Python", tags: ["Technology"], properties: { Topic: "Programming" } })
-2. create_blocks("Python", [
-     {
-       content: "## Overview",
-       children: [
-         { content: "Python is a high-level programming language." }
-       ]
-     },
-     {
-       content: "## Features", 
-       children: [
-         { content: "Dynamic typing" },
-         { content: "Garbage collection" },
-         { content: "Large standard library" }
-       ]
-     },
-     {
-       content: "## Links",
-       children: [
-         { content: "[Official Site](https://python.org)" }
-       ]
-     }
-   ])
+2. create_blocks({
+     pageName: "Python",
+     blocks: [
+       {
+         content: "## Overview",
+         children: [
+           { content: "Python is a high-level programming language." }
+         ]
+       },
+       {
+         content: "## Features",
+         children: [
+           { content: "Dynamic typing" },
+           { content: "Garbage collection" }
+         ]
+       },
+       {
+         content: "## Links",
+         children: [
+           { content: "[Official Site](https://python.org)" }
+         ]
+       }
+     ]
+   })
 ```
+
+To extend a section later, pass `parentBlockUuid` instead of `pageName` — the
+tree lands under that block rather than at the top level of the page. Both
+`create_block` and `create_blocks` take exactly one of the two; passing both is
+an error rather than a silently ignored argument:
+
+```
+create_blocks({
+  parentBlockUuid: "<uuid of the '## Features' block>",
+  blocks: [{ content: "Large standard library" }]
+})
+```
+
+#### Block Content Rules
+
+Every tool that writes block text (`create_block`, `create_blocks`,
+`create_page`, `update_block`, `append_to_today`, `create_task`, and template
+variable values) validates it first. Logseq accepts unsupported markup and
+stores it verbatim, so these mistakes succeed silently and corrupt the graph
+quietly; the MCP server rejects them with a message naming the fix instead:
+
+- **One logical unit per block.** No markdown list markers (`- `, `1. `), no
+  second heading, no heading mixed with body text — Logseq is an outliner and
+  renders one bullet per block. Use `children` for structure.
+- **No file-graph task markup.** A `TODO ` prefix makes an ordinary block, not
+  a task; `[#A]` creates a tag literally named `A]`. Use `create_task`,
+  `mark_task` and `set_task_priority`.
+- **No `key:: value` text.** DB graphs store properties as structured fields —
+  use the `properties` argument or `update_page_properties`.
+- **No `[[Page|label]]`** (a Roam convention) and no unbalanced `[[`. Write
+  `[[Page]]`, or `[label]([[Page]])` for different link text.
+
+Fenced code blocks are exempt — inside them the markup is meant literally.
+Multi-line prose is fine; only list and heading *structure* has to be split
+across blocks.
 
 ### logseq-lain
 

@@ -360,13 +360,18 @@ export async function handlePageTools(
     }
 
     case "create_blocks": {
-      const { pageName, blocks } = validate(createBlocksSchema, args);
-      const result = await ops.createBlocks(pageName, blocks as BlockNode[]);
+      const { pageName, parentBlockUuid, blocks } = validate(createBlocksSchema, args);
+      const result = await ops.createBlocks({
+        ...(pageName && { pageName }),
+        ...(parentBlockUuid && { parentBlockUuid }),
+        blocks: blocks as BlockNode[],
+      });
+      const destination = pageName ? `page "${pageName}"` : `block ${parentBlockUuid}`;
       return {
         content: [
           {
             type: "text",
-            text: `Created ${result.created} blocks. Root blocks:\n${JSON.stringify(result.rootBlocks, null, 2)}`,
+            text: `Created ${result.created} blocks under ${destination}. Root blocks:\n${JSON.stringify(result.rootBlocks, null, 2)}`,
           },
         ],
       };

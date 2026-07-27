@@ -76,6 +76,7 @@ export type {
   PageLinks,
   // Bulk block creation
   BlockNode,
+  CreateBlocksOptions,
   CreateBlocksResult,
   // Page creation
   CreatePageOptions,

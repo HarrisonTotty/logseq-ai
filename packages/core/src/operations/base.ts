@@ -14,6 +14,7 @@ import type {
   QueryResult,
   ApiResponse,
   BlockNode,
+  CreateBlocksOptions,
   CreateBlocksResult,
   CreatePageOptions,
   CreatePageResult,
@@ -963,7 +964,7 @@ export class LogseqOperations {
   /**
    * Creates a block on a page or under a parent block.
    *
-   * @throws {LogseqValidationError} If neither pageName nor parentBlockUuid is given
+   * @throws {LogseqValidationError} If neither or both of pageName and parentBlockUuid are given
    *
    * @example
    * ```typescript
@@ -975,6 +976,15 @@ export class LogseqOperations {
     if (!options.pageName && !options.parentBlockUuid) {
       throw new LogseqValidationError(
         "Either pageName or parentBlockUuid must be provided",
+        "pageName | parentBlockUuid"
+      );
+    }
+
+    // Accepting both would mean silently ignoring one of them, which is the
+    // failure mode this layer exists to prevent.
+    if (options.pageName && options.parentBlockUuid) {
+      throw new LogseqValidationError(
+        "Provide either pageName or parentBlockUuid, not both",
         "pageName | parentBlockUuid"
       );
     }
@@ -1151,11 +1161,12 @@ export class LogseqOperations {
   }
 
   /**
-   * Creates a tree of blocks on a page in a single call.
+   * Creates a tree of blocks on a page, or under an existing block.
    *
-   * @param pageName - Target page (must already exist)
-   * @param blocks - Block tree to create
-   * @throws {LogseqNotFoundError} If the page doesn't exist
+   * @param target - Target page title/uuid, or a full options object
+   * @param blocks - Block tree to create (when passing a page name)
+   * @throws {LogseqNotFoundError} If the page or parent block doesn't exist
+   * @throws {LogseqValidationError} If neither or both destinations are given
    *
    * @remarks
    * Each block's content should be one logical unit (one heading, one
@@ -1168,20 +1179,88 @@ export class LogseqOperations {
    *   { content: "## Section 1", children: [{ content: "First point" }] },
    *   { content: "## Section 2" },
    * ]);
+   *
+   * // Nested under an existing block instead
+   * await ops.createBlocks({
+   *   parentBlockUuid: heading.uuid,
+   *   blocks: [{ content: "First point" }, { content: "Second point" }],
+   * });
    * ```
    */
-  async createBlocks(pageName: string, blocks: BlockNode[]): Promise<CreateBlocksResult> {
-    if (blocks.length === 0) {
+  async createBlocks(pageName: string, blocks: BlockNode[]): Promise<CreateBlocksResult>;
+  async createBlocks(options: CreateBlocksOptions): Promise<CreateBlocksResult>;
+  async createBlocks(
+    target: string | CreateBlocksOptions,
+    blocks?: BlockNode[]
+  ): Promise<CreateBlocksResult> {
+    const options: CreateBlocksOptions =
+      typeof target === "string" ? { pageName: target, blocks: blocks ?? [] } : target;
+    const { pageName, parentBlockUuid } = options;
+    const nodes = options.blocks;
+
+    if (pageName && parentBlockUuid) {
+      throw new LogseqValidationError(
+        "Provide either pageName or parentBlockUuid, not both",
+        "pageName | parentBlockUuid"
+      );
+    }
+
+    if (nodes.length === 0) {
       return { created: 0, rootBlocks: [] };
     }
 
+    if (parentBlockUuid) {
+      return this.createBlocksUnder(parentBlockUuid, nodes);
+    }
+
+    if (!pageName) {
+      throw new LogseqValidationError(
+        "Either pageName or parentBlockUuid must be provided",
+        "pageName | parentBlockUuid"
+      );
+    }
+
+    return this.createBlocksOnPage(pageName, nodes);
+  }
+
+  /**
+   * Writes a block tree as children of an existing block.
+   * @internal
+   */
+  private async createBlocksUnder(
+    parentBlockUuid: string,
+    blocks: BlockNode[]
+  ): Promise<CreateBlocksResult> {
+    // The parent has to exist: insertBlock against an unknown uuid fails in a
+    // way that says nothing about which uuid was wrong.
+    const parent = await this.getBlock(parentBlockUuid);
+    if (!parent) {
+      throw new LogseqNotFoundError("block", parentBlockUuid);
+    }
+
+    const { roots } = await this.insertNodes(parentBlockUuid, blocks, false);
+
+    return {
+      created: countBlockNodes(blocks),
+      rootBlocks: blocks.map((node, index) => ({
+        uuid: roots[index]?.uuid ?? "",
+        content: truncate(node.content),
+      })),
+    };
+  }
+
+  /**
+   * Writes a block tree as top-level blocks on a page.
+   * @internal
+   */
+  private async createBlocksOnPage(
+    pageName: string,
+    blocks: BlockNode[]
+  ): Promise<CreateBlocksResult> {
     const pageData = await this.getPage(pageName);
     if (!pageData) {
       throw new LogseqNotFoundError("page", pageName);
     }
-
-    const countNodes = (nodes: BlockNode[]): number =>
-      nodes.reduce((sum, node) => sum + 1 + countNodes(node.children ?? []), 0);
 
     // insertBatchBlock needs an existing block to anchor against, so the first
     // root block is created directly and the rest are batched after it.
@@ -1200,12 +1279,12 @@ export class LogseqOperations {
     const firstChildren = first.children ?? [];
     if (firstChildren.length > 0) {
       await this.insertNodes(anchor.uuid, firstChildren, false);
-      created += countNodes(firstChildren);
+      created += countBlockNodes(firstChildren);
     }
 
     if (rest.length > 0) {
       const { roots } = await this.insertNodes(anchor.uuid, rest, true);
-      created += countNodes(rest);
+      created += countBlockNodes(rest);
 
       rest.forEach((node, index) => {
         rootBlocks.push({
@@ -1217,6 +1296,14 @@ export class LogseqOperations {
 
     return { created, rootBlocks };
   }
+}
+
+/**
+ * Total number of blocks in a tree, children included.
+ * @internal
+ */
+function countBlockNodes(nodes: BlockNode[]): number {
+  return nodes.reduce((sum, node) => sum + 1 + countBlockNodes(node.children ?? []), 0);
 }
 
 /** Matches a `[[Page]]` reference. Deliberately not global — used with `test`. */

@@ -4,6 +4,7 @@
  */
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { CONTENT_RULES } from "./content-rules.js";
 
 export const journalTools: Tool[] = [
   {
@@ -26,8 +27,7 @@ export const journalTools: Tool[] = [
       properties: {
         content: {
           type: "string",
-          description:
-            "Content to append as a single block. Should be one logical unit - not multiple headings or lists.",
+          description: `Content to append as a single block. ${CONTENT_RULES}`,
         },
       },
       required: ["content"],

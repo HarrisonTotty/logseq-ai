@@ -4,13 +4,14 @@
  */
 
 import { z } from "zod";
+import { blockContent } from "./block-content.js";
 
 // get_today - no params
 export const getTodaySchema = z.object({});
 
 // append_to_today - content required
 export const appendToTodaySchema = z.object({
-  content: z.string().min(1, "Content is required"),
+  content: blockContent,
 });
 
 // get_recent_journals - all optional
