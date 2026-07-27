@@ -335,14 +335,27 @@ export async function handlePageTools(
       const result = await ops.updatePageProperties(validated as UpdatePagePropertiesOptions);
 
       const propEntries = Object.entries(result.properties);
+      const ok = result.unwritten.length === 0;
       const lines = [
-        `✅ Updated properties on "${result.pageName}" (${result.changed} changed):`,
+        `${ok ? "✅" : "⚠️"} Updated properties on "${result.pageName}" (${result.changed} changed):`,
         ``,
         ...propEntries.map(([k, v]) => `  ${k}: ${v}`),
       ];
 
+      // Logseq reports success for a property write it silently discarded, so a
+      // caller that only saw the checkmark would believe a lie.
+      if (!ok) {
+        lines.push(
+          ``,
+          `Not stored: ${result.unwritten.join(", ")}`,
+          `Logseq only lets an API caller create properties in its own namespace.`,
+          `Create these properties in the Logseq UI first, then set them here.`
+        );
+      }
+
       return {
         content: [{ type: "text", text: lines.join("\n") }],
+        ...(ok ? {} : { isError: true }),
       };
     }
 

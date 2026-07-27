@@ -200,6 +200,7 @@ describe("Page handlers", () => {
       pageName: "Ada",
       changed: 2,
       properties: { Team: "Platform", Role: "Eng" },
+      unwritten: [],
     });
     const text = await callText(ops, "update_page_properties", {
       pageName: "Ada",
@@ -207,6 +208,25 @@ describe("Page handlers", () => {
     });
     expect(text).toContain('Updated properties on "Ada" (2 changed)');
     expect(text).toContain("Team: Platform");
+  });
+
+  // Logseq returns success for a property write it discarded, so reporting a
+  // plain checkmark here would tell the caller something untrue.
+  it("flags properties Logseq did not store", async () => {
+    const ops = makeStubOps();
+    ops.updatePageProperties.mockResolvedValue({
+      pageName: "Ada",
+      changed: 0,
+      properties: { Team: "Old" },
+      unwritten: ["Team", "Role"],
+    });
+    const result = await handleToolCall(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { Team: "Platform", Role: "Eng" },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("Not stored: Team, Role");
+    expect(result.content[0]?.text).not.toContain("✅");
   });
 
   it("rejects an empty property map", async () => {

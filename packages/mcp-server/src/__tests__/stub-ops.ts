@@ -83,6 +83,7 @@ export function makeStubOps(): StubOps {
       pageName: "Meeting Notes",
       changed: 1,
       properties: { Team: "Platform" },
+      unwritten: [],
     }),
 
     // Tasks

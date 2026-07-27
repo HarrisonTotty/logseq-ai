@@ -590,12 +590,24 @@ export class LogseqOperations {
     await this.applyProperties(pageData.page.uuid, properties);
     const after = await this.readPageProperties(pageData.page.uuid);
 
+    // Compare what is actually stored, before against after. Comparing the
+    // request against `before` would count a write as successful even when
+    // Logseq accepted the call and stored nothing, which it does whenever the
+    // property could not be created in the caller's namespace.
     let changed = 0;
+    const unwritten: string[] = [];
     for (const [key, value] of Object.entries(properties)) {
-      if (before[key] !== value) changed++;
+      const stored = lookupProperty(after, key);
+      if (stored !== lookupProperty(before, key)) changed++;
+
+      // An empty string is a request to clear, which reads back as an absent
+      // key rather than an empty one.
+      const wanted = String(value);
+      const satisfied = wanted === "" ? stored === undefined || stored === "" : stored === wanted;
+      if (!satisfied) unwritten.push(key);
     }
 
-    return { pageName, properties: after, changed };
+    return { pageName, properties: after, changed, unwritten };
   }
 
   /**
@@ -1045,11 +1057,78 @@ export class LogseqOperations {
    * @returns Every created block, flattened
    */
   async insertBlockTree(parentUuid: string, nodes: BlockNode[]): Promise<Block[]> {
-    if (nodes.length === 0) return [];
+    const { all } = await this.insertNodes(parentUuid, nodes, false);
+    return all;
+  }
 
-    const result = await this.client.insertBatchBlock(parentUuid, nodes, { sibling: false });
-    this.throwOnError(result, `Insert blocks under "${parentUuid}"`);
-    return result.data ?? [];
+  /**
+   * Writes a block tree relative to an anchor block.
+   *
+   * @param anchorUuid - Block the tree is placed under (or after, when `sibling`)
+   * @param nodes - Tree to create, in document order
+   * @param sibling - Place the first node after the anchor rather than inside it
+   * @returns Every created block, plus just the top-level ones
+   *
+   * @remarks
+   * Trees carrying `[[Page]]` references are written one block at a time.
+   * `insertBatchBlock` stores the reference markup as text without creating the
+   * page it points at, which leaves a dangling ref: the block renders as a link
+   * and has no `:block/refs`, so backlinks and queries never see it. The
+   * single-block editor calls resolve references properly, at the cost of one
+   * request per block.
+   *
+   * @internal
+   */
+  protected async insertNodes(
+    anchorUuid: string,
+    nodes: BlockNode[],
+    sibling: boolean
+  ): Promise<{ all: Block[]; roots: Block[] }> {
+    if (nodes.length === 0) return { all: [], roots: [] };
+
+    if (!containsPageRef(nodes)) {
+      const result = await this.client.insertBatchBlock(anchorUuid, nodes, { sibling });
+      this.throwOnError(result, `Insert blocks under "${anchorUuid}"`);
+
+      const all = result.data ?? [];
+      // insertBatchBlock returns every created block flattened; the roots are
+      // the ones whose text matches the requested root nodes, in order.
+      const roots = nodes
+        .map((node) => all.find((b) => b.title === node.content || node.content.endsWith(b.title)))
+        .filter((b): b is Block => b !== undefined);
+      return { all, roots };
+    }
+
+    const all: Block[] = [];
+    const roots: Block[] = [];
+
+    // The first node attaches to the anchor; each later one goes after the
+    // previous sibling, which preserves document order.
+    let target = anchorUuid;
+    let after = sibling;
+
+    for (const node of nodes) {
+      const result = await this.client.insertBlock(target, node.content, { sibling: after });
+      this.throwOnError(result, `Insert block under "${target}"`);
+
+      const block = result.data;
+      if (!block) {
+        throw new LogseqApiError(
+          "Failed to insert block: Logseq returned no block",
+          "logseq.Editor.insertBlock"
+        );
+      }
+
+      all.push(block);
+      roots.push(block);
+      target = block.uuid;
+      after = true;
+
+      const children = await this.insertNodes(block.uuid, node.children ?? [], false);
+      all.push(...children.all);
+    }
+
+    return { all, roots };
   }
 
   /**
@@ -1120,35 +1199,37 @@ export class LogseqOperations {
 
     const firstChildren = first.children ?? [];
     if (firstChildren.length > 0) {
-      const childResult = await this.client.insertBatchBlock(anchor.uuid, firstChildren, {
-        sibling: false,
-      });
-      this.throwOnError(childResult, `Create child blocks on "${pageName}"`);
+      await this.insertNodes(anchor.uuid, firstChildren, false);
       created += countNodes(firstChildren);
     }
 
     if (rest.length > 0) {
-      const batchResult = await this.client.insertBatchBlock(anchor.uuid, rest, { sibling: true });
-      this.throwOnError(batchResult, `Create blocks on "${pageName}"`);
-
+      const { roots } = await this.insertNodes(anchor.uuid, rest, true);
       created += countNodes(rest);
 
-      // insertBatchBlock returns every created block flattened; the roots are
-      // the ones whose text matches the requested root nodes, in order.
-      const returned = batchResult.data ?? [];
-      for (const node of rest) {
-        const match = returned.find(
-          (b) => b.title === node.content || node.content.endsWith(b.title)
-        );
+      rest.forEach((node, index) => {
         rootBlocks.push({
-          uuid: match?.uuid ?? "",
+          uuid: roots[index]?.uuid ?? "",
           content: truncate(node.content),
         });
-      }
+      });
     }
 
     return { created, rootBlocks };
   }
+}
+
+/** Matches a `[[Page]]` reference. Deliberately not global — used with `test`. */
+const PAGE_REF = /\[\[[^\][]+\]\]/;
+
+/**
+ * Whether any node in the tree carries a page reference.
+ *
+ * @see {@link LogseqOperationsBase.insertNodes} for why this changes the write path.
+ * @internal
+ */
+function containsPageRef(nodes: BlockNode[]): boolean {
+  return nodes.some((node) => PAGE_REF.test(node.content) || containsPageRef(node.children ?? []));
 }
 
 /**

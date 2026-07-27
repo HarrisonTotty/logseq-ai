@@ -526,8 +526,16 @@ export interface UpdatePagePropertiesResult {
   pageName: string;
   /** Properties after the update */
   properties: Record<string, string>;
-  /** Number of properties changed */
+  /** Number of properties whose stored value actually moved */
   changed: number;
+  /**
+   * Requested keys whose stored value does not match what was asked for.
+   *
+   * Logseq accepts a property write and reports success even when it stores
+   * nothing, so this is read back from the page rather than inferred from the
+   * request. A non-empty list means those writes did not take.
+   */
+  unwritten: string[];
 }
 
 /**

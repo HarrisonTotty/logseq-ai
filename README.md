@@ -379,7 +379,7 @@ Common tasks are wrapped in a [justfile](justfile). Run `just` to see them all.
 
 ```bash
 just check          # format-check, lint, typecheck, test — everything CI enforces
-just test           # run all test suites (332 tests)
+just test           # run all test suites (347 tests)
 just typecheck      # tsc across all three packages
 just lint           # eslint
 just format-check   # prettier, without writing
@@ -398,8 +398,8 @@ surfaces before the test suite runs.
 
 | Package      | Tests | Covers                                                          |
 | ------------ | ----- | --------------------------------------------------------------- |
-| `core`       | 162   | Client transport, DB idents, operations, tasks, templates, errors |
-| `mcp-server` | 170   | Tool registry wiring, Zod validation, handler dispatch and output |
+| `core`       | 169   | Client transport, DB idents, operations, tasks, templates, errors |
+| `mcp-server` | 178   | Tool registry wiring, Zod validation, handler dispatch and output |
 
 The `mcp-server` tests run against a stubbed `LogseqOperations`, so they need
 no running Logseq. The tool-registry tests assert that every advertised tool

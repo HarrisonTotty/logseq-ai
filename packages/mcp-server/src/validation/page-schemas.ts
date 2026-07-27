@@ -5,10 +5,29 @@
 
 import { z } from "zod";
 
+/**
+ * Rejects Roam-style piped links.
+ *
+ * Logseq has no `[[Page|label]]` syntax. It stores the whole string as the
+ * page title, so the reference silently dangles instead of failing. Caught here
+ * because a dangling ref is invisible until someone looks for the backlink.
+ */
+const PIPED_LINK = /\[\[[^\][]*\|[^\][]*\]\]/;
+
+const noPipedLink = <T extends z.ZodType<string>>(schema: T) =>
+  schema.refine((text) => !PIPED_LINK.test(text), {
+    message:
+      "Logseq does not support [[Page|label]]. Write [[Page]], " +
+      "or [label]([[Page]]) to show different link text.",
+  });
+
+/** Text of a single block. */
+const blockContent = noPipedLink(z.string().min(1, "Block content is required"));
+
 // Block node schema - children validation is shallow (Zod recursive types are complex)
 // The actual recursive structure is validated by the core library
 const blockNode = z.object({
-  content: z.string().min(1, "Block content is required"),
+  content: blockContent,
   children: z.array(z.unknown()).optional(),
 });
 
@@ -44,7 +63,7 @@ export const listPagesSchema = z.object({});
 // create_page - pageName required
 export const createPageSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
-  content: z.string().optional(),
+  content: noPipedLink(z.string()).optional(),
   tags,
   properties,
   blocks: z.array(blockNode).optional(),
@@ -58,7 +77,7 @@ export const deletePageSchema = z.object({
 // create_block - content required, one of pageName or parentBlockUuid
 export const createBlockSchema = z
   .object({
-    content: z.string().min(1, "Block content is required"),
+    content: blockContent,
     pageName: z.string().optional(),
     parentBlockUuid: z.string().optional(),
     tags,
@@ -72,7 +91,7 @@ export const createBlockSchema = z
 export const updateBlockSchema = z
   .object({
     uuid: z.string().min(1, "UUID is required"),
-    content: z.string().optional(),
+    content: noPipedLink(z.string()).optional(),
     properties,
   })
   .refine((data) => data.content !== undefined || data.properties !== undefined, {

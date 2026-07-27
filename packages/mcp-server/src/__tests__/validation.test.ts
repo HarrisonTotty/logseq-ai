@@ -19,6 +19,7 @@ import {
   getPageSchema,
   getPagesSchema,
   createBlockSchema,
+  createBlocksSchema,
   updateBlockSchema,
   createPageSchema,
   findMissingPagesSchema,
@@ -283,6 +284,53 @@ describe("Page Schemas", () => {
     it("accepts valid array", () => {
       const result = getPagesSchema.parse({ pageNames: ["Page1", "Page2"] });
       expect(result.pageNames).toHaveLength(2);
+    });
+  });
+
+  // Logseq has no [[Page|label]] syntax. It stores the whole string as the page
+  // title, so the reference dangles silently rather than failing - which is why
+  // it is worth rejecting up front.
+  describe("piped page references", () => {
+    it("rejects a piped link in a single block", () => {
+      expect(() =>
+        createBlockSchema.parse({ content: "See [[Matroid|matroids]]", pageName: "P" })
+      ).toThrow(/does not support/i);
+    });
+
+    it("rejects a piped link nested in a block tree", () => {
+      expect(() =>
+        createBlocksSchema.parse({
+          pageName: "P",
+          blocks: [{ content: "See [[Matroid|matroids]]" }],
+        })
+      ).toThrow(/does not support/i);
+    });
+
+    it("rejects a piped link in a block update", () => {
+      expect(() =>
+        updateBlockSchema.parse({ uuid: "u", content: "See [[Matroid|matroids]]" })
+      ).toThrow(/does not support/i);
+    });
+
+    it("names the supported alternatives", () => {
+      expect(() => createBlockSchema.parse({ content: "[[A|b]]", pageName: "P" })).toThrow(
+        /\[label\]\(\[\[Page\]\]\)/
+      );
+    });
+
+    it("accepts a plain reference", () => {
+      const result = createBlockSchema.parse({ content: "See [[Matroid]]", pageName: "P" });
+      expect(result.content).toBe("See [[Matroid]]");
+    });
+
+    it("accepts markdown link syntax with a reference target", () => {
+      const content = "See [matroids]([[Matroid]])";
+      expect(createBlockSchema.parse({ content, pageName: "P" }).content).toBe(content);
+    });
+
+    it("accepts a pipe outside a reference", () => {
+      const content = "| a | b |";
+      expect(createBlockSchema.parse({ content, pageName: "P" }).content).toBe(content);
     });
   });
 

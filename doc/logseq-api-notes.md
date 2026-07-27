@@ -133,6 +133,56 @@ already exists:
 
 Pre-creating a property in the Logseq UI gives it a cleaner ident.
 
+### A discarded property write still reports success
+
+`upsertBlockProperty` returns `{"success": true}` whether or not the value was
+stored. When the property could not be created, nothing lands and nothing
+complains — the page simply keeps its old value.
+
+The only reliable check is to read the property back after writing.
+`updatePageProperties` does this and returns the keys that did not take in
+`unwritten`; `update_page_properties` reports them as an error rather than a
+checkmark.
+
+## `insertBatchBlock` does not resolve page references
+
+This is the one to watch for, because the damage is invisible in the UI.
+
+Given a block whose text contains `[[Some Page]]`, the single-block editor calls
+(`appendBlockInPage`, `insertBlock`) parse the reference, create the target page
+if it is new, and store a real `:block/refs` entry. **`insertBatchBlock` does
+not.** It rewrites the markup to `[[<fresh-uuid>]]` and never transacts the
+entity that uuid names, so the block ends up with:
+
+- text that renders as a link,
+- no `:block/refs` at all,
+- a uuid resolving to nothing.
+
+Backlinks, `find_related_pages` and any `:block/refs` query silently skip it. To
+confirm on a graph:
+
+```clojure
+;; Blocks whose text links somewhere but that have no refs
+[:find ?t
+ :where
+ [?b :block/title ?t]
+ [(clojure.string/includes? ?t "[[")]
+ (not [?b :block/refs _])]
+```
+
+`createBlocks` in `@logseq-ai/core` works around this: if any node in the tree
+contains `[[`, it writes the tree one block at a time with `insertBlock` instead
+of batching. Trees without references still take the fast path.
+
+## There is no `[[Page|label]]` syntax
+
+Piped links are a Roam convention. Logseq stores the whole string — pipe and
+label included — as the page title, which produces a dangling reference rather
+than an error. Use `[[Page]]`, or `[label]([[Page]])` for different link text.
+
+The MCP layer rejects piped links in block content instead of passing them
+through.
+
 ## Deleted content lives in a recycle bin
 
 `deletePage` does **not** erase anything. It stamps
@@ -274,7 +324,7 @@ not supported yet.
 - **`:block/order` is a fractional index** (`"a0"`, `"a1"`, `"b1V"`). Sort
   lexically to recover document order.
 - **Bulk operations can lag the UI.** Prefer `insertBatchBlock` over repeated
-  `insertBlock` calls.
+  `insertBlock` calls — but not for content containing `[[refs]]`, see above.
 
 ## Migrating from file graphs
 

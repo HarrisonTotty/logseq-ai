@@ -398,6 +398,83 @@ describe("LogseqOperations", () => {
         /page not found/i
       );
     });
+
+    // insertBatchBlock writes [[Page]] as text without creating the target
+    // entity, so the block ends up with no :block/refs and the link is dead.
+    // Content carrying a reference has to go through the single-block path.
+    describe("page references", () => {
+      const refStubs = {
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "p", title: "Page" }),
+        "logseq.Editor.appendBlockInPage": { id: 1, uuid: "anchor", title: "First" },
+        "logseq.Editor.insertBlock": { id: 9, uuid: "inserted", title: "Ref" },
+        "logseq.Editor.insertBatchBlock": [{ id: 2, uuid: "s2", title: "Second" }],
+      };
+
+      const methodsUsed = (calls: Array<{ method: string }>) => calls.map((c) => c.method);
+
+      it("avoids insertBatchBlock when a sibling carries a reference", async () => {
+        const { fetchImpl, calls } = stubFetch(refStubs);
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [{ content: "First" }, { content: "See [[Matroid]]" }]);
+
+        expect(methodsUsed(calls)).toContain("logseq.Editor.insertBlock");
+        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
+      });
+
+      it("avoids insertBatchBlock when a nested child carries a reference", async () => {
+        const { fetchImpl, calls } = stubFetch(refStubs);
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [
+          {
+            content: "First",
+            children: [{ content: "Plain", children: [{ content: "Deep [[Matroid]]" }] }],
+          },
+        ]);
+
+        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
+      });
+
+      it("still batches when nothing references a page", async () => {
+        const { fetchImpl, calls } = stubFetch(refStubs);
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [{ content: "First" }, { content: "Second" }]);
+
+        expect(methodsUsed(calls)).toContain("logseq.Editor.insertBatchBlock");
+        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBlock");
+      });
+
+      it("keeps document order by chaining each sibling after the last", async () => {
+        const { fetchImpl, calls } = stubFetch(refStubs);
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [
+          { content: "First" },
+          { content: "A [[Matroid]]" },
+          { content: "B [[Matroid]]" },
+        ]);
+
+        const inserts = calls.filter((c) => c.method === "logseq.Editor.insertBlock");
+        expect(inserts.map((c) => c.args[0])).toEqual(["anchor", "inserted"]);
+        expect(inserts.every((c) => (c.args[2] as { sibling: boolean }).sibling)).toBe(true);
+      });
+
+      it("nests children under their parent rather than after it", async () => {
+        const { fetchImpl, calls } = stubFetch(refStubs);
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [
+          { content: "First", children: [{ content: "Child [[Matroid]]" }] },
+        ]);
+
+        const inserts = calls.filter((c) => c.method === "logseq.Editor.insertBlock");
+        expect(inserts).toHaveLength(1);
+        expect(inserts[0]?.args[0]).toBe("anchor");
+        expect((inserts[0]?.args[2] as { sibling: boolean }).sibling).toBe(false);
+      });
+    });
   });
 
   describe("getPages (batch)", () => {
@@ -584,9 +661,12 @@ describe("LogseqOperations", () => {
 
   describe("updatePageProperties", () => {
     it("writes each property through upsertBlockProperty", async () => {
+      // The operation reads properties back after writing, so the stub has to
+      // reflect the write: "Old" before, "Platform" after.
+      let reads = 0;
       const { fetchImpl, calls } = stubFetch({
         "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
-        "logseq.Editor.getPageProperties": { Team: "Old" },
+        "logseq.Editor.getPageProperties": () => ({ Team: reads++ === 0 ? "Old" : "Platform" }),
         "logseq.DB.datascriptQuery": [[":user.property/team", "Team"]],
       });
       global.fetch = fetchImpl as typeof fetch;
@@ -599,6 +679,45 @@ describe("LogseqOperations", () => {
       const set = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
       expect(set?.args).toEqual(["page-uuid", "user.property/team", "Platform"]);
       expect(result.changed).toBe(1);
+      expect(result.unwritten).toEqual([]);
+    });
+
+    it("reports a property Logseq accepted but did not store", async () => {
+      // upsertBlockProperty returns success even when the value is discarded,
+      // which is what happens when the property cannot be created in the
+      // caller's namespace. Only the read-back reveals it.
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
+        "logseq.Editor.getPageProperties": { Team: "Old" },
+        "logseq.DB.datascriptQuery": [[":user.property/team", "Team"]],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.updatePageProperties({
+        pageName: "Alice",
+        properties: { Team: "Platform" },
+      });
+
+      expect(result.changed).toBe(0);
+      expect(result.unwritten).toEqual(["Team"]);
+    });
+
+    it("treats an empty value as a successful clear", async () => {
+      let reads = 0;
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
+        "logseq.Editor.getPageProperties": () => (reads++ === 0 ? { Team: "Old" } : {}),
+        "logseq.DB.datascriptQuery": [[":user.property/team", "Team"]],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.updatePageProperties({
+        pageName: "Alice",
+        properties: { Team: "" },
+      });
+
+      expect(result.changed).toBe(1);
+      expect(result.unwritten).toEqual([]);
     });
 
     it("creates the property when it does not exist yet", async () => {
