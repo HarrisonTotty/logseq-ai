@@ -61,6 +61,18 @@ export function liveBlockOnLivePage(blockVar: string, pageVar: string): string {
        ${notRecycled(pageVar)}`;
 }
 
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/**
+ * Reports whether a string is a well-formed UUID.
+ *
+ * @param value - Candidate UUID string
+ */
+export function isUuid(value: string): boolean {
+  return UUID_PATTERN.test(value);
+}
+
 /**
  * Validates a UUID so it can be inlined into a `#uuid "..."` literal.
  *
@@ -69,7 +81,7 @@ export function liveBlockOnLivePage(blockVar: string, pageVar: string): string {
  * @throws {Error} If the value is not a well-formed UUID
  */
 export function assertUuid(uuid: string): string {
-  if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(uuid)) {
+  if (!isUuid(uuid)) {
     throw new Error(`Not a valid UUID: ${JSON.stringify(uuid)}`);
   }
   return uuid;

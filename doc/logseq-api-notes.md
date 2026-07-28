@@ -174,6 +174,30 @@ confirm on a graph:
 contains `[[`, it writes the tree one block at a time with `insertBlock` instead
 of batching. Trees without references still take the fast path.
 
+## Child inserts land *before* existing children
+
+`insertBlock` and `insertBatchBlock` with `sibling: false` place the new
+blocks at the *top* of the parent's children, not the bottom. A parent filled
+in several calls therefore builds its section in reverse, and appending a
+batch under an already-populated heading prepends it.
+
+To actually append, anchor on the parent's **last child** with
+`sibling: true`. The last child is cheap to find because `:block/order` is a
+fractional index that sorts lexically:
+
+```clojure
+[:find ?uuid ?order
+ :where
+ [?p :block/uuid #uuid "<parent-uuid>"]
+ [?c :block/parent ?p]
+ [?c :block/uuid ?uuid]
+ [?c :block/order ?order]
+ (not [?c :logseq.property/deleted-at _])]
+```
+
+`createBlocks`, `create_block` and `insertBlockTree` in `@logseq-ai/core` do
+this re-anchoring automatically.
+
 ## There is no `[[Page|label]]` syntax
 
 Piped links are a Roam convention. Logseq stores the whole string — pipe and

@@ -44,7 +44,7 @@ import {
   LogseqValidationError,
 } from "../errors.js";
 import { IdentResolver, TASK_CLASS_IDENT } from "../db-idents.js";
-import { escapeQueryString, assertUuid, truncate } from "./helpers.js";
+import { escapeQueryString, assertUuid, isUuid, truncate } from "./helpers.js";
 import {
   collectPageRefTitles,
   collectRefUuids,
@@ -1253,10 +1253,7 @@ export class LogseqOperations {
 
     const result = options.pageName
       ? await this.client.appendBlockInPage(options.pageName, content)
-      : await this.client.insertBlock(options.parentBlockUuid!, content, {
-          sibling: false,
-          ...(options.before !== undefined ? { before: options.before } : {}),
-        });
+      : await this.insertUnderParent(options.parentBlockUuid!, content, options.before);
 
     if (!result.success) {
       const pageName = options.pageName;
@@ -1281,6 +1278,23 @@ export class LogseqOperations {
     }
 
     return block;
+  }
+
+  /**
+   * Inserts a single block under a parent: appended after any existing
+   * children, or as the first child when `before` asks for the top.
+   * @internal
+   */
+  private async insertUnderParent(
+    parentUuid: string,
+    content: string,
+    before?: boolean
+  ): Promise<ApiResponse<Block | null>> {
+    if (before) {
+      return this.client.insertBlock(parentUuid, content, { sibling: false, before: true });
+    }
+    const anchor = await this.appendAnchor(parentUuid);
+    return this.client.insertBlock(anchor.anchorUuid, content, { sibling: anchor.sibling });
   }
 
   /**
@@ -1328,15 +1342,61 @@ export class LogseqOperations {
   }
 
   /**
-   * Inserts a tree of blocks beneath an existing block.
+   * Inserts a tree of blocks beneath an existing block, after any children the
+   * block already has.
    *
    * @param parentUuid - Block the tree is nested under
    * @param nodes - Block tree to create
    * @returns Every created block, flattened
    */
   async insertBlockTree(parentUuid: string, nodes: BlockNode[]): Promise<Block[]> {
-    const { all } = await this.insertNodes(parentUuid, nodes, false);
+    if (nodes.length === 0) return [];
+    const anchor = await this.appendAnchor(parentUuid);
+    const { all } = await this.insertNodes(anchor.anchorUuid, nodes, anchor.sibling);
     return all;
+  }
+
+  /**
+   * Finds the anchor that makes an insert under a parent *append*.
+   *
+   * @param parentUuid - Block the new content should end up inside
+   * @returns The parent's last child as a sibling anchor, or the parent itself
+   *
+   * @remarks
+   * `insertBlock` and `insertBatchBlock` with `sibling: false` place new blocks
+   * *before* any children the parent already has, so filling a parent in
+   * several calls builds the section in reverse. Anchoring after the last
+   * existing child is what makes each call land at the end.
+   *
+   * A malformed parent uuid cannot be inlined into the child query; it is
+   * returned as the anchor unchanged so the write path reports Logseq's own
+   * error for it.
+   */
+  private async appendAnchor(
+    parentUuid: string
+  ): Promise<{ anchorUuid: string; sibling: boolean }> {
+    if (!isUuid(parentUuid)) return { anchorUuid: parentUuid, sibling: false };
+
+    const rows = await this.query(`
+      [:find ?uuid ?order
+       :where
+       [?p :block/uuid #uuid "${parentUuid}"]
+       [?c :block/parent ?p]
+       [?c :block/uuid ?uuid]
+       [?c :block/order ?order]
+       (not [?c :logseq.property/deleted-at _])]
+    `);
+
+    // :block/order is a fractional index; plain string comparison finds the
+    // last child in document order.
+    let last: unknown[] | undefined;
+    for (const row of rows) {
+      if (!last || String(row[1]) > String(last[1])) last = row;
+    }
+
+    return last
+      ? { anchorUuid: String(last[0]), sibling: true }
+      : { anchorUuid: parentUuid, sibling: false };
   }
 
   /**
@@ -1671,7 +1731,8 @@ export class LogseqOperations {
       throw new LogseqNotFoundError("block", parentBlockUuid);
     }
 
-    const { roots } = await this.insertNodes(parentBlockUuid, blocks, false);
+    const anchor = await this.appendAnchor(parentBlockUuid);
+    const { roots } = await this.insertNodes(anchor.anchorUuid, blocks, anchor.sibling);
 
     return {
       created: countBlockNodes(blocks),

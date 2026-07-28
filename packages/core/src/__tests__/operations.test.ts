@@ -103,6 +103,8 @@ const MATROID_UUID = "6a678ba2-0000-4000-8000-000000000002";
 const ANCHOR_UUID = "6a678e27-0000-4000-8000-000000000010";
 const BATCHED_UUID = "6a678e27-0000-4000-8000-000000000011";
 const INSERTED_UUID = "6a678e27-0000-4000-8000-000000000012";
+const PARENT_UUID = "6a678e27-0000-4000-8000-000000000020";
+const LAST_CHILD_UUID = "6a678e27-0000-4000-8000-000000000021";
 
 describe("LogseqOperations", () => {
   let ops: LogseqOperations;
@@ -341,17 +343,53 @@ describe("LogseqOperations", () => {
       expect(calls.some((c) => c.method === "logseq.Editor.appendBlockInPage")).toBe(true);
     });
 
-    it("nests under a parent block", async () => {
+    it("nests under a childless parent block", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [],
+        "logseq.Editor.insertBlock": { id: 1, uuid: "b", title: "Child" },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlock({ parentBlockUuid: PARENT_UUID, content: "Child" });
+
+      const insert = calls.find((c) => c.method === "logseq.Editor.insertBlock");
+      expect(insert?.args[0]).toBe(PARENT_UUID);
+      expect((insert?.args[2] as { sibling: boolean }).sibling).toBe(false);
+    });
+
+    // insertBlock with sibling:false lands *before* existing children, so a
+    // parent that already has children needs its last child as the anchor.
+    it("appends after the parent's last child", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [
+          [LAST_CHILD_UUID, "a2"],
+          ["6a678e27-0000-4000-8000-000000000022", "a0"],
+          ["6a678e27-0000-4000-8000-000000000023", "a1"],
+        ],
+        "logseq.Editor.insertBlock": { id: 1, uuid: "b", title: "Child" },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlock({ parentBlockUuid: PARENT_UUID, content: "Child" });
+
+      const insert = calls.find((c) => c.method === "logseq.Editor.insertBlock");
+      expect(insert?.args[0]).toBe(LAST_CHILD_UUID);
+      expect((insert?.args[2] as { sibling: boolean }).sibling).toBe(true);
+    });
+
+    it("inserts as first child when before is requested", async () => {
       const { fetchImpl, calls } = stubFetch({
         "logseq.Editor.insertBlock": { id: 1, uuid: "b", title: "Child" },
       });
       global.fetch = fetchImpl as typeof fetch;
 
-      await ops.createBlock({ parentBlockUuid: "parent", content: "Child" });
+      await ops.createBlock({ parentBlockUuid: PARENT_UUID, content: "Child", before: true });
 
+      // No child lookup: `before` pins the position without an anchor.
+      expect(calls.some((c) => c.method === "logseq.DB.datascriptQuery")).toBe(false);
       const insert = calls.find((c) => c.method === "logseq.Editor.insertBlock");
-      expect(insert?.args[0]).toBe("parent");
-      expect((insert?.args[2] as { sibling: boolean }).sibling).toBe(false);
+      expect(insert?.args[0]).toBe(PARENT_UUID);
+      expect(insert?.args[2]).toEqual({ sibling: false, before: true });
     });
 
     it("throws when neither pageName nor parentBlockUuid is given", async () => {
@@ -501,7 +539,8 @@ describe("LogseqOperations", () => {
     describe("under an existing block", () => {
       it("nests the whole tree beneath the parent", async () => {
         const { fetchImpl, calls } = stubFetch({
-          "logseq.Editor.getBlock": { id: 7, uuid: "parent", title: "## Section" },
+          "logseq.Editor.getBlock": { id: 7, uuid: PARENT_UUID, title: "## Section" },
+          "logseq.DB.datascriptQuery": [],
           "logseq.Editor.insertBatchBlock": [
             { id: 8, uuid: "c1", title: "One" },
             { id: 9, uuid: "c2", title: "Two" },
@@ -510,7 +549,7 @@ describe("LogseqOperations", () => {
         global.fetch = fetchImpl as typeof fetch;
 
         const result = await ops.createBlocks({
-          parentBlockUuid: "parent",
+          parentBlockUuid: PARENT_UUID,
           blocks: [{ content: "One" }, { content: "Two", children: [{ content: "Deep" }] }],
         });
 
@@ -520,11 +559,39 @@ describe("LogseqOperations", () => {
         // sibling:false is what makes the tree land *inside* the parent rather
         // than after it.
         const batch = calls.find((c) => c.method === "logseq.Editor.insertBatchBlock");
-        expect(batch?.args[0]).toBe("parent");
+        expect(batch?.args[0]).toBe(PARENT_UUID);
         expect((batch?.args[2] as { sibling: boolean }).sibling).toBe(false);
 
         // No page lookup is involved: the parent block names the destination.
         expect(calls.some((c) => c.method === "logseq.Editor.appendBlockInPage")).toBe(false);
+      });
+
+      // insertBatchBlock with sibling:false prepends when the parent already
+      // has children; anchoring after the last child keeps appends appending.
+      it("appends the tree after the parent's existing children", async () => {
+        const { fetchImpl, calls } = stubFetch({
+          "logseq.Editor.getBlock": { id: 7, uuid: PARENT_UUID, title: "## Section" },
+          "logseq.DB.datascriptQuery": [
+            ["6a678e27-0000-4000-8000-000000000022", "a0"],
+            [LAST_CHILD_UUID, "a1"],
+          ],
+          "logseq.Editor.insertBatchBlock": [
+            { id: 8, uuid: "c1", title: "One" },
+            { id: 9, uuid: "c2", title: "Two" },
+          ],
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const result = await ops.createBlocks({
+          parentBlockUuid: PARENT_UUID,
+          blocks: [{ content: "One" }, { content: "Two" }],
+        });
+
+        expect(result.rootBlocks.map((b) => b.uuid)).toEqual(["c1", "c2"]);
+
+        const batch = calls.find((c) => c.method === "logseq.Editor.insertBatchBlock");
+        expect(batch?.args[0]).toBe(LAST_CHILD_UUID);
+        expect((batch?.args[2] as { sibling: boolean }).sibling).toBe(true);
       });
 
       it("throws when the parent block does not exist", async () => {
