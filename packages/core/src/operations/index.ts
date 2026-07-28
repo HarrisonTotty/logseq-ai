@@ -94,8 +94,8 @@ export {
  * ```
  */
 export class LogseqOperations extends BaseOperations {
-  constructor(client: LogseqClient) {
-    super(client);
+  constructor(client: LogseqClient, options?: { readBackGraceMs?: number }) {
+    super(client, options);
   }
 
   // ===========================================================================

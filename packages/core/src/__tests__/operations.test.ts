@@ -110,7 +110,8 @@ describe("LogseqOperations", () => {
 
   beforeEach(() => {
     ops = new LogseqOperations(
-      new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 })
+      new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+      { readBackGraceMs: 0 }
     );
     originalFetch = global.fetch;
   });
@@ -1064,7 +1065,7 @@ describe("LogseqOperations", () => {
       expect(error.message).toMatch(/instead of creating it again/);
     });
 
-    it("reports that a timed-out page create did not land", async () => {
+    it("reports an absent page as not-yet-landed, never as failed", async () => {
       const { fetchImpl } = routeFetch({
         "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
         "logseq.Editor.createPage": () => emptyBody(),
@@ -1075,7 +1076,28 @@ describe("LogseqOperations", () => {
       const error = (await ops.createPage("Notes").catch((e: unknown) => e)) as Error;
 
       expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
-      expect(error.message).toMatch(/did not land/);
+      expect(error.message).toMatch(/does not exist yet|exists yet/);
+      expect(error.message).toMatch(/can commit minutes later/);
+    });
+
+    it("catches a late-landing create on the read-back's second look", async () => {
+      let pageReads = 0;
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.Editor.createPage": () => emptyBody(),
+        "logseq.Editor.getPage": () => (++pageReads === 1 ? json(null) : json(NOTES)),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const gracedOps = new LogseqOperations(
+        new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+        { readBackGraceMs: 1 }
+      );
+      const error = (await gracedOps.createPage("Notes").catch((e: unknown) => e)) as Error;
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect(error.message).toMatch(/did land despite the error/);
+      expect(pageReads).toBe(2);
     });
 
     it("counts the blocks a timed-out append left behind", async () => {
@@ -1108,7 +1130,8 @@ describe("LogseqOperations", () => {
         .createBlock({ pageName: "Notes", content: "Type — Theorem" })
         .catch((e: unknown) => e)) as Error;
 
-      expect(error.message).toMatch(/did not land/);
+      expect(error.message).toMatch(/yet/);
+      expect(error.message).toMatch(/creates duplicates/);
     });
 
     it("names the page and block count when content fails after creation", async () => {

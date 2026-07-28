@@ -134,9 +134,22 @@ export class LogseqOperations {
   /** Set once a batch write has been observed to produce `:block/refs`. */
   private batchRefsVerified = false;
 
-  constructor(client: LogseqClient) {
+  /**
+   * How long a post-timeout read-back waits before its second look.
+   *
+   * @remarks
+   * A write that times out client-side is usually still queued inside Logseq
+   * (a hidden window trickles its queue at roughly one op per second), so a
+   * read-back taken immediately sees nothing even when the write goes on to
+   * commit. One delayed re-check catches the near misses; anything slower is
+   * reported as "not yet" rather than "did not land".
+   */
+  private readBackGraceMs: number;
+
+  constructor(client: LogseqClient, options?: { readBackGraceMs?: number }) {
     this.client = client;
     this.idents = new IdentResolver((q) => this.query(q));
+    this.readBackGraceMs = options?.readBackGraceMs ?? 10_000;
   }
 
   /**
@@ -694,22 +707,46 @@ export class LogseqOperations {
 
   /**
    * Counts blocks on a page whose text matches, for post-failure read-backs.
+   *
+   * @remarks
+   * An absent block is re-checked once after {@link readBackGraceMs}: the
+   * timed-out write may still be queued inside Logseq, and even after the
+   * second look it can commit minutes later, so absence is reported as "not
+   * yet" - never as proof the write failed.
+   *
    * @internal
    */
   private async describeBlockOnPage(pageName: string, content: string): Promise<string> {
-    const pageData = await this.client.getPageData(pageName);
-    if (!pageData.success || !pageData.data) {
-      return `Page "${pageName}" could not be read back, so whether the block landed is unknown.`;
+    let matches = await this.countBlockMatches(pageName, content);
+    if (matches === 0 && this.readBackGraceMs > 0) {
+      await sleep(this.readBackGraceMs);
+      matches = await this.countBlockMatches(pageName, content);
     }
 
-    const matches = countBlocksWithText(pageData.data.blocks, content);
+    if (matches === null) {
+      return `Page "${pageName}" could not be read back, so whether the block landed is unknown.`;
+    }
     if (matches === 0) {
-      return `No block with this text is on "${pageName}", so the write did not land.`;
+      return (
+        `No block with this text is on "${pageName}" yet, but the timed-out write may ` +
+        `still be queued inside Logseq and can commit minutes later. Re-read the page ` +
+        `before retrying - repeating the call too early creates duplicates.`
+      );
     }
     return (
       `${matches} block(s) with this exact text are already on "${pageName}", so the ` +
       `write did land - do not repeat it.`
     );
+  }
+
+  /**
+   * Counts matching blocks on a page, or null when the page cannot be read.
+   * @internal
+   */
+  private async countBlockMatches(pageName: string, content: string): Promise<number | null> {
+    const pageData = await this.client.getPageData(pageName);
+    if (!pageData.success || !pageData.data) return null;
+    return countBlocksWithText(pageData.data.blocks, content);
   }
 
   /**
@@ -724,17 +761,30 @@ export class LogseqOperations {
 
   /**
    * Reports whether a page with this title exists, for post-failure read-backs.
+   *
+   * @remarks
+   * An absent page is re-checked once after {@link readBackGraceMs}; see
+   * {@link describeBlockOnPage} for why absence is never reported as failure.
+   *
    * @internal
    */
   private async describePage(pageName: string): Promise<string> {
-    const existing = await this.client.getPage(pageName);
+    let existing = await this.client.getPage(pageName);
+    if (!(existing.success && existing.data) && this.readBackGraceMs > 0) {
+      await sleep(this.readBackGraceMs);
+      existing = await this.client.getPage(pageName);
+    }
     if (existing.success && existing.data) {
       return (
         `A page titled "${pageName}" now exists (uuid ${existing.data.uuid}), so the ` +
         `write did land despite the error - use that page instead of creating it again.`
       );
     }
-    return `No page titled "${pageName}" exists, so the write did not land.`;
+    return (
+      `No page titled "${pageName}" exists yet, but the timed-out create may still be ` +
+      `queued inside Logseq and can commit minutes later. Search for the page before ` +
+      `retrying - calling create again too early makes a duplicate.`
+    );
   }
 
   /**
@@ -1679,6 +1729,14 @@ export class LogseqOperations {
 
     return { created, rootBlocks };
   }
+}
+
+/**
+ * Waits before a read-back's second look.
+ * @internal
+ */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
