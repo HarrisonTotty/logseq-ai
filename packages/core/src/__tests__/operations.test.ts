@@ -448,6 +448,309 @@ describe("LogseqOperations", () => {
 
       expect(await ops.getBlock("missing")).toBeNull();
     });
+
+    it("asks for children only when includeChildren is set", async () => {
+      const { fetchImpl, calls } = stubFetch({ "logseq.Editor.getBlock": mockBlock });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.getBlock(mockBlock.uuid);
+      await ops.getBlock(mockBlock.uuid, { includeChildren: true });
+
+      expect(calls[0]?.args).toEqual([mockBlock.uuid]);
+      expect(calls[1]?.args).toEqual([mockBlock.uuid, { includeChildren: true }]);
+    });
+  });
+
+  describe("rendering with uuids", () => {
+    it("appends each block's uuid as ((uuid)) when asked", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u", title: "Test Page" }, [
+          {
+            id: 1,
+            uuid: "a1",
+            title: "First",
+            children: [{ id: 2, uuid: "a2", title: "Nested" }],
+          },
+        ]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.getPageContent("Test Page", { includeUuids: true })).toBe(
+        "- First ((a1))\n  - Nested ((a2))"
+      );
+    });
+
+    it("renders without uuids by default", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u", title: "Test Page" }, [
+          { id: 1, uuid: "a1", title: "First" },
+        ]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.getPageContent("Test Page")).toBe("- First");
+    });
+  });
+
+  describe("findBlocks", () => {
+    it("requires at least one filter", async () => {
+      await expect(ops.findBlocks({})).rejects.toThrow(
+        "At least one of contains, pageName, or tag"
+      );
+    });
+
+    it("finds blocks by text, escaping and lowercasing the needle", async () => {
+      let queryText = "";
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          queryText = String(args[0]);
+          if (!queryText.includes("clojure.string/includes?")) return [];
+          return [
+            ["b1", "Zebra note", "Page B"],
+            ["a1", 'He said "Hi"', "Page A"],
+          ];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.findBlocks({ contains: 'said "hi"' });
+
+      expect(queryText).toContain('\\"hi\\"');
+      expect(queryText).toContain("deleted-at");
+      // Sorted by page, then content; refs resolved (none here).
+      expect(result.blocks).toEqual([
+        { uuid: "a1", content: 'He said "Hi"', pageName: "Page A" },
+        { uuid: "b1", content: "Zebra note", pageName: "Page B" },
+      ]);
+      expect(result.truncated).toBe(false);
+    });
+
+    it("scopes to a page by lowercased name and truncates at the limit", async () => {
+      let queryText = "";
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          queryText = String(args[0]);
+          if (!queryText.includes(":block/page")) return [];
+          return [
+            ["b1", "one", "My Page"],
+            ["b2", "two", "My Page"],
+            ["b3", "three", "My Page"],
+          ];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.findBlocks({ pageName: "My Page", limit: 2 });
+
+      expect(queryText).toContain('[?p :block/name "my page"]');
+      expect(result.blocks).toHaveLength(2);
+      expect(result.truncated).toBe(true);
+    });
+
+    it("matches a well-formed ident tag directly and quotes anything else", async () => {
+      const queries: string[] = [];
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          queries.push(String(args[0]));
+          return [];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.findBlocks({ tag: ":logseq.class/Task" });
+      await ops.findBlocks({ tag: 'Weird "tag] name' });
+
+      expect(queries[0]).toContain("[?tag :db/ident :logseq.class/Task]");
+      // A title that is not a clean ident is escaped into a string literal,
+      // never inlined as query syntax.
+      expect(queries[1]).toContain('[(= ?tag-lower "weird \\"tag] name")]');
+    });
+
+    it("renders [[uuid]] references in matched text as titles", async () => {
+      const REF = "6a678ba2-0000-4000-8000-0000000000aa";
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const q = String(args[0]);
+          if (q.includes("contains? #{")) return [[REF, "Linked Page"]];
+          return [["b1", `see [[${REF}]]`, "Page A"]];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.findBlocks({ contains: "see" });
+      expect(result.blocks[0]?.content).toBe("see [[Linked Page]]");
+    });
+  });
+
+  describe("renamePage", () => {
+    /** Rows for the live/recycled holders query, keyed by lowercased name. */
+    const holdersQuery =
+      (holders: Record<string, Array<[string, number | false]>>) => (args: unknown[]) => {
+        const q = String(args[0]);
+        if (!q.includes("get-else")) return json([]);
+        const name = Object.keys(holders).find((n) => q.includes(`:block/name "${n}"`));
+        return json(name ? holders[name] : []);
+      };
+
+    it("renames and verifies by reading the page back", async () => {
+      const methods: string[] = [];
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) =>
+          holdersQuery({ "old title": [[mockPage.uuid, false]] })(args),
+        "logseq.Editor.renamePage": () => {
+          methods.push("rename");
+          return json(null);
+        },
+        "logseq.Editor.getPage": () =>
+          json({ id: 1, uuid: mockPage.uuid, name: "new title", title: "New Title" }),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const page = await ops.renamePage("Old Title", "New Title");
+      expect(methods).toEqual(["rename"]);
+      expect(page.title).toBe("New Title");
+    });
+
+    it("throws not-found when no live page has the old title", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) =>
+          holdersQuery({ "old title": [[mockPage.uuid, 1234]] })(args),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("not found");
+    });
+
+    it("refuses when a recycled page shadows the old title", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) =>
+          holdersQuery({
+            "old title": [
+              [mockPage.uuid, false],
+              ["6a678ba2-0000-4000-8000-0000000000ff", 1234],
+            ],
+          })(args),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("recycle bin");
+    });
+
+    it("refuses when the new title is taken, live or recycled", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) =>
+          holdersQuery({
+            "old title": [[mockPage.uuid, false]],
+            "new title": [["6a678ba2-0000-4000-8000-0000000000ff", false]],
+          })(args),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("already exists");
+    });
+
+    it("reports a rename Logseq quietly dropped", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) =>
+          holdersQuery({ "old title": [[mockPage.uuid, false]] })(args),
+        "logseq.Editor.renamePage": () => json(null),
+        "logseq.Editor.getPage": () =>
+          json({ id: 1, uuid: mockPage.uuid, name: "old title", title: "Old Title" }),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("did not take");
+    });
+  });
+
+  describe("listDeletedPages", () => {
+    it("lists recycled pages newest first with ISO dates", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": [
+          ["Older", "6a678ba2-0000-4000-8000-000000000001", 1690000000000],
+          ["Newer", "6a678ba2-0000-4000-8000-000000000002", 1750000000000],
+        ],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const pages = await ops.listDeletedPages();
+      expect(pages.map((p) => p.name)).toEqual(["Newer", "Older"]);
+      expect(pages[0]?.deletedAt).toBe("2025-06-15");
+    });
+  });
+
+  describe("restorePage", () => {
+    const RECYCLED_UUID = "6a678ba2-0000-4000-8000-0000000000ee";
+
+    /** Dispatches the three restore queries: holders, entity, and re-check. */
+    const restoreQueries =
+      (opts: { stillDeleted?: boolean; liveTwin?: boolean }) => (args: unknown[]) => {
+        const q = String(args[0]);
+        if (q.includes(":block/name")) {
+          const rows: Array<[string, number | false]> = [[RECYCLED_UUID, 1690000000000]];
+          if (opts.liveTwin) rows.push(["6a678ba2-0000-4000-8000-0000000000dd", false]);
+          return json(rows);
+        }
+        if (q.includes("get-else")) return json([["Test Page", 1690000000000]]);
+        // The post-removal re-check.
+        return json(opts.stillDeleted ? [[1690000000000]] : []);
+      };
+
+    it("removes the deleted-at stamp and verifies it is gone", async () => {
+      const removed: unknown[] = [];
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": restoreQueries({}),
+        "logseq.Editor.removeBlockProperty": (args) => {
+          removed.push(args);
+          return json(null);
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.restorePage("Test Page");
+      expect(result).toEqual({ name: "Test Page", uuid: RECYCLED_UUID });
+      expect(removed).toEqual([[RECYCLED_UUID, "logseq.property/deleted-at"]]);
+    });
+
+    it("throws not-found when nothing recycled has the title", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) => {
+          const q = String(args[0]);
+          return json(q.includes(":block/name") ? [] : []);
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.restorePage("Test Page")).rejects.toThrow("not found");
+    });
+
+    it("refuses when a live page holds the same title", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": restoreQueries({ liveTwin: true }),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.restorePage("Test Page")).rejects.toThrow("duplicate");
+    });
+
+    it("reports a restore Logseq quietly discarded", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": restoreQueries({ stillDeleted: true }),
+        "logseq.Editor.removeBlockProperty": () => json(null),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await expect(ops.restorePage("Test Page")).rejects.toThrow("still in the recycle bin");
+    });
   });
 
   describe("getCurrentGraph", () => {

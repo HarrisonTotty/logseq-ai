@@ -248,6 +248,12 @@ heading *structure* that has to be split across blocks.
   **you cannot reuse a title held by a page in the recycle bin.** Restore it,
   rename it, or empty the bin.
 
+`LogseqOperations` covers the escape hatches: `listDeletedPages` shows the bin,
+`restorePage` removes the `deleted-at` stamp (and reads it back — the removal
+reports success even when discarded), and `renamePage` preflights both titles
+against live *and* recycled pages before calling `logseq.Editor.renamePage`,
+then verifies the rename by re-reading the page.
+
 ## `getPageData` flattens the block tree
 
 `logseq.Editor.getPageData` builds a block tree internally and then strips

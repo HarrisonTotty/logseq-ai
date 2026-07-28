@@ -668,6 +668,18 @@ export class LogseqClient {
   }
 
   /**
+   * Renames a page.
+   *
+   * @remarks
+   * Logseq resolves the old title itself, and a title can be shadowed by a
+   * page in the recycle bin - callers should preflight both titles (see
+   * `LogseqOperations.renamePage`).
+   */
+  async renamePage(oldName: string, newName: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.renamePage", [oldName, newName]);
+  }
+
+  /**
    * Gets a page's property values, keyed by property title.
    */
   async getPageProperties(
@@ -684,9 +696,17 @@ export class LogseqClient {
 
   /**
    * Retrieves a block by uuid.
+   *
+   * @param options.includeChildren - Also return the block's nested children
    */
-  async getBlock(uuid: string): Promise<ApiResponse<Block | null>> {
-    const result = await this.call<RawBlock | null>("logseq.Editor.getBlock", [uuid]);
+  async getBlock(
+    uuid: string,
+    options?: { includeChildren?: boolean }
+  ): Promise<ApiResponse<Block | null>> {
+    const result = await this.call<RawBlock | null>(
+      "logseq.Editor.getBlock",
+      options?.includeChildren ? [uuid, { includeChildren: true }] : [uuid]
+    );
     if (!result.success) return asError<Block | null>(result);
     return { success: true, data: result.data ? normalizeBlock(result.data) : null };
   }

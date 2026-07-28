@@ -41,7 +41,26 @@ export const searchLogseqSchema = z.object({
 // get_page - pageName required
 export const getPageSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
+  includeUuids: z.boolean().optional(),
 });
+
+// get_block - uuid required
+export const getBlockSchema = z.object({
+  uuid: z.string().min(1, "UUID is required"),
+  includeChildren: z.boolean().optional(),
+});
+
+// find_blocks - at least one filter required
+export const findBlocksSchema = z
+  .object({
+    contains: z.string().min(1).optional(),
+    pageName: z.string().min(1).optional(),
+    tag: z.string().min(1).optional(),
+    limit: z.number().int().positive().optional(),
+  })
+  .refine((data) => data.contains || data.pageName || data.tag, {
+    message: "At least one of contains, pageName, or tag is required",
+  });
 
 // get_pages - pageNames required
 export const getPagesSchema = z.object({
@@ -67,6 +86,20 @@ export const createPageSchema = z.object({
 
 // delete_page - pageName required
 export const deletePageSchema = z.object({
+  pageName: z.string().min(1, "Page name is required"),
+});
+
+// rename_page - both titles required
+export const renamePageSchema = z.object({
+  oldName: z.string().min(1, "Old page name is required"),
+  newName: z.string().min(1, "New page name is required"),
+});
+
+// list_deleted_pages - no params
+export const listDeletedPagesSchema = z.object({});
+
+// restore_page - pageName required
+export const restorePageSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
 });
 

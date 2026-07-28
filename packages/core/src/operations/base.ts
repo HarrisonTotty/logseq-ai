@@ -35,6 +35,10 @@ import type {
   BacklinkReference,
   TaskStatus,
   TaskPriority,
+  DeletedPage,
+  FindBlocksOptions,
+  FindBlocksResult,
+  FoundBlock,
 } from "../types.js";
 import {
   LogseqApiError,
@@ -44,7 +48,7 @@ import {
   LogseqValidationError,
 } from "../errors.js";
 import { IdentResolver, TASK_CLASS_IDENT } from "../db-idents.js";
-import { escapeQueryString, assertUuid, isUuid, truncate } from "./helpers.js";
+import { escapeQueryString, assertUuid, isUuid, truncate, epochMsToIso } from "./helpers.js";
 import {
   collectPageRefTitles,
   collectRefUuids,
@@ -418,6 +422,7 @@ export class LogseqOperations {
    * Retrieves page content as indented plain text.
    *
    * @param pageName - Page title or uuid
+   * @param options.includeUuids - Append each block's uuid to its line as `((uuid))`
    * @returns Indented bullet list, or null if the page doesn't exist
    *
    * @example
@@ -428,22 +433,28 @@ export class LogseqOperations {
    * //   - Nested block
    * ```
    */
-  async getPageContent(pageName: string): Promise<string | null> {
+  async getPageContent(
+    pageName: string,
+    options?: { includeUuids?: boolean }
+  ): Promise<string | null> {
     const pageData = await this.getPage(pageName);
-    return pageData ? this.renderBlocks(pageData.blocks) : null;
+    return pageData ? this.renderBlocks(pageData.blocks, options) : null;
   }
 
   /**
    * Renders a block tree as an indented bullet list, with page references shown
    * by title.
    *
+   * @param options.includeUuids - Append each block's uuid to its line as
+   *   `((uuid))`, so a caller can target follow-up edits without a query
+   *
    * @remarks
    * Prefer this to {@link blocksToText}. A DB graph stores references as
    * `[[uuid]]`, which is what the raw block text contains; rendering that
    * verbatim gives output nobody can read or verify against the Logseq UI.
    */
-  async renderBlocks(blocks: Block[]): Promise<string> {
-    return this.resolveRefTitles(this.blocksToText(blocks));
+  async renderBlocks(blocks: Block[], options?: { includeUuids?: boolean }): Promise<string> {
+    return this.resolveRefTitles(this.blocksToText(blocks, 0, options));
   }
 
   /**
@@ -458,8 +469,21 @@ export class LogseqOperations {
   protected async resolveRefTitles(text: string): Promise<string> {
     const uuids = collectRefUuids(text);
     if (uuids.length === 0) return text;
+    return replaceRefUuids(text, await this.lookupRefTitles(uuids));
+  }
 
-    const literals = uuids.map((uuid) => `#uuid "${assertUuid(uuid)}"`).join(" ");
+  /**
+   * Resolves entity uuids to display titles in one query.
+   *
+   * @returns Titles keyed by uuid; unresolvable uuids are simply absent, and a
+   *   failed lookup yields an empty map rather than throwing
+   *
+   * @internal
+   */
+  protected async lookupRefTitles(uuids: string[]): Promise<Map<string, string>> {
+    if (uuids.length === 0) return new Map();
+
+    const literals = [...new Set(uuids)].map((uuid) => `#uuid "${assertUuid(uuid)}"`).join(" ");
 
     try {
       const rows = await this.query(`
@@ -470,10 +494,9 @@ export class LogseqOperations {
          [(contains? #{${literals}} ?uuid)]]
       `);
 
-      const titles = new Map(rows.map((row) => [String(row[0]), String(row[1])]));
-      return replaceRefUuids(text, titles);
+      return new Map(rows.map((row) => [String(row[0]), String(row[1])]));
     } catch {
-      return text;
+      return new Map();
     }
   }
 
@@ -484,16 +507,17 @@ export class LogseqOperations {
    * Leaves `[[uuid]]` references as stored. {@link renderBlocks} is the
    * display-facing version.
    */
-  blocksToText(blocks: Block[], indent = 0): string {
+  blocksToText(blocks: Block[], indent = 0, options?: { includeUuids?: boolean }): string {
     const lines: string[] = [];
     const prefix = "  ".repeat(indent);
 
     for (const block of blocks) {
       if (block.title) {
-        lines.push(`${prefix}- ${block.title}`);
+        const suffix = options?.includeUuids && block.uuid ? ` ((${block.uuid}))` : "";
+        lines.push(`${prefix}- ${block.title}${suffix}`);
       }
       if (block.children && block.children.length > 0) {
-        const nested = this.blocksToText(block.children, indent + 1);
+        const nested = this.blocksToText(block.children, indent + 1, options);
         if (nested) lines.push(nested);
       }
     }
@@ -809,6 +833,203 @@ export class LogseqOperations {
   async deletePage(pageName: string): Promise<void> {
     const result = await this.client.deletePage(pageName);
     this.throwOnError(result, `Delete page "${pageName}"`);
+  }
+
+  /**
+   * Finds every page entity holding a title, live or recycled.
+   *
+   * @remarks
+   * Ordinary lookups stop at the first match, which hides the case this
+   * exists for: a live page and a recycled page sharing one title.
+   *
+   * @internal
+   */
+  private async findPagesByName(name: string): Promise<Array<{ uuid: string; recycled: boolean }>> {
+    const rows = await this.query(`
+      [:find ?uuid ?deleted
+       :where
+       [?p :block/name "${escapeQueryString(name.toLowerCase())}"]
+       [?p :block/uuid ?uuid]
+       [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
+    `);
+    return rows.map((row) => ({ uuid: String(row[0]), recycled: Boolean(row[1]) }));
+  }
+
+  /**
+   * Renames a page, keeping its uuid, blocks and incoming references.
+   *
+   * @param oldName - Current page title
+   * @param newName - New page title
+   * @returns The renamed page
+   * @throws {LogseqNotFoundError} If no live page has the old title
+   * @throws {LogseqValidationError} If either title is also held by a recycled
+   *   page, or the new title by a live one
+   *
+   * @remarks
+   * Both titles are preflighted. Logseq resolves the old title itself and a
+   * recycled page can shadow a live one, so renaming through a shadowed title
+   * could rename the recycled entity instead. The rename is then verified by
+   * reading the page back rather than trusting the success response.
+   */
+  async renamePage(oldName: string, newName: string): Promise<Page> {
+    await this.ensureDbGraph();
+
+    const holders = await this.findPagesByName(oldName);
+    const live = holders.find((h) => !h.recycled);
+    if (!live) {
+      throw new LogseqNotFoundError("page", oldName);
+    }
+    if (holders.some((h) => h.recycled)) {
+      throw new LogseqValidationError(
+        `Cannot rename "${oldName}": a page with that title is also in the recycle bin, ` +
+          `and Logseq resolves titles before renaming, so it could rename the recycled ` +
+          `page instead. Restore or rename the recycled copy first.`,
+        "oldName"
+      );
+    }
+
+    // A same-title rename (case change only) targets the entity that already
+    // holds the name, so the clash check would reject its own subject.
+    if (oldName.toLowerCase() !== newName.toLowerCase()) {
+      const clashes = await this.findPagesByName(newName);
+      if (clashes.some((c) => !c.recycled)) {
+        throw new LogseqValidationError(
+          `Cannot rename "${oldName}" to "${newName}": a page with that title already exists.`,
+          "newName"
+        );
+      }
+      if (clashes.length > 0) {
+        throw new LogseqValidationError(
+          `Cannot rename "${oldName}" to "${newName}": a page with that title is in the ` +
+            `recycle bin, and Logseq will not reuse the title while it is there. ` +
+            `Restore it, rename it, or empty the recycle bin first.`,
+          "newName"
+        );
+      }
+    }
+
+    const result = await this.client.renamePage(oldName, newName);
+    this.throwOnError(result, `Rename page "${oldName}" to "${newName}"`);
+
+    // Logseq can report success for a rename it quietly dropped, so the only
+    // trustworthy answer is the page itself.
+    const after = await this.client.getPage(live.uuid);
+    this.throwOnError(after, `Read back renamed page "${newName}"`);
+    if (!after.data || after.data.title !== newName) {
+      throw new LogseqApiError(
+        `Rename of "${oldName}" reported success, but the page still reads ` +
+          `"${after.data?.title ?? "(missing)"}" - the rename did not take.`,
+        "logseq.Editor.renamePage"
+      );
+    }
+    return after.data;
+  }
+
+  /**
+   * Lists pages sitting in Logseq's recycle bin, most recently deleted first.
+   *
+   * @remarks
+   * `deletePage` stamps `:logseq.property/deleted-at` rather than erasing, and
+   * a recycled page blocks its title from reuse. {@link restorePage} brings one
+   * back.
+   */
+  async listDeletedPages(): Promise<DeletedPage[]> {
+    await this.ensureDbGraph();
+
+    const rows = await this.query(`
+      [:find ?title ?uuid ?at
+       :where
+       [?p :block/name _]
+       [?p :logseq.property/deleted-at ?at]
+       [?p :block/title ?title]
+       [?p :block/uuid ?uuid]]
+    `);
+
+    return rows
+      .map((row) => ({
+        name: String(row[0]),
+        uuid: String(row[1]),
+        at: Number(row[2]),
+      }))
+      .sort((a, b) => b.at - a.at)
+      .map(({ name, uuid, at }) => ({ name, uuid, deletedAt: epochMsToIso(at) }));
+  }
+
+  /**
+   * Restores a page from Logseq's recycle bin.
+   *
+   * @param pageName - Title or uuid of the recycled page
+   * @returns The restored page's title and uuid
+   * @throws {LogseqNotFoundError} If no recycled page matches
+   * @throws {LogseqValidationError} If a live page also holds the title, which
+   *   restoring would duplicate
+   *
+   * @remarks
+   * Restoring removes the `:logseq.property/deleted-at` stamp. The removal is
+   * read back afterwards: Logseq reports success for property writes it
+   * quietly discards, and a "restored" page still in the bin would be worse
+   * than an error.
+   */
+  async restorePage(pageName: string): Promise<{ name: string; uuid: string }> {
+    await this.ensureDbGraph();
+
+    let uuid: string;
+    if (isUuid(pageName)) {
+      uuid = pageName;
+    } else {
+      const recycled = (await this.findPagesByName(pageName)).find((h) => h.recycled);
+      if (!recycled) {
+        throw new LogseqNotFoundError("page", `${pageName} (in the recycle bin)`);
+      }
+      uuid = recycled.uuid;
+    }
+
+    const entity = await this.query(`
+      [:find ?title ?at
+       :where
+       [?p :block/uuid #uuid "${assertUuid(uuid)}"]
+       [?p :block/title ?title]
+       [(get-else $ ?p :logseq.property/deleted-at false) ?at]]
+    `);
+    const row = entity[0];
+    if (!row) {
+      throw new LogseqNotFoundError("page", pageName);
+    }
+    const title = String(row[0]);
+    if (!row[1]) {
+      throw new LogseqValidationError(
+        `Page "${title}" is not in the recycle bin - nothing to restore.`,
+        "pageName"
+      );
+    }
+
+    // Restoring under a title a live page now holds would duplicate it.
+    const holders = await this.findPagesByName(title);
+    if (holders.some((h) => h.uuid !== uuid && !h.recycled)) {
+      throw new LogseqValidationError(
+        `Cannot restore "${title}": a live page also holds this title, so restoring ` +
+          `would create a duplicate. Rename the live page first.`,
+        "pageName"
+      );
+    }
+
+    await this.removeBlockProperty(uuid, "logseq.property/deleted-at");
+
+    const check = await this.query(`
+      [:find ?at
+       :where
+       [?p :block/uuid #uuid "${uuid}"]
+       [?p :logseq.property/deleted-at ?at]]
+    `);
+    if (check.length > 0) {
+      throw new LogseqApiError(
+        `Restore of "${title}" reported success, but the page is still in the recycle ` +
+          `bin - Logseq discarded the property removal.`,
+        "logseq.Editor.removeBlockProperty"
+      );
+    }
+
+    return { name: title, uuid };
   }
 
   /**
@@ -1645,12 +1866,100 @@ export class LogseqOperations {
   /**
    * Retrieves a block by uuid.
    *
+   * @param options.includeChildren - Also return the block's nested children
    * @returns The block, or null if it doesn't exist
    */
-  async getBlock(uuid: string): Promise<Block | null> {
-    const result = await this.client.getBlock(uuid);
+  async getBlock(uuid: string, options?: { includeChildren?: boolean }): Promise<Block | null> {
+    const result = await this.client.getBlock(uuid, options);
     this.throwOnError(result, `Get block "${uuid}"`);
     return result.data ?? null;
+  }
+
+  /**
+   * Finds blocks by content text, page, and/or tag.
+   *
+   * @param options - Filters; at least one of contains, pageName, or tag
+   * @throws {LogseqValidationError} If no filter is given
+   *
+   * @remarks
+   * A structured alternative to hand-written Datalog: values are escaped, and
+   * recycled blocks and pages are filtered out automatically.
+   *
+   * Matching runs on the raw stored text, where page references appear as
+   * `[[uuid]]` - a reference to `[[Foo]]` will not match `contains: "Foo"`.
+   * Use {@link findRelatedPages} or {@link getBlockBacklinks} to find
+   * references. Returned text renders references back as titles.
+   */
+  async findBlocks(options: FindBlocksOptions): Promise<FindBlocksResult> {
+    const { contains, pageName, tag, limit = 50 } = options;
+    if (!contains && !pageName && !tag) {
+      throw new LogseqValidationError(
+        "At least one of contains, pageName, or tag is required",
+        "contains | pageName | tag"
+      );
+    }
+
+    await this.ensureDbGraph();
+
+    const clauses: string[] = [];
+
+    if (pageName) {
+      clauses.push(
+        isUuid(pageName)
+          ? `[?p :block/uuid #uuid "${pageName}"]`
+          : `[?p :block/name "${escapeQueryString(pageName.toLowerCase())}"]`
+      );
+    }
+
+    if (tag) {
+      // A well-formed ident can be matched directly; anything else is treated
+      // as a display title. The character check doubles as injection safety -
+      // idents are never quoted, so they must not be able to carry clauses.
+      if (/^:[A-Za-z0-9_.\-/]+$/.test(tag)) {
+        clauses.push(`[?b :block/tags ?tag]
+       [?tag :db/ident ${tag}]`);
+      } else {
+        clauses.push(`[?b :block/tags ?tag]
+       [?tag :block/title ?tag-title]
+       [(clojure.string/lower-case ?tag-title) ?tag-lower]
+       [(= ?tag-lower "${escapeQueryString(tag.toLowerCase())}")]`);
+      }
+    }
+
+    if (contains) {
+      clauses.push(`[(clojure.string/lower-case ?title) ?lower-title]
+       [(clojure.string/includes? ?lower-title "${escapeQueryString(contains.toLowerCase())}")]`);
+    }
+
+    const rows = await this.query(`
+      [:find ?uuid ?title ?page-title
+       :where
+       [?b :block/title ?title]
+       [?b :block/uuid ?uuid]
+       [?b :block/page ?p]
+       [?p :block/title ?page-title]
+       ${clauses.join("\n       ")}
+       ${liveBlockOn("?p")}]
+    `);
+
+    const sorted = rows
+      .map((row) => ({
+        uuid: String(row[0]),
+        content: String(row[1]),
+        pageName: String(row[2]),
+      }))
+      .sort((a, b) => a.pageName.localeCompare(b.pageName) || a.content.localeCompare(b.content));
+
+    const truncated = sorted.length > limit;
+    const kept = sorted.slice(0, limit);
+
+    const titles = await this.lookupRefTitles(kept.flatMap((b) => collectRefUuids(b.content)));
+    const blocks: FoundBlock[] = kept.map((b) => ({
+      ...b,
+      content: replaceRefUuids(b.content, titles),
+    }));
+
+    return { blocks, total: blocks.length, truncated };
   }
 
   /**

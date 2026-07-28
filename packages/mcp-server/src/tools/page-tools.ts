@@ -57,7 +57,10 @@ export const pageTools: Tool[] = [
   },
   {
     name: "get_page",
-    description: "Get a Logseq page by name or uuid, including its content as plain text",
+    description:
+      "Get a Logseq page by name or uuid, including its content as plain text. " +
+      "Set includeUuids when you intend to edit: each block line then ends with its " +
+      "uuid, ready for update_block, delete_block, or create_blocks (parentBlockUuid).",
     inputSchema: {
       type: "object",
       properties: {
@@ -65,8 +68,68 @@ export const pageTools: Tool[] = [
           type: "string",
           description: "Name or uuid of the page to retrieve",
         },
+        includeUuids: {
+          type: "boolean",
+          description:
+            "Append each block's uuid to its line as ((uuid)) so blocks can be targeted " +
+            "in follow-up edit calls (default: false)",
+        },
       },
       required: ["pageName"],
+    },
+  },
+  {
+    name: "get_block",
+    description:
+      "Get a single block by uuid, rendered as an indented outline with its children. " +
+      "Each line ends with that block's uuid as ((uuid)), for follow-up update_block, " +
+      "delete_block, or create_blocks (parentBlockUuid) calls. " +
+      "Cheaper than re-reading the whole page to inspect one subtree.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        uuid: {
+          type: "string",
+          description: "UUID of the block to retrieve",
+        },
+        includeChildren: {
+          type: "boolean",
+          description: "Include the block's nested children (default: true)",
+        },
+      },
+      required: ["uuid"],
+    },
+  },
+  {
+    name: "find_blocks",
+    description:
+      "Find blocks by content text, page, and/or tag - a structured alternative to " +
+      "query_logseq with value escaping and recycle-bin filtering handled automatically. " +
+      "Returns each block's uuid, text, and page. At least one filter is required. " +
+      "Note: text matching runs on stored text, where page links are stored as uuids - " +
+      "to find references TO a page, use find_related_pages or get_block_backlinks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        contains: {
+          type: "string",
+          description: "Case-insensitive substring the block text must contain",
+        },
+        pageName: {
+          type: "string",
+          description: "Only blocks on this page, by title or uuid",
+        },
+        tag: {
+          type: "string",
+          description:
+            "Only blocks carrying this tag, by title or :db/ident " +
+            "(e.g. 'Task' or ':logseq.class/Task')",
+        },
+        limit: {
+          type: "number",
+          description: "Maximum number of results (default: 50)",
+        },
+      },
     },
   },
   {
@@ -150,13 +213,63 @@ export const pageTools: Tool[] = [
     name: "delete_page",
     description:
       "Delete a page. Logseq moves it to the recycle bin rather than erasing it, " +
-      "so it can be restored from the Logseq UI.",
+      "so it can be restored with restore_page. While it sits in the bin, its title " +
+      "cannot be reused by create_page.",
     inputSchema: {
       type: "object",
       properties: {
         pageName: {
           type: "string",
           description: "Name of the page to delete",
+        },
+      },
+      required: ["pageName"],
+    },
+  },
+  {
+    name: "rename_page",
+    description:
+      "Rename a page, keeping its uuid, blocks and incoming references intact " +
+      "(DB graphs store references by uuid, so links follow the rename). " +
+      "Fails if the new title is already held by a live or recycled page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        oldName: {
+          type: "string",
+          description: "Current title of the page",
+        },
+        newName: {
+          type: "string",
+          description: "New title for the page",
+        },
+      },
+      required: ["oldName", "newName"],
+    },
+  },
+  {
+    name: "list_deleted_pages",
+    description:
+      "List pages in Logseq's recycle bin, most recently deleted first. " +
+      "A recycled page blocks its title from reuse until it is restored (restore_page) " +
+      "or the bin is emptied in the Logseq UI.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "restore_page",
+    description:
+      "Restore a page from Logseq's recycle bin, by title or uuid. The page and its " +
+      "blocks become visible again and its title becomes reusable. " +
+      "Fails if a live page now holds the same title.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageName: {
+          type: "string",
+          description: "Title or uuid of the recycled page to restore",
         },
       },
       required: ["pageName"],

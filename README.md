@@ -231,7 +231,7 @@ Shared library for Logseq API interactions. Used by both the MCP server and plug
 MCP server that exposes Logseq operations as tools for AI clients.
 
 **Features:**
-- 34 tools for comprehensive Logseq interaction
+- 43 tools for comprehensive Logseq interaction
 - Input validation with clear error messages (powered by Zod)
 - Proper error handling for Logseq API errors
 
@@ -292,12 +292,17 @@ the fix is to repair the page rather than write it again.
 | Tool | Description |
 |------|-------------|
 | `search_logseq` | Search for pages and blocks |
-| `get_page` | Get page content as plain text |
+| `get_page` | Get page content as plain text (`includeUuids` adds each block's uuid for editing) |
+| `get_block` | Get one block and its children by uuid, with uuids attached |
+| `find_blocks` | Find blocks by text, page, and/or tag - structured, escaped, bin-filtered |
 | `get_pages` | Get multiple pages in a batch (more efficient) |
 | `get_page_with_context` | Get page with backlinks and forward links |
 | `list_pages` | List all pages in the graph |
 | `create_page` | Create a new page (optionally with blocks) |
-| `delete_page` | Delete a page |
+| `delete_page` | Delete a page (moves it to the recycle bin) |
+| `rename_page` | Rename a page; references follow automatically |
+| `list_deleted_pages` | List pages in the recycle bin |
+| `restore_page` | Restore a page from the recycle bin |
 | `create_block` | Create a single block |
 | `create_blocks` | Create multiple blocks with hierarchy, on a page or under a block |
 | `update_block` | Update a block's content |
@@ -424,6 +429,25 @@ Reads go the other way: `get_page` and friends render `[[uuid]]` back as
 `[[Page Title]]`, resolving every reference on the page in one query. A uuid
 whose page cannot be named is left as-is rather than dropped.
 
+#### Editing What You Read
+
+Every edit tool addresses blocks by uuid, so reads can hand you the uuids
+directly: pass `includeUuids: true` to `get_page` and each line comes back as
+`- text ((uuid))`, ready for `update_block`, `delete_block`, or
+`create_blocks({ parentBlockUuid })`. `get_block` re-reads a single subtree by
+uuid (uuids always included), and `find_blocks` locates blocks by text, page,
+and/or tag without hand-writing Datalog - values are escaped and recycle-bin
+content filtered automatically.
+
+#### The Recycle Bin
+
+`delete_page` never erases: Logseq stamps the page `deleted-at` and hides it,
+and the title cannot be reused while the page sits in the bin. `list_deleted_pages`
+shows what is in there, `restore_page` brings a page back (verified by re-reading,
+since Logseq reports success even for property writes it discards), and
+`rename_page` frees a title without deleting anything. Rename and restore both
+refuse conflicting titles - live or recycled - rather than creating duplicates.
+
 ### logseq-lain
 
 Lain - AI assistant plugin for Logseq.
@@ -453,7 +477,7 @@ Common tasks are wrapped in a [justfile](justfile). Run `just` to see them all.
 
 ```bash
 just check          # format-check, lint, typecheck, test — everything CI enforces
-just test           # run all test suites (347 tests)
+just test           # run all test suites (489 tests)
 just typecheck      # tsc across all three packages
 just lint           # eslint
 just format-check   # prettier, without writing
@@ -472,8 +496,8 @@ surfaces before the test suite runs.
 
 | Package      | Tests | Covers                                                          |
 | ------------ | ----- | --------------------------------------------------------------- |
-| `core`       | 169   | Client transport, DB idents, operations, tasks, templates, errors |
-| `mcp-server` | 178   | Tool registry wiring, Zod validation, handler dispatch and output |
+| `core`       | 256   | Client transport, DB idents, operations, tasks, templates, errors |
+| `mcp-server` | 233   | Tool registry wiring, Zod validation, handler dispatch and output |
 
 The `mcp-server` tests run against a stubbed `LogseqOperations`, so they need
 no running Logseq. The tool-registry tests assert that every advertised tool

@@ -8,6 +8,7 @@ import type {
   BlockNode,
   CreatePageResult,
   Page,
+  FindBlocksOptions,
   FindPagesByPropertiesOptions,
   FindOrphanPagesOptions,
   UpdatePagePropertiesOptions,
@@ -17,11 +18,16 @@ import { validate } from "../validation/index.js";
 import {
   searchLogseqSchema,
   getPageSchema,
+  getBlockSchema,
+  findBlocksSchema,
   getPagesSchema,
   getPageWithContextSchema,
   listPagesSchema,
   createPageSchema,
   deletePageSchema,
+  renamePageSchema,
+  listDeletedPagesSchema,
+  restorePageSchema,
   createBlockSchema,
   updateBlockSchema,
   deleteBlockSchema,
@@ -50,8 +56,10 @@ export async function handlePageTools(
     }
 
     case "get_page": {
-      const { pageName } = validate(getPageSchema, args);
-      const content = await ops.getPageContent(pageName);
+      const { pageName, includeUuids } = validate(getPageSchema, args);
+      const content = includeUuids
+        ? await ops.getPageContent(pageName, { includeUuids: true })
+        : await ops.getPageContent(pageName);
       if (content === null) {
         return {
           content: [{ type: "text", text: `Page not found: ${pageName}` }],
@@ -60,6 +68,56 @@ export async function handlePageTools(
       }
       return {
         content: [{ type: "text", text: content }],
+      };
+    }
+
+    case "get_block": {
+      const { uuid, includeChildren } = validate(getBlockSchema, args);
+      const block = await ops.getBlock(uuid, { includeChildren: includeChildren ?? true });
+      if (!block) {
+        return {
+          content: [{ type: "text", text: `Block not found: ${uuid}` }],
+          isError: true,
+        };
+      }
+      const text = await ops.renderBlocks([block], { includeUuids: true });
+      return {
+        content: [{ type: "text", text }],
+      };
+    }
+
+    case "find_blocks": {
+      const validated = validate(findBlocksSchema, args);
+      const result = await ops.findBlocks(validated as FindBlocksOptions);
+
+      if (result.total === 0) {
+        return {
+          content: [{ type: "text", text: "No blocks found matching the criteria." }],
+        };
+      }
+
+      const byPage = new Map<string, typeof result.blocks>();
+      for (const block of result.blocks) {
+        if (!byPage.has(block.pageName)) byPage.set(block.pageName, []);
+        byPage.get(block.pageName)!.push(block);
+      }
+
+      const lines = [`🔍 Found ${result.total} block(s):`];
+      for (const [pageName, blocks] of byPage) {
+        lines.push(``, `[[${pageName}]]:`);
+        for (const block of blocks) {
+          lines.push(`  • ${block.content} ((${block.uuid}))`);
+        }
+      }
+      if (result.truncated) {
+        lines.push(
+          ``,
+          `More blocks matched than the limit allowed - narrow the filters or raise 'limit'.`
+        );
+      }
+
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
       };
     }
 
@@ -166,7 +224,67 @@ export async function handlePageTools(
       const { pageName } = validate(deletePageSchema, args);
       await ops.deletePage(pageName);
       return {
-        content: [{ type: "text", text: `Deleted page: ${pageName}` }],
+        content: [
+          {
+            type: "text",
+            text:
+              `Deleted page: ${pageName} (moved to the recycle bin - its title cannot be ` +
+              `reused until it is restored or the bin is emptied)`,
+          },
+        ],
+      };
+    }
+
+    case "rename_page": {
+      const { oldName, newName } = validate(renamePageSchema, args);
+      const page = await ops.renamePage(oldName, newName);
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `Renamed page "${oldName}" to "${page.title}" (uuid ${page.uuid}). ` +
+              `Incoming references follow the rename automatically.`,
+          },
+        ],
+      };
+    }
+
+    case "list_deleted_pages": {
+      validate(listDeletedPagesSchema, args);
+      const pages = await ops.listDeletedPages();
+
+      if (pages.length === 0) {
+        return {
+          content: [{ type: "text", text: "The recycle bin is empty." }],
+        };
+      }
+
+      const lines = [
+        `🗑️ ${pages.length} page(s) in the recycle bin (newest first):`,
+        ``,
+        ...pages.map(
+          (p) => `• **${p.name}**${p.deletedAt ? ` (deleted ${p.deletedAt})` : ""} - uuid ${p.uuid}`
+        ),
+        ``,
+        `A recycled page blocks its title from reuse; restore_page brings one back.`,
+      ];
+
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+      };
+    }
+
+    case "restore_page": {
+      const { pageName } = validate(restorePageSchema, args);
+      const restored = await ops.restorePage(pageName);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Restored page "${restored.name}" (uuid ${restored.uuid}) from the recycle bin.`,
+          },
+        ],
       };
     }
 

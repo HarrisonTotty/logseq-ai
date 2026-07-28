@@ -17,11 +17,15 @@ import {
 import {
   searchLogseqSchema,
   getPageSchema,
+  getBlockSchema,
+  findBlocksSchema,
   getPagesSchema,
   createBlockSchema,
   createBlocksSchema,
   updateBlockSchema,
   createPageSchema,
+  renamePageSchema,
+  restorePageSchema,
   findMissingPagesSchema,
   updatePagePropertiesSchema,
 } from "../validation/page-schemas.js";
@@ -275,6 +279,50 @@ describe("Page Schemas", () => {
     it("accepts valid pageName", () => {
       const result = getPageSchema.parse({ pageName: "My Page" });
       expect(result.pageName).toBe("My Page");
+    });
+  });
+
+  describe("getBlockSchema", () => {
+    it("requires uuid", () => {
+      expect(() => getBlockSchema.parse({})).toThrow();
+    });
+
+    it("accepts an optional includeChildren flag", () => {
+      const result = getBlockSchema.parse({ uuid: "abc", includeChildren: false });
+      expect(result.includeChildren).toBe(false);
+    });
+  });
+
+  describe("findBlocksSchema", () => {
+    it("requires at least one filter", () => {
+      expect(() => findBlocksSchema.parse({})).toThrow(
+        /at least one of contains, pageName, or tag/i
+      );
+      expect(() => findBlocksSchema.parse({ limit: 10 })).toThrow();
+    });
+
+    it("accepts any single filter", () => {
+      expect(findBlocksSchema.parse({ contains: "x" }).contains).toBe("x");
+      expect(findBlocksSchema.parse({ pageName: "P" }).pageName).toBe("P");
+      expect(findBlocksSchema.parse({ tag: "Task" }).tag).toBe("Task");
+    });
+
+    it("rejects a non-positive limit", () => {
+      expect(() => findBlocksSchema.parse({ contains: "x", limit: 0 })).toThrow();
+    });
+  });
+
+  describe("renamePageSchema", () => {
+    it("requires both titles", () => {
+      expect(() => renamePageSchema.parse({ oldName: "A" })).toThrow();
+      expect(() => renamePageSchema.parse({ newName: "B" })).toThrow();
+      expect(() => renamePageSchema.parse({ oldName: "", newName: "B" })).toThrow();
+    });
+  });
+
+  describe("restorePageSchema", () => {
+    it("requires pageName", () => {
+      expect(() => restorePageSchema.parse({})).toThrow();
     });
   });
 

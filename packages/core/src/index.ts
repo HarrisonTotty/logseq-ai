@@ -100,6 +100,10 @@ export type {
   UpdatePagePropertiesResult,
   PageWithContext,
   BacklinkReference,
+  DeletedPage,
+  FindBlocksOptions,
+  FindBlocksResult,
+  FoundBlock,
   // Template types
   TemplateInfo,
   ListTemplatesResult,

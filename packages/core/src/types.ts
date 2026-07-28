@@ -585,6 +585,55 @@ export interface UpdatePagePropertiesResult {
 }
 
 /**
+ * A page sitting in Logseq's recycle bin.
+ */
+export interface DeletedPage {
+  /** Display title of the page */
+  name: string;
+  /** Stable page identifier */
+  uuid: string;
+  /** When the page was deleted, as an ISO date (YYYY-MM-DD) */
+  deletedAt?: string | undefined;
+}
+
+/**
+ * Filters for finding blocks. At least one must be given.
+ */
+export interface FindBlocksOptions {
+  /** Case-insensitive substring the block text must contain */
+  contains?: string | undefined;
+  /** Only blocks on this page, by title or uuid */
+  pageName?: string | undefined;
+  /** Only blocks carrying this tag, by title or `:db/ident` */
+  tag?: string | undefined;
+  /** Maximum number of results to return (default: 50) */
+  limit?: number | undefined;
+}
+
+/**
+ * A block matched by find_blocks.
+ */
+export interface FoundBlock {
+  /** Stable block identifier, usable with update_block and friends */
+  uuid: string;
+  /** Block text, with `[[uuid]]` references rendered as page titles */
+  content: string;
+  /** Display title of the page containing the block */
+  pageName: string;
+}
+
+/**
+ * Result of find_blocks.
+ */
+export interface FindBlocksResult {
+  blocks: FoundBlock[];
+  /** Number of blocks returned */
+  total: number;
+  /** True when more blocks matched than the limit allowed */
+  truncated: boolean;
+}
+
+/**
  * A backlink reference to a page.
  */
 export interface BacklinkReference {

@@ -44,6 +44,102 @@ describe("Page handlers", () => {
     expect(result.content[0]?.text).toBe("Page not found: Nope");
   });
 
+  it("passes includeUuids through to getPageContent", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "get_page", { pageName: "Meeting Notes", includeUuids: true });
+    expect(ops.getPageContent).toHaveBeenCalledWith("Meeting Notes", { includeUuids: true });
+  });
+
+  it("renders a block subtree with uuids in get_block", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "get_block", { uuid: BLOCK.uuid });
+    expect(ops.getBlock).toHaveBeenCalledWith(BLOCK.uuid, { includeChildren: true });
+    expect(ops.renderBlocks).toHaveBeenCalledWith([BLOCK], { includeUuids: true });
+    expect(text).toContain(`((${BLOCK.uuid}))`);
+  });
+
+  it("honours includeChildren=false in get_block", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "get_block", { uuid: BLOCK.uuid, includeChildren: false });
+    expect(ops.getBlock).toHaveBeenCalledWith(BLOCK.uuid, { includeChildren: false });
+  });
+
+  it("flags a missing block as an error", async () => {
+    const ops = makeStubOps();
+    ops.getBlock.mockResolvedValue(null);
+    const result = await handleToolCall(ops, "get_block", { uuid: BLOCK.uuid });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe(`Block not found: ${BLOCK.uuid}`);
+  });
+
+  it("groups find_blocks results by page with uuids attached", async () => {
+    const ops = makeStubOps();
+    ops.findBlocks.mockResolvedValue({
+      blocks: [
+        { uuid: "u1", content: "alpha", pageName: "Page A" },
+        { uuid: "u2", content: "beta", pageName: "Page A" },
+        { uuid: "u3", content: "gamma", pageName: "Page B" },
+      ],
+      total: 3,
+      truncated: false,
+    });
+    const text = await callText(ops, "find_blocks", { contains: "a" });
+    expect(ops.findBlocks).toHaveBeenCalledWith({ contains: "a" });
+    expect(text).toContain("Found 3 block(s):");
+    expect(text).toContain("[[Page A]]:");
+    expect(text).toContain("  • alpha ((u1))");
+    expect(text).toContain("[[Page B]]:");
+    expect(text).not.toContain("limit");
+  });
+
+  it("notes truncation in find_blocks", async () => {
+    const ops = makeStubOps();
+    ops.findBlocks.mockResolvedValue({
+      blocks: [{ uuid: "u1", content: "alpha", pageName: "Page A" }],
+      total: 1,
+      truncated: true,
+    });
+    const text = await callText(ops, "find_blocks", { contains: "a", limit: 1 });
+    expect(text).toContain("More blocks matched than the limit allowed");
+  });
+
+  it("reports an empty find_blocks result plainly", async () => {
+    const ops = makeStubOps();
+    expect(await callText(ops, "find_blocks", { tag: "Task" })).toBe(
+      "No blocks found matching the criteria."
+    );
+  });
+
+  it("confirms a rename with the new title and uuid", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "rename_page", { oldName: "Old", newName: "Meeting Notes" });
+    expect(ops.renamePage).toHaveBeenCalledWith("Old", "Meeting Notes");
+    expect(text).toContain(`Renamed page "Old" to "${PAGE.title}" (uuid ${PAGE.uuid})`);
+  });
+
+  it("reports an empty recycle bin", async () => {
+    const ops = makeStubOps();
+    expect(await callText(ops, "list_deleted_pages", {})).toBe("The recycle bin is empty.");
+  });
+
+  it("lists recycled pages with uuids and deletion dates", async () => {
+    const ops = makeStubOps();
+    ops.listDeletedPages.mockResolvedValue([
+      { name: "Gone", uuid: PAGE.uuid, deletedAt: "2026-07-01" },
+    ]);
+    const text = await callText(ops, "list_deleted_pages", {});
+    expect(text).toContain("1 page(s) in the recycle bin");
+    expect(text).toContain("**Gone** (deleted 2026-07-01)");
+    expect(text).toContain(PAGE.uuid);
+  });
+
+  it("confirms a restore", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "restore_page", { pageName: "Meeting Notes" });
+    expect(ops.restorePage).toHaveBeenCalledWith("Meeting Notes");
+    expect(text).toContain(`Restored page "${PAGE.title}"`);
+  });
+
   it("summarizes found vs missing in get_pages", async () => {
     const ops = makeStubOps();
     ops.getPages.mockResolvedValue({ found: 1, missing: 1, pages: [] });
