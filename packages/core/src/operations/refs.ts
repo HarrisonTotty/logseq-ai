@@ -1,0 +1,120 @@
+/**
+ * Page-reference handling for DB graphs.
+ *
+ * @remarks
+ * A DB graph stores `[[Page]]` references by uuid, not by title: the block's
+ * `:block/title` holds `[[6a678ba2-...]]` and a `:block/refs` edge points at the
+ * target page. Titles only exist in what a human types and in what gets rendered
+ * back out, so this module handles both directions - resolving titles to uuids
+ * before a write, and uuids back to titles when reading.
+ * @module
+ */
+
+import type { BlockNode } from "../types.js";
+
+/** Matches `[[anything]]`, capturing the inner text. */
+const PAGE_REF_PATTERN = /\[\[([^\][]+)\]\]/g;
+
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** Whether a string is a well-formed uuid. */
+export function isUuid(value: string): boolean {
+  return UUID_PATTERN.test(value);
+}
+
+/**
+ * Collects the distinct page titles referenced by a block tree.
+ *
+ * @param nodes - Tree to scan
+ * @returns One entry per distinct title, in first-seen order
+ *
+ * @remarks
+ * Refs that already hold a uuid are skipped - they are resolved by definition.
+ * Titles are deduplicated case-insensitively, since Logseq treats page titles
+ * that way; the first spelling encountered is the one returned.
+ */
+export function collectPageRefTitles(nodes: BlockNode[]): string[] {
+  const seen = new Map<string, string>();
+
+  const visit = (list: BlockNode[]): void => {
+    for (const node of list) {
+      for (const match of node.content.matchAll(PAGE_REF_PATTERN)) {
+        const trimmed = (match[1] ?? "").trim();
+        if (!trimmed || isUuid(trimmed)) continue;
+        const key = trimmed.toLowerCase();
+        if (!seen.has(key)) seen.set(key, trimmed);
+      }
+      visit(node.children ?? []);
+    }
+  };
+
+  visit(nodes);
+  return [...seen.values()];
+}
+
+/**
+ * Rewrites `[[Title]]` refs to `[[uuid]]` using a resolved title map.
+ *
+ * @param nodes - Tree to rewrite
+ * @param uuidsByTitle - Target uuids keyed by lowercased title
+ * @returns A new tree; the input is not modified
+ *
+ * @remarks
+ * A title with no entry in the map is left as written, so a partially resolved
+ * tree stays readable rather than losing the reference.
+ */
+export function rewritePageRefs(
+  nodes: BlockNode[],
+  uuidsByTitle: Map<string, string>
+): BlockNode[] {
+  return nodes.map((node) => {
+    const content = node.content.replace(PAGE_REF_PATTERN, (match, title: string) => {
+      const uuid = uuidsByTitle.get(title.trim().toLowerCase());
+      return uuid ? `[[${uuid}]]` : match;
+    });
+
+    return node.children
+      ? { content, children: rewritePageRefs(node.children, uuidsByTitle) }
+      : { content };
+  });
+}
+
+/**
+ * Whether any node still references a page by title rather than by uuid.
+ *
+ * @see {@link LogseqOperations.insertNodes} for why this decides the write path.
+ */
+export function hasUnresolvedPageRef(nodes: BlockNode[]): boolean {
+  return collectPageRefTitles(nodes).length > 0;
+}
+
+/**
+ * Collects the distinct uuids referenced by rendered block text.
+ */
+export function collectRefUuids(text: string): string[] {
+  const seen = new Set<string>();
+  for (const match of text.matchAll(PAGE_REF_PATTERN)) {
+    const trimmed = (match[1] ?? "").trim();
+    if (isUuid(trimmed)) seen.add(trimmed);
+  }
+  return [...seen];
+}
+
+/**
+ * Rewrites `[[uuid]]` refs back to `[[Title]]` for display.
+ *
+ * @param text - Rendered block text
+ * @param titlesByUuid - Page titles keyed by uuid
+ *
+ * @remarks
+ * A uuid with no known title is left alone. That happens when the reference
+ * points at something the lookup did not return - a deleted page, most often -
+ * and showing the raw uuid beats silently dropping the link.
+ */
+export function replaceRefUuids(text: string, titlesByUuid: Map<string, string>): string {
+  return text.replace(PAGE_REF_PATTERN, (match, inner: string) => {
+    const title = titlesByUuid.get(inner.trim());
+    return title ? `[[${title}]]` : match;
+  });
+}

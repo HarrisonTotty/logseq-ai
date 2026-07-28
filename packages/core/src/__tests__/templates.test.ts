@@ -93,7 +93,9 @@ describe("template operations", () => {
   let originalFetch: typeof global.fetch;
 
   beforeEach(() => {
-    ops = new LogseqOperations(new LogseqClient({ baseUrl: "http://localhost:12315" }));
+    ops = new LogseqOperations(
+      new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 })
+    );
     originalFetch = global.fetch;
   });
 

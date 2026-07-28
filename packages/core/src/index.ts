@@ -39,9 +39,11 @@ export {
   LogseqError,
   LogseqApiError,
   LogseqConnectionError,
+  LogseqIndeterminateWriteError,
   LogseqNotFoundError,
   LogseqValidationError,
   isLogseqError,
+  isIndeterminateWriteError,
   formatError,
 } from "./errors.js";
 

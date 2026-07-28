@@ -93,6 +93,18 @@ export interface LogseqClientConfig {
    * `doc/logseq-api-notes.md`.
    */
   timeoutMs?: number;
+  /**
+   * How many times to retry a transient failure (default: 2, i.e. 3 attempts).
+   *
+   * @remarks
+   * Only failures that are safe to repeat are retried - see the retry notes on
+   * `LogseqClient.call`. Set to 0 to disable retrying entirely.
+   */
+  maxRetries?: number;
+  /** Base delay for exponential backoff in milliseconds (default: 250). */
+  retryBaseDelayMs?: number;
+  /** Ceiling for a single backoff delay in milliseconds (default: 4000). */
+  retryMaxDelayMs?: number;
 }
 
 /**
@@ -141,6 +153,24 @@ export interface ApiErrorDetails {
   url?: string;
   /** Underlying error message */
   cause?: string;
+  /**
+   * How many attempts were made before giving up.
+   *
+   * @remarks
+   * Absent when the call succeeded first try or was never retried. A value
+   * above 1 means the failure survived the client's backoff budget.
+   */
+  attempts?: number;
+  /**
+   * The call may have taken effect despite reporting failure.
+   *
+   * @remarks
+   * Set when a mutation times out. Logseq has no way to cancel a handler that
+   * is already running, so a timed-out write can land seconds or minutes later.
+   * Callers must verify the graph before retrying; a blind retry is how one
+   * append becomes two blocks.
+   */
+  indeterminate?: boolean;
 }
 
 /**

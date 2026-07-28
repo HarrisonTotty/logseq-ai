@@ -36,9 +36,22 @@ import type {
   TaskStatus,
   TaskPriority,
 } from "../types.js";
-import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "../errors.js";
+import {
+  LogseqApiError,
+  LogseqError,
+  LogseqIndeterminateWriteError,
+  LogseqNotFoundError,
+  LogseqValidationError,
+} from "../errors.js";
 import { IdentResolver, TASK_CLASS_IDENT } from "../db-idents.js";
 import { escapeQueryString, assertUuid, truncate } from "./helpers.js";
+import {
+  collectPageRefTitles,
+  collectRefUuids,
+  hasUnresolvedPageRef,
+  replaceRefUuids,
+  rewritePageRefs,
+} from "./refs.js";
 
 /**
  * Where-clauses shared by page queries.
@@ -105,6 +118,22 @@ export class LogseqOperations {
   /** Cached result of the DB-graph check. */
   private isDbGraph: boolean | null = null;
 
+  /** Uuids of pages resolved from `[[Title]]` refs, keyed by lowercased title. */
+  private refPageCache = new Map<string, string>();
+
+  /**
+   * Whether batch inserts in this graph produce real `:block/refs` edges.
+   *
+   * @remarks
+   * Starts optimistic and is proven on the first batch write that carries
+   * references; see {@link verifyBatchRefs}. Once disproven, ref-bearing trees
+   * fall back to one editor call per block for the rest of the session.
+   */
+  private batchPreservesRefs = true;
+
+  /** Set once a batch write has been observed to produce `:block/refs`. */
+  private batchRefsVerified = false;
+
   constructor(client: LogseqClient) {
     this.client = client;
     this.idents = new IdentResolver((q) => this.query(q));
@@ -119,13 +148,58 @@ export class LogseqOperations {
     operation: string
   ): asserts result is ApiResponse<T> & { success: true } {
     if (!result.success) {
-      const details = result.errorDetails;
-      throw new LogseqApiError(
-        `${operation} failed: ${result.error}`,
-        details?.method ?? "unknown",
-        details?.statusCode
+      throw this.toError(result, operation);
+    }
+  }
+
+  /**
+   * Builds the error for a failed response, distinguishing writes whose outcome
+   * is unknown from ones that definitely did nothing.
+   *
+   * @param outcome - What a read-back found, when the caller performed one
+   * @internal
+   */
+  protected toError<T>(result: ApiResponse<T>, operation: string, outcome?: string): LogseqError {
+    const details = result.errorDetails;
+
+    if (details?.indeterminate) {
+      return new LogseqIndeterminateWriteError(
+        `${operation} may or may not have been applied: ${result.error}` +
+          (outcome ? ` ${outcome}` : ""),
+        details.method ?? "unknown",
+        outcome
       );
     }
+
+    return new LogseqApiError(
+      `${operation} failed: ${result.error}`,
+      details?.method ?? "unknown",
+      details?.statusCode
+    );
+  }
+
+  /**
+   * Builds the error for a failed write, reading the graph back first when the
+   * outcome is in doubt.
+   *
+   * @param readBack - Describes what actually landed; only called when needed
+   * @internal
+   */
+  protected async toVerifiedError<T>(
+    result: ApiResponse<T>,
+    operation: string,
+    readBack: () => Promise<string | undefined>
+  ): Promise<LogseqError> {
+    if (!result.errorDetails?.indeterminate) return this.toError(result, operation);
+
+    let outcome: string | undefined;
+    try {
+      outcome = await readBack();
+    } catch {
+      // The read-back is best-effort: if Logseq is still unreachable, report the
+      // original failure rather than replacing it with a second one.
+    }
+    return this.toError(result, operation, outcome);
   }
 
   /**
@@ -343,11 +417,59 @@ export class LogseqOperations {
    */
   async getPageContent(pageName: string): Promise<string | null> {
     const pageData = await this.getPage(pageName);
-    return pageData ? this.blocksToText(pageData.blocks) : null;
+    return pageData ? this.renderBlocks(pageData.blocks) : null;
+  }
+
+  /**
+   * Renders a block tree as an indented bullet list, with page references shown
+   * by title.
+   *
+   * @remarks
+   * Prefer this to {@link blocksToText}. A DB graph stores references as
+   * `[[uuid]]`, which is what the raw block text contains; rendering that
+   * verbatim gives output nobody can read or verify against the Logseq UI.
+   */
+  async renderBlocks(blocks: Block[]): Promise<string> {
+    return this.resolveRefTitles(this.blocksToText(blocks));
+  }
+
+  /**
+   * Rewrites `[[uuid]]` references in rendered text to `[[Page Title]]`.
+   *
+   * @remarks
+   * Resolves every uuid in one query. Falls back to the original text if the
+   * lookup fails - a readable page with raw uuids beats no page at all.
+   *
+   * @internal
+   */
+  protected async resolveRefTitles(text: string): Promise<string> {
+    const uuids = collectRefUuids(text);
+    if (uuids.length === 0) return text;
+
+    const literals = uuids.map((uuid) => `#uuid "${assertUuid(uuid)}"`).join(" ");
+
+    try {
+      const rows = await this.query(`
+        [:find ?uuid ?title
+         :where
+         [?e :block/uuid ?uuid]
+         [?e :block/title ?title]
+         [(contains? #{${literals}} ?uuid)]]
+      `);
+
+      const titles = new Map(rows.map((row) => [String(row[0]), String(row[1])]));
+      return replaceRefUuids(text, titles);
+    } catch {
+      return text;
+    }
   }
 
   /**
    * Renders a block tree as an indented bullet list.
+   *
+   * @remarks
+   * Leaves `[[uuid]]` references as stored. {@link renderBlocks} is the
+   * display-facing version.
    */
   blocksToText(blocks: Block[], indent = 0): string {
     const lines: string[] = [];
@@ -395,7 +517,7 @@ export class LogseqOperations {
           return {
             name,
             exists: true,
-            content: this.blocksToText(pageData.blocks),
+            content: await this.renderBlocks(pageData.blocks),
             properties: Object.keys(properties).length > 0 ? properties : undefined,
           };
         } catch {
@@ -487,7 +609,11 @@ export class LogseqOperations {
       createFirstBlock: false,
       redirect: false,
     });
-    this.throwOnError(result, `Create page "${options.pageName}"`);
+    if (!result.success) {
+      throw await this.toVerifiedError(result, `Create page "${options.pageName}"`, () =>
+        this.describePage(options.pageName)
+      );
+    }
 
     if (!result.data) {
       throw new LogseqApiError(
@@ -498,33 +624,117 @@ export class LogseqOperations {
 
     const page = result.data;
 
-    for (const tag of options.tags ?? []) {
-      const tagResult = await this.client.addBlockTag(page.uuid, tag);
-      this.throwOnError(tagResult, `Tag page "${options.pageName}" with "${tag}"`);
-    }
+    // From here on the page exists, so any failure has to say so - otherwise the
+    // caller retries the whole call and creates a second copy.
+    return this.fillPage(page, options);
+  }
 
-    if (options.properties && Object.keys(options.properties).length > 0) {
-      await this.applyProperties(page.uuid, options.properties);
-    }
-
+  /**
+   * Writes tags, properties and content into a page that already exists.
+   *
+   * @remarks
+   * Split out of {@link createPage} so every failure past the point of creation
+   * can name the page that is already there, along with how much of the content
+   * landed. Retrying the original call would duplicate the page; the caller
+   * needs to fix this one in place.
+   *
+   * @internal
+   */
+  private async fillPage(page: Page, options: CreatePageOptions): Promise<Page | CreatePageResult> {
     let blocksCreated = 0;
 
-    // Address the page by uuid from here on: a title can resolve to an older
-    // page of the same name sitting in the recycle bin.
-    if (options.content) {
-      const appended = await this.client.appendBlockInPage(page.uuid, options.content);
-      this.throwOnError(appended, `Add content to page "${options.pageName}"`);
-      blocksCreated++;
+    try {
+      for (const tag of options.tags ?? []) {
+        const tagResult = await this.client.addBlockTag(page.uuid, tag);
+        this.throwOnError(tagResult, `Tag page "${options.pageName}" with "${tag}"`);
+      }
+
+      if (options.properties && Object.keys(options.properties).length > 0) {
+        await this.applyProperties(page.uuid, options.properties);
+      }
+
+      // Address the page by uuid from here on: a title can resolve to an older
+      // page of the same name sitting in the recycle bin.
+      if (options.content) {
+        const content = await this.resolveContentRefs(options.content);
+        const appended = await this.client.appendBlockInPage(page.uuid, content);
+        this.throwOnError(appended, `Add content to page "${options.pageName}"`);
+        blocksCreated++;
+      }
+
+      if (!options.blocks || options.blocks.length === 0) {
+        return page;
+      }
+
+      const blocksResult = await this.createBlocks(page.uuid, options.blocks);
+      blocksCreated += blocksResult.created;
+
+      return { page, blocksCreated, rootBlocks: blocksResult.rootBlocks };
+    } catch (error) {
+      if (error instanceof Error) {
+        error.message +=
+          ` The page "${options.pageName}" was created (uuid ${page.uuid}) with ` +
+          `${blocksCreated} block(s) before this failed - add the rest to that ` +
+          `page rather than calling create again, which would duplicate it.`;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Resolves `[[Title]]` references in a single block's text to `[[uuid]]`.
+   *
+   * @see {@link resolvePageRefs} for why references are resolved before writing.
+   * @internal
+   */
+  protected async resolveContentRefs(content: string): Promise<string> {
+    const [resolved] = await this.resolvePageRefs([{ content }]);
+    return resolved?.content ?? content;
+  }
+
+  /**
+   * Counts blocks on a page whose text matches, for post-failure read-backs.
+   * @internal
+   */
+  private async describeBlockOnPage(pageName: string, content: string): Promise<string> {
+    const pageData = await this.client.getPageData(pageName);
+    if (!pageData.success || !pageData.data) {
+      return `Page "${pageName}" could not be read back, so whether the block landed is unknown.`;
     }
 
-    if (!options.blocks || options.blocks.length === 0) {
-      return page;
+    const matches = countBlocksWithText(pageData.data.blocks, content);
+    if (matches === 0) {
+      return `No block with this text is on "${pageName}", so the write did not land.`;
     }
+    return (
+      `${matches} block(s) with this exact text are already on "${pageName}", so the ` +
+      `write did land - do not repeat it.`
+    );
+  }
 
-    const blocksResult = await this.createBlocks(page.uuid, options.blocks);
-    blocksCreated += blocksResult.created;
+  /**
+   * Read-back message for a write whose destination cannot be re-read cheaply.
+   * @internal
+   */
+  private describeBlockUnknown(): Promise<string> {
+    return Promise.resolve(
+      "Check the parent block before retrying: the write may already be there."
+    );
+  }
 
-    return { page, blocksCreated, rootBlocks: blocksResult.rootBlocks };
+  /**
+   * Reports whether a page with this title exists, for post-failure read-backs.
+   * @internal
+   */
+  private async describePage(pageName: string): Promise<string> {
+    const existing = await this.client.getPage(pageName);
+    if (existing.success && existing.data) {
+      return (
+        `A page titled "${pageName}" now exists (uuid ${existing.data.uuid}), so the ` +
+        `write did land despite the error - use that page instead of creating it again.`
+      );
+    }
+    return `No page titled "${pageName}" exists, so the write did not land.`;
   }
 
   /**
@@ -702,7 +912,7 @@ export class LogseqOperations {
     return {
       page: {
         name: title,
-        content: this.blocksToText(pageData.blocks),
+        content: await this.renderBlocks(pageData.blocks),
         properties: await this.readPageProperties(pageData.page.uuid),
       },
       backlinks,
@@ -989,14 +1199,21 @@ export class LogseqOperations {
       );
     }
 
+    const content = await this.resolveContentRefs(options.content);
+
     const result = options.pageName
-      ? await this.client.appendBlockInPage(options.pageName, options.content)
-      : await this.client.insertBlock(options.parentBlockUuid!, options.content, {
+      ? await this.client.appendBlockInPage(options.pageName, content)
+      : await this.client.insertBlock(options.parentBlockUuid!, content, {
           sibling: false,
           ...(options.before !== undefined ? { before: options.before } : {}),
         });
 
-    this.throwOnError(result, "Create block");
+    if (!result.success) {
+      const pageName = options.pageName;
+      throw await this.toVerifiedError(result, "Create block", () =>
+        pageName ? this.describeBlockOnPage(pageName, content) : this.describeBlockUnknown()
+      );
+    }
 
     if (!result.data) {
       throw new LogseqApiError("Failed to create block: Logseq returned no block", "createBlock");
@@ -1046,7 +1263,8 @@ export class LogseqOperations {
    * @throws {LogseqApiError} If the block could not be created
    */
   async prependBlock(pageName: string, content: string): Promise<Block> {
-    const result = await this.client.prependBlockInPage(pageName, content);
+    const resolved = await this.resolveContentRefs(content);
+    const result = await this.client.prependBlockInPage(pageName, resolved);
     this.throwOnError(result, `Prepend block to "${pageName}"`);
 
     if (!result.data) {
@@ -1080,12 +1298,17 @@ export class LogseqOperations {
    * @returns Every created block, plus just the top-level ones
    *
    * @remarks
-   * Trees carrying `[[Page]]` references are written one block at a time.
-   * `insertBatchBlock` stores the reference markup as text without creating the
-   * page it points at, which leaves a dangling ref: the block renders as a link
-   * and has no `:block/refs`, so backlinks and queries never see it. The
-   * single-block editor calls resolve references properly, at the cost of one
-   * request per block.
+   * References are resolved to uuids first (see {@link resolvePageRefs}), which
+   * lets the whole tree go in as a single `insertBatchBlock` call - one request
+   * instead of one per block, and atomic, so a timeout cannot leave a half-built
+   * page behind.
+   *
+   * That is only safe once every reference points at a page that exists. Batch
+   * insert stores reference markup as text without creating the page behind it,
+   * so an unresolved `[[Title]]` would become a dangling link: rendered as a
+   * reference, but with no `:block/refs` edge, so backlinks and queries never
+   * see it. Anything still unresolved therefore falls back to one editor call
+   * per block, which does resolve references.
    *
    * @internal
    */
@@ -1096,16 +1319,20 @@ export class LogseqOperations {
   ): Promise<{ all: Block[]; roots: Block[] }> {
     if (nodes.length === 0) return { all: [], roots: [] };
 
-    if (!containsPageRef(nodes)) {
-      const result = await this.client.insertBatchBlock(anchorUuid, nodes, { sibling });
+    const resolved = await this.resolvePageRefs(nodes);
+
+    if (this.batchPreservesRefs && !hasUnresolvedPageRef(resolved)) {
+      const result = await this.client.insertBatchBlock(anchorUuid, resolved, { sibling });
       this.throwOnError(result, `Insert blocks under "${anchorUuid}"`);
 
       const all = result.data ?? [];
       // insertBatchBlock returns every created block flattened; the roots are
       // the ones whose text matches the requested root nodes, in order.
-      const roots = nodes
+      const roots = resolved
         .map((node) => all.find((b) => b.title === node.content || node.content.endsWith(b.title)))
         .filter((b): b is Block => b !== undefined);
+
+      await this.verifyBatchRefs(all);
       return { all, roots };
     }
 
@@ -1117,9 +1344,11 @@ export class LogseqOperations {
     let target = anchorUuid;
     let after = sibling;
 
-    for (const node of nodes) {
+    for (const node of resolved) {
       const result = await this.client.insertBlock(target, node.content, { sibling: after });
-      this.throwOnError(result, `Insert block under "${target}"`);
+      if (!result.success) {
+        throw this.partialWriteError(result, `Insert block under "${target}"`, all);
+      }
 
       const block = result.data;
       if (!block) {
@@ -1139,6 +1368,160 @@ export class LogseqOperations {
     }
 
     return { all, roots };
+  }
+
+  /**
+   * Replaces `[[Title]]` references with `[[uuid]]`, creating any target page
+   * that does not exist yet.
+   *
+   * @param nodes - Tree about to be written
+   * @returns The tree with resolvable references rewritten
+   *
+   * @remarks
+   * Letting Logseq auto-create reference targets is what produced duplicate
+   * pages: each write path minted its own page for the same title instead of
+   * resolving to the existing one. Resolving up front makes each title map to
+   * exactly one page, once per instance, and is what allows the batch write path
+   * in {@link insertNodes}.
+   *
+   * A title that cannot be resolved is left as written rather than failing the
+   * whole call - the sequential path still handles it correctly.
+   *
+   * @internal
+   */
+  protected async resolvePageRefs(nodes: BlockNode[]): Promise<BlockNode[]> {
+    const titles = collectPageRefTitles(nodes);
+    if (titles.length === 0) return nodes;
+
+    const uuidsByTitle = new Map<string, string>();
+    for (const title of titles) {
+      const uuid = await this.resolveOrCreatePage(title);
+      if (uuid) uuidsByTitle.set(title.toLowerCase(), uuid);
+    }
+
+    return rewritePageRefs(nodes, uuidsByTitle);
+  }
+
+  /**
+   * Finds the page with this title, creating it if it does not exist.
+   *
+   * @returns The page uuid, or null if it could neither be found nor created
+   *
+   * @remarks
+   * A failed creation is re-checked by title before giving up: `createPage` can
+   * time out on the client while Logseq goes on to create the page anyway, and
+   * treating that as a failure would mint a second page for the same title on
+   * the next attempt.
+   *
+   * @internal
+   */
+  protected async resolveOrCreatePage(title: string): Promise<string | null> {
+    const key = title.toLowerCase();
+    const cached = this.refPageCache.get(key);
+    if (cached) return cached;
+
+    const existing = await this.client.getPage(title);
+    if (existing.success && existing.data) {
+      this.refPageCache.set(key, existing.data.uuid);
+      return existing.data.uuid;
+    }
+
+    const created = await this.client.createPage(title, undefined, {
+      createFirstBlock: false,
+      redirect: false,
+    });
+    if (created.success && created.data) {
+      this.refPageCache.set(key, created.data.uuid);
+      return created.data.uuid;
+    }
+
+    const recheck = await this.client.getPage(title);
+    if (recheck.success && recheck.data) {
+      this.refPageCache.set(key, recheck.data.uuid);
+      return recheck.data.uuid;
+    }
+
+    return null;
+  }
+
+  /**
+   * Confirms a batch write actually produced `:block/refs` edges, repairing the
+   * blocks and disabling the batch path if it did not.
+   *
+   * @param created - Blocks Logseq reported creating
+   *
+   * @remarks
+   * Whether batch insert parses reference markup is a property of the Logseq
+   * build, not something worth assuming: a silent failure here costs backlinks
+   * and query hits, and nothing surfaces until someone notices a page looks
+   * unlinked. So the first ref-bearing batch write of each session is checked.
+   * If the edges are missing, the affected blocks are rewritten through the
+   * single-block editor - which does parse references - and every later write
+   * takes the sequential path.
+   *
+   * @internal
+   */
+  private async verifyBatchRefs(created: Block[]): Promise<void> {
+    if (!this.batchPreservesRefs || this.batchRefsVerified) return;
+
+    const withRefs = created.filter((block) => collectRefUuids(block.title ?? "").length > 0);
+    if (withRefs.length === 0) return;
+
+    let hasEdges: boolean;
+    try {
+      const literals = withRefs.map((block) => `#uuid "${assertUuid(block.uuid)}"`).join(" ");
+      const rows = await this.query(`
+        [:find ?uuid
+         :where
+         [?b :block/uuid ?uuid]
+         [?b :block/refs _]
+         [(contains? #{${literals}} ?uuid)]]
+      `);
+      hasEdges = rows.length > 0;
+    } catch {
+      // Unverifiable is not the same as broken; leave the batch path enabled
+      // rather than degrading every write on the strength of a failed query.
+      return;
+    }
+
+    if (hasEdges) {
+      this.batchRefsVerified = true;
+      return;
+    }
+
+    this.batchPreservesRefs = false;
+
+    // Rewriting the same text through the editor is what makes Logseq parse the
+    // references it skipped.
+    for (const block of withRefs) {
+      await this.client.updateBlock(block.uuid, block.title ?? "");
+    }
+  }
+
+  /**
+   * Builds the error for a write that failed partway through a tree, naming
+   * what already landed.
+   *
+   * @remarks
+   * Without this the caller sees a bare failure and has no way to tell a page
+   * that was never touched from one that is half-written, which is precisely
+   * when a retry does damage.
+   *
+   * @internal
+   */
+  private partialWriteError<T>(
+    result: ApiResponse<T>,
+    operation: string,
+    written: Block[]
+  ): LogseqError {
+    const error = this.toError(result, operation);
+    if (written.length > 0) {
+      error.message +=
+        ` ${written.length} block(s) were already written and are still there ` +
+        `(${written.map((b) => b.uuid).join(", ")}); repair the page in place ` +
+        `rather than writing the tree again.`;
+    }
+    return error;
   }
 
   /**
@@ -1306,17 +1689,22 @@ function countBlockNodes(nodes: BlockNode[]): number {
   return nodes.reduce((sum, node) => sum + 1 + countBlockNodes(node.children ?? []), 0);
 }
 
-/** Matches a `[[Page]]` reference. Deliberately not global — used with `test`. */
-const PAGE_REF = /\[\[[^\][]+\]\]/;
-
 /**
- * Whether any node in the tree carries a page reference.
+ * Counts blocks anywhere in a tree whose text matches exactly.
  *
- * @see {@link LogseqOperationsBase.insertNodes} for why this changes the write path.
+ * @remarks
+ * Used to tell a timed-out write that landed from one that did not. Exact
+ * matching is the point: a near-match is a different block, and reporting it as
+ * the same one would talk a caller out of a write it still needs to make.
+ *
  * @internal
  */
-function containsPageRef(nodes: BlockNode[]): boolean {
-  return nodes.some((node) => PAGE_REF.test(node.content) || containsPageRef(node.children ?? []));
+function countBlocksWithText(blocks: Block[], text: string): number {
+  return blocks.reduce(
+    (sum, block) =>
+      sum + (block.title === text ? 1 : 0) + countBlocksWithText(block.children ?? [], text),
+    0
+  );
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { LogseqClient, stripSearchHighlights } from "../logseq-client.js";
+import { LogseqClient, stripSearchHighlights, isReadOnlyMethod } from "../logseq-client.js";
 import {
   mockPage,
   mockBlock,
@@ -8,6 +8,8 @@ import {
   createErrorFetch,
   createHttpErrorFetch,
   createEmptyBodyFetch,
+  createFlakyFetch,
+  createTimeoutFetch,
 } from "./mocks.js";
 
 describe("LogseqClient", () => {
@@ -15,7 +17,8 @@ describe("LogseqClient", () => {
   let originalFetch: typeof global.fetch;
 
   beforeEach(() => {
-    client = new LogseqClient({ baseUrl: "http://localhost:12315" });
+    // Zero base delay keeps the retry path exercised without real backoff waits.
+    client = new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 });
     originalFetch = global.fetch;
   });
 
@@ -364,6 +367,217 @@ describe("LogseqClient", () => {
         "Bearer test-token"
       );
     });
+  });
+});
+
+describe("retry", () => {
+  let originalFetch: typeof global.fetch;
+
+  const makeClient = (maxRetries = 2) =>
+    new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0, maxRetries });
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("recovers from a transient connection failure", async () => {
+    const flaky = createFlakyFetch(2, "connection", new Map([["logseq.Editor.getPage", mockPage]]));
+    global.fetch = flaky as unknown as typeof fetch;
+
+    const result = await makeClient().getPage("Test Page");
+
+    expect(result.success).toBe(true);
+    expect(result.data?.title).toBe("Test Page");
+    expect(flaky.calls).toBe(3);
+  });
+
+  it("recovers from a transient empty body on a read", async () => {
+    const flaky = createFlakyFetch(1, "empty-body", new Map([["logseq.Editor.getPage", mockPage]]));
+    global.fetch = flaky as unknown as typeof fetch;
+
+    const result = await makeClient().getPage("Test Page");
+
+    expect(result.success).toBe(true);
+    expect(flaky.calls).toBe(2);
+  });
+
+  it("gives up after exhausting the retry budget and reports the attempt count", async () => {
+    const flaky = createFlakyFetch(Infinity, "connection");
+    global.fetch = flaky as unknown as typeof fetch;
+
+    const result = await makeClient().getPage("Test Page");
+
+    expect(result.success).toBe(false);
+    expect(flaky.calls).toBe(3);
+    expect(result.errorDetails?.attempts).toBe(3);
+  });
+
+  it("does not retry when maxRetries is 0", async () => {
+    const flaky = createFlakyFetch(Infinity, "connection");
+    global.fetch = flaky as unknown as typeof fetch;
+
+    const result = await makeClient(0).getPage("Test Page");
+
+    expect(result.success).toBe(false);
+    expect(flaky.calls).toBe(1);
+    expect(result.errorDetails?.attempts).toBeUndefined();
+  });
+
+  it("does not retry a handler error", async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 500, statusText: "Boom" }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const result = await makeClient().getPage("Test Page");
+
+    expect(result.success).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a mutation that never reached Logseq", async () => {
+    const flaky = createFlakyFetch(
+      1,
+      "connection",
+      new Map([["logseq.Editor.createPage", mockPage]])
+    );
+    global.fetch = flaky as unknown as typeof fetch;
+
+    const result = await makeClient().createPage("New Page");
+
+    expect(result.success).toBe(true);
+    expect(flaky.calls).toBe(2);
+  });
+
+  it("does not replay a mutation that may have already applied", async () => {
+    // An empty body means Logseq may have run the handler and lost the
+    // response - replaying it would risk a duplicate page.
+    const flaky = createFlakyFetch(
+      1,
+      "empty-body",
+      new Map([["logseq.Editor.createPage", mockPage]])
+    );
+    global.fetch = flaky as unknown as typeof fetch;
+
+    const result = await makeClient().createPage("New Page");
+
+    expect(result.success).toBe(false);
+    expect(result.errorDetails?.type).toBe("timeout");
+    expect(flaky.calls).toBe(1);
+  });
+
+  it("backs off between attempts", async () => {
+    const flaky = createFlakyFetch(2, "connection", new Map([["logseq.Editor.getPage", mockPage]]));
+    global.fetch = flaky as unknown as typeof fetch;
+    // Full jitter draws from [0, cap); pin it to the cap to assert the ceiling.
+    vi.spyOn(Math, "random").mockReturnValue(1);
+
+    const client = new LogseqClient({
+      baseUrl: "http://localhost:12315",
+      retryBaseDelayMs: 10,
+      retryMaxDelayMs: 15,
+    });
+
+    const start = Date.now();
+    const result = await client.getPage("Test Page");
+    const elapsed = Date.now() - start;
+
+    expect(result.success).toBe(true);
+    // 10ms then 20ms capped to 15ms, minus timer slack.
+    expect(elapsed).toBeGreaterThanOrEqual(20);
+  });
+});
+
+// Logseq has no request cancellation, so a write that times out on the client
+// may still commit. Everything downstream keys off these two signals.
+describe("timeouts", () => {
+  let originalFetch: typeof global.fetch;
+  const client = new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 });
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it("flags a timed-out mutation as indeterminate", async () => {
+    global.fetch = createEmptyBodyFetch() as typeof fetch;
+
+    const result = await client.createPage("Notes");
+
+    expect(result.errorDetails?.type).toBe("timeout");
+    expect(result.errorDetails?.indeterminate).toBe(true);
+    expect(result.error).toMatch(/may still be applied/);
+    expect(result.error).toMatch(/one write becomes two/);
+  });
+
+  it("leaves a timed-out read unflagged", async () => {
+    global.fetch = createEmptyBodyFetch() as typeof fetch;
+
+    const result = await client.getPage("Notes");
+
+    expect(result.errorDetails?.type).toBe("timeout");
+    expect(result.errorDetails?.indeterminate).toBeUndefined();
+    expect(result.error).not.toMatch(/may still be applied/);
+  });
+
+  // An empty 200 is the throttling signature; a connection held open for the
+  // full timeout is not. Giving both the same "raise the window" advice sends
+  // callers chasing window focus while Logseq is busy or wedged.
+  it("blames throttling only for an empty body", async () => {
+    global.fetch = createEmptyBodyFetch() as typeof fetch;
+    const empty = await client.getPage("Notes");
+
+    global.fetch = createTimeoutFetch() as typeof fetch;
+    const aborted = await client.getPage("Notes");
+
+    expect(empty.error).toMatch(/foreground/);
+    expect(aborted.error).not.toMatch(/foreground/);
+    expect(aborted.error).toMatch(/busy or wedged/);
+    expect(aborted.errorDetails?.type).toBe("timeout");
+  });
+
+  it("flags an aborted mutation as indeterminate too", async () => {
+    global.fetch = createTimeoutFetch() as typeof fetch;
+
+    const result = await client.appendBlockInPage("Notes", "text");
+
+    expect(result.errorDetails?.indeterminate).toBe(true);
+  });
+});
+
+describe("isReadOnlyMethod", () => {
+  it.each([
+    "logseq.Editor.getPage",
+    "logseq.Editor.getPageBlocksTree",
+    "logseq.Editor.listPages",
+    "logseq.Editor.checkCurrentIsDbGraph",
+    "logseq.App.getCurrentGraph",
+    "logseq.App.search",
+    "logseq.DB.datascriptQuery",
+  ])("treats %s as read-only", (method) => {
+    expect(isReadOnlyMethod(method)).toBe(true);
+  });
+
+  it.each([
+    "logseq.Editor.createPage",
+    "logseq.Editor.insertBlock",
+    "logseq.Editor.updateBlock",
+    "logseq.Editor.deletePage",
+    "logseq.Editor.upsertNodes",
+    "logseq.Editor.removeBlock",
+    "logseq.UI.showMsg",
+  ])("treats %s as a mutation", (method) => {
+    expect(isReadOnlyMethod(method)).toBe(false);
+  });
+
+  it("fails closed on an unrecognized method", () => {
+    expect(isReadOnlyMethod("logseq.Editor.somethingNew")).toBe(false);
   });
 });
 

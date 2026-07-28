@@ -265,6 +265,27 @@ Add to your MCP configuration:
 }
 ```
 
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `LOGSEQ_API_URL` | `http://localhost:12315` | Base URL of the Logseq HTTP API server |
+| `LOGSEQ_API_TOKEN` | _(none)_ | Authorization token |
+| `LOGSEQ_MAX_RETRIES` | `2` | Retries for transient failures; `0` disables them |
+
+The client retries transient failures with exponential backoff and jitter.
+Connection failures are retried for any call, since the request never reached
+Logseq. Timeouts — including the empty response Logseq returns when its window
+is backgrounded — are retried for reads only: a mutation may have been applied
+before the response was lost, so replaying it could duplicate a block or page.
+Logseq handler errors are never retried.
+
+A write that times out is reported as **uncertain**, not failed. Logseq cannot
+cancel a handler that is already running, so a timed-out write can commit
+seconds or minutes later — retrying it blindly is how one appended block becomes
+two. Where a cheap read-back exists, the error says what is actually there
+("a page titled X now exists…", "2 blocks with this exact text are already on
+Y…"). A tree write that fails partway names the blocks that already landed, so
+the fix is to repair the page rather than write it again.
+
 #### Available Tools
 
 **Page & Block Operations**
@@ -386,6 +407,22 @@ quietly; the MCP server rejects them with a message naming the fix instead:
 Fenced code blocks are exempt — inside them the markup is meant literally.
 Multi-line prose is fine; only list and heading *structure* has to be split
 across blocks.
+
+#### Page References
+
+Write references as `[[Page Title]]`. A DB graph stores them by uuid, so before
+writing, each title is resolved to a page — created once if it does not exist
+yet — and rewritten to `[[uuid]]`. Letting Logseq auto-create reference targets
+per insert is what produced duplicate pages for the same title.
+
+Resolving up front also lets a whole block tree go in as a single request, so a
+timeout cannot leave a half-built page behind. If a title cannot be resolved,
+that tree falls back to one insert per block, which resolves references itself
+at the cost of atomicity.
+
+Reads go the other way: `get_page` and friends render `[[uuid]]` back as
+`[[Page Title]]`, resolving every reference on the page in one query. A uuid
+whose page cannot be named is left as-is rather than dropped.
 
 ### logseq-lain
 

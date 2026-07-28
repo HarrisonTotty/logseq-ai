@@ -177,3 +177,50 @@ export function createEmptyBodyFetch() {
     return new Response("", { status: 200 });
   };
 }
+
+/**
+ * Creates a mock fetch that aborts the way `AbortSignal.timeout` does, standing
+ * in for a Logseq that holds the connection open without answering.
+ */
+export function createTimeoutFetch() {
+  return async (): Promise<Response> => {
+    const error = new Error("The operation was aborted due to timeout");
+    error.name = "TimeoutError";
+    throw error;
+  };
+}
+
+/** A mock fetch that records how many times it was called. */
+export interface CountingFetch {
+  (url: string, options?: RequestInit): Promise<Response>;
+  /** Number of attempts the client has made against this mock. */
+  calls: number;
+}
+
+/**
+ * Creates a mock fetch that fails `failures` times before serving `responses`.
+ *
+ * @param failures - How many leading attempts should fail
+ * @param mode - Failure to simulate: a dropped connection, or the empty body
+ * Logseq returns when its window is backgrounded
+ * @param responses - Responses keyed by API method, used once failures run out
+ */
+export function createFlakyFetch(
+  failures: number,
+  mode: "connection" | "empty-body",
+  responses: Map<string, unknown> = new Map()
+): CountingFetch {
+  const succeed = createMockFetch(responses);
+
+  const fetchMock = async (url: string, options?: RequestInit): Promise<Response> => {
+    fetchMock.calls += 1;
+    if (fetchMock.calls <= failures) {
+      if (mode === "connection") throw new TypeError("fetch failed");
+      return new Response("", { status: 200 });
+    }
+    return succeed(url, options);
+  };
+  fetchMock.calls = 0;
+
+  return fetchMock;
+}

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations } from "../operations/index.js";
+import { LogseqIndeterminateWriteError } from "../errors.js";
 import { mockPage, mockBlock, mockGraph, createErrorFetch } from "./mocks.js";
 
 /**
@@ -60,12 +61,57 @@ function pageData(page: Record<string, unknown>, blocks: Array<Record<string, un
   return { entity: page, blocks };
 }
 
+/** Answers with an empty 200 body, which is how a stalled Logseq replies. */
+function emptyBody(): Response {
+  return new Response("", { status: 200 });
+}
+
+/** Answers with a JSON body. */
+function json(value: unknown): Response {
+  return new Response(JSON.stringify(value ?? null), { status: 200 });
+}
+
+/** Answers the way Logseq reports a handler that threw. */
+function handlerError(message: string): Response {
+  return new Response(JSON.stringify({ error: message }), { status: 500 });
+}
+
+/**
+ * Routes each method to its own handler, so a single call can fail while the
+ * rest succeed. Anything unlisted answers null.
+ */
+function routeFetch(routes: Record<string, (args: unknown[]) => Response>) {
+  const calls: string[] = [];
+
+  const fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
+    const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
+    calls.push(body.method);
+    const route = routes[body.method];
+    return route ? route(body.args) : json(null);
+  };
+
+  return { fetchImpl, calls };
+}
+
+/**
+ * Uuids for reference tests. They have to be well-formed: the write path only
+ * treats a reference as resolved once it holds a real uuid, and the ref
+ * verification query inlines them as `#uuid` literals.
+ */
+const PAGE_UUID = "6a678ba2-0000-4000-8000-000000000001";
+const MATROID_UUID = "6a678ba2-0000-4000-8000-000000000002";
+const ANCHOR_UUID = "6a678e27-0000-4000-8000-000000000010";
+const BATCHED_UUID = "6a678e27-0000-4000-8000-000000000011";
+const INSERTED_UUID = "6a678e27-0000-4000-8000-000000000012";
+
 describe("LogseqOperations", () => {
   let ops: LogseqOperations;
   let originalFetch: typeof global.fetch;
 
   beforeEach(() => {
-    ops = new LogseqOperations(new LogseqClient({ baseUrl: "http://localhost:12315" }));
+    ops = new LogseqOperations(
+      new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 })
+    );
     originalFetch = global.fetch;
   });
 
@@ -144,6 +190,50 @@ describe("LogseqOperations", () => {
       global.fetch = fetchImpl as typeof fetch;
 
       expect(await ops.getPageContent("Nope")).toBeNull();
+    });
+
+    // A DB graph stores references as [[uuid]]. Rendering that verbatim gives
+    // output nobody can check against the Logseq UI.
+    it("renders page references by title", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u", title: "Test Page" }, [
+          { id: 1, uuid: "a", title: `See [[${MATROID_UUID}]] and [[${PAGE_UUID}]]` },
+        ]),
+        "logseq.DB.datascriptQuery": [
+          [MATROID_UUID, "Matroid"],
+          [PAGE_UUID, "Page"],
+        ],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.getPageContent("Test Page")).toBe("- See [[Matroid]] and [[Page]]");
+      // Both uuids resolve in a single query, not one lookup each.
+      expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(1);
+    });
+
+    it("leaves a reference alone when its target cannot be named", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u", title: "Test Page" }, [
+          { id: 1, uuid: "a", title: `Gone: [[${MATROID_UUID}]]` },
+        ]),
+        "logseq.DB.datascriptQuery": [],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      // Showing the raw uuid beats silently dropping the link.
+      expect(await ops.getPageContent("Test Page")).toBe(`- Gone: [[${MATROID_UUID}]]`);
+    });
+
+    it("skips the lookup when there is nothing to resolve", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u", title: "Test Page" }, [
+          { id: 1, uuid: "a", title: "Plain text" },
+        ]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.getPageContent("Test Page");
+      expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(0);
     });
   });
 
@@ -460,55 +550,159 @@ describe("LogseqOperations", () => {
       });
     });
 
-    // insertBatchBlock writes [[Page]] as text without creating the target
-    // entity, so the block ends up with no :block/refs and the link is dead.
-    // Content carrying a reference has to go through the single-block path.
+    // A DB graph stores references by uuid. Resolving `[[Title]]` before the
+    // write is what stops each write path from minting its own page for the
+    // same title, and it is what makes the atomic batch path safe to use.
     describe("page references", () => {
-      const refStubs = {
-        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "p", title: "Page" }),
-        "logseq.Editor.appendBlockInPage": { id: 1, uuid: "anchor", title: "First" },
-        "logseq.Editor.insertBlock": { id: 9, uuid: "inserted", title: "Ref" },
-        "logseq.Editor.insertBatchBlock": [{ id: 2, uuid: "s2", title: "Second" }],
-      };
+      const PAGE = { id: 1, uuid: PAGE_UUID, name: "page", title: "Page" };
+      const MATROID = { id: 2, uuid: MATROID_UUID, name: "matroid", title: "Matroid" };
+
+      /** Stubs where `[[Matroid]]` resolves to a page that already exists. */
+      const resolvable = (extra: Record<string, unknown> = {}) =>
+        stubFetch({
+          "logseq.Editor.getPage": (args: unknown[]) => (args[0] === "Matroid" ? MATROID : PAGE),
+          "logseq.Editor.getPageBlocksTree": [],
+          "logseq.Editor.appendBlockInPage": { id: 5, uuid: ANCHOR_UUID, title: "First" },
+          "logseq.Editor.insertBatchBlock": [
+            { id: 6, uuid: BATCHED_UUID, title: `See [[${MATROID_UUID}]]` },
+          ],
+          "logseq.Editor.insertBlock": { id: 7, uuid: INSERTED_UUID, title: "Ref" },
+          // verifyBatchRefs asks whether the new blocks gained :block/refs.
+          "logseq.DB.datascriptQuery": [[BATCHED_UUID]],
+          ...extra,
+        });
+
+      /** Stubs where the reference target can be neither found nor created. */
+      const unresolvable = () =>
+        stubFetch({
+          "logseq.Editor.getPage": (args: unknown[]) => (args[0] === "Matroid" ? null : PAGE),
+          "logseq.Editor.getPageBlocksTree": [],
+          "logseq.Editor.createPage": null,
+          "logseq.Editor.appendBlockInPage": { id: 5, uuid: ANCHOR_UUID, title: "First" },
+          "logseq.Editor.insertBlock": { id: 7, uuid: INSERTED_UUID, title: "Ref" },
+          "logseq.Editor.insertBatchBlock": [{ id: 6, uuid: BATCHED_UUID, title: "Second" }],
+        });
 
       const methodsUsed = (calls: Array<{ method: string }>) => calls.map((c) => c.method);
 
-      it("avoids insertBatchBlock when a sibling carries a reference", async () => {
-        const { fetchImpl, calls } = stubFetch(refStubs);
+      it("rewrites a title reference to the target's uuid", async () => {
+        const { fetchImpl, calls } = resolvable();
         global.fetch = fetchImpl as typeof fetch;
 
         await ops.createBlocks("Page", [{ content: "First" }, { content: "See [[Matroid]]" }]);
 
+        const batch = calls.find((c) => c.method === "logseq.Editor.insertBatchBlock");
+        expect(JSON.stringify(batch?.args[1])).toContain(`[[${MATROID_UUID}]]`);
+        expect(JSON.stringify(batch?.args[1])).not.toContain("[[Matroid]]");
+      });
+
+      it("writes a reference-carrying tree in one batch call", async () => {
+        const { fetchImpl, calls } = resolvable();
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [
+          { content: "First" },
+          { content: "See [[Matroid]]", children: [{ content: "Also [[Matroid]]" }] },
+        ]);
+
+        // One request for the whole subtree: a timeout cannot leave it half built.
+        expect(
+          methodsUsed(calls).filter((m) => m === "logseq.Editor.insertBatchBlock")
+        ).toHaveLength(1);
+        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBlock");
+      });
+
+      it("creates a missing target once and reuses it across calls", async () => {
+        let exists = false;
+        const { fetchImpl, calls } = stubFetch({
+          "logseq.Editor.getPage": (args: unknown[]) =>
+            args[0] === "Matroid" ? (exists ? MATROID : null) : PAGE,
+          "logseq.Editor.getPageBlocksTree": [],
+          "logseq.Editor.createPage": () => {
+            exists = true;
+            return MATROID;
+          },
+          "logseq.Editor.appendBlockInPage": { id: 5, uuid: ANCHOR_UUID, title: "First" },
+          "logseq.Editor.insertBatchBlock": [
+            { id: 6, uuid: BATCHED_UUID, title: `See [[${MATROID_UUID}]]` },
+          ],
+          "logseq.DB.datascriptQuery": [[BATCHED_UUID]],
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const tree = [
+          { content: "First" },
+          { content: "See [[Matroid]]" },
+          { content: "Also [[Matroid]]" },
+        ];
+        await ops.createBlocks("Page", tree);
+        await ops.createBlocks("Page", tree);
+
+        // Two writes, four references, one page. Letting Logseq auto-create the
+        // target per insert is what produced duplicate pages.
+        expect(calls.filter((c) => c.method === "logseq.Editor.createPage")).toHaveLength(1);
+      });
+
+      it("falls back to one insert per block when a target cannot be resolved", async () => {
+        const { fetchImpl, calls } = unresolvable();
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [{ content: "First" }, { content: "See [[Matroid]]" }]);
+
+        // An unresolved [[Title]] in a batch write becomes a dangling link, so
+        // the slower editor path takes over.
         expect(methodsUsed(calls)).toContain("logseq.Editor.insertBlock");
         expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
       });
 
-      it("avoids insertBatchBlock when a nested child carries a reference", async () => {
-        const { fetchImpl, calls } = stubFetch(refStubs);
-        global.fetch = fetchImpl as typeof fetch;
-
-        await ops.createBlocks("Page", [
-          {
-            content: "First",
-            children: [{ content: "Plain", children: [{ content: "Deep [[Matroid]]" }] }],
-          },
-        ]);
-
-        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
-      });
-
       it("still batches when nothing references a page", async () => {
-        const { fetchImpl, calls } = stubFetch(refStubs);
+        const { fetchImpl, calls } = resolvable({
+          "logseq.Editor.insertBatchBlock": [{ id: 6, uuid: BATCHED_UUID, title: "Second" }],
+        });
         global.fetch = fetchImpl as typeof fetch;
 
         await ops.createBlocks("Page", [{ content: "First" }, { content: "Second" }]);
 
         expect(methodsUsed(calls)).toContain("logseq.Editor.insertBatchBlock");
         expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBlock");
+        // Nothing to resolve means no page lookups beyond the destination.
+        expect(calls.filter((c) => c.method === "logseq.Editor.createPage")).toHaveLength(0);
+      });
+
+      it("repairs the blocks and stops batching when refs do not materialize", async () => {
+        const { fetchImpl, calls } = resolvable({ "logseq.DB.datascriptQuery": [] });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const tree = [{ content: "First" }, { content: "See [[Matroid]]" }];
+        await ops.createBlocks("Page", tree);
+
+        // The batch left the reference inert, so the block is rewritten through
+        // the editor, which does parse references.
+        const repairs = calls.filter((c) => c.method === "logseq.Editor.updateBlock");
+        expect(repairs).toHaveLength(1);
+        expect(repairs[0]?.args[0]).toBe(BATCHED_UUID);
+
+        await ops.createBlocks("Page", tree);
+
+        // ...and this graph does not get another chance to drop one.
+        expect(calls.filter((c) => c.method === "logseq.Editor.insertBatchBlock")).toHaveLength(1);
+        expect(methodsUsed(calls)).toContain("logseq.Editor.insertBlock");
+      });
+
+      it("checks the batch path once rather than on every write", async () => {
+        const { fetchImpl, calls } = resolvable();
+        global.fetch = fetchImpl as typeof fetch;
+
+        const tree = [{ content: "First" }, { content: "See [[Matroid]]" }];
+        await ops.createBlocks("Page", tree);
+        await ops.createBlocks("Page", tree);
+
+        // One confirmation is enough; paying for it per write is not.
+        expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(1);
       });
 
       it("keeps document order by chaining each sibling after the last", async () => {
-        const { fetchImpl, calls } = stubFetch(refStubs);
+        const { fetchImpl, calls } = unresolvable();
         global.fetch = fetchImpl as typeof fetch;
 
         await ops.createBlocks("Page", [
@@ -518,12 +712,12 @@ describe("LogseqOperations", () => {
         ]);
 
         const inserts = calls.filter((c) => c.method === "logseq.Editor.insertBlock");
-        expect(inserts.map((c) => c.args[0])).toEqual(["anchor", "inserted"]);
+        expect(inserts.map((c) => c.args[0])).toEqual([ANCHOR_UUID, INSERTED_UUID]);
         expect(inserts.every((c) => (c.args[2] as { sibling: boolean }).sibling)).toBe(true);
       });
 
       it("nests children under their parent rather than after it", async () => {
-        const { fetchImpl, calls } = stubFetch(refStubs);
+        const { fetchImpl, calls } = unresolvable();
         global.fetch = fetchImpl as typeof fetch;
 
         await ops.createBlocks("Page", [
@@ -532,7 +726,7 @@ describe("LogseqOperations", () => {
 
         const inserts = calls.filter((c) => c.method === "logseq.Editor.insertBlock");
         expect(inserts).toHaveLength(1);
-        expect(inserts[0]?.args[0]).toBe("anchor");
+        expect(inserts[0]?.args[0]).toBe(ANCHOR_UUID);
         expect((inserts[0]?.args[2] as { sibling: boolean }).sibling).toBe(false);
       });
     });
@@ -845,6 +1039,126 @@ describe("LogseqOperations", () => {
       global.fetch = fetchImpl as typeof fetch;
 
       expect(await ops.getPageWithContext("Nope")).toBeNull();
+    });
+  });
+
+  // Logseq cannot cancel a handler that is already running, so a timed-out
+  // write may still land - minutes later, in the worst case. These errors exist
+  // to stop a caller from "retrying a failure" into a duplicate.
+  describe("writes whose outcome is unknown", () => {
+    const NOTES = { id: 1, uuid: PAGE_UUID, name: "notes", title: "Notes" };
+
+    it("reports that a timed-out page create actually landed", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.Editor.createPage": () => emptyBody(),
+        "logseq.Editor.getPage": () => json(NOTES),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops.createPage("Notes").catch((e: unknown) => e)) as Error;
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect(error.message).toMatch(/may or may not have been applied/);
+      expect(error.message).toContain(PAGE_UUID);
+      expect(error.message).toMatch(/instead of creating it again/);
+    });
+
+    it("reports that a timed-out page create did not land", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.Editor.createPage": () => emptyBody(),
+        "logseq.Editor.getPage": () => json(null),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops.createPage("Notes").catch((e: unknown) => e)) as Error;
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect(error.message).toMatch(/did not land/);
+    });
+
+    it("counts the blocks a timed-out append left behind", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.appendBlockInPage": () => emptyBody(),
+        "logseq.Editor.getPage": () => json(NOTES),
+        "logseq.Editor.getPageBlocksTree": () =>
+          json([{ id: 2, uuid: BATCHED_UUID, title: "Type — Theorem" }]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops
+        .createBlock({ pageName: "Notes", content: "Type — Theorem" })
+        .catch((e: unknown) => e)) as Error;
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect(error.message).toMatch(/1 block\(s\) with this exact text/);
+      expect(error.message).toMatch(/do not repeat it/);
+    });
+
+    it("does not claim an append landed when the text is absent", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.appendBlockInPage": () => emptyBody(),
+        "logseq.Editor.getPage": () => json(NOTES),
+        "logseq.Editor.getPageBlocksTree": () => json([]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops
+        .createBlock({ pageName: "Notes", content: "Type — Theorem" })
+        .catch((e: unknown) => e)) as Error;
+
+      expect(error.message).toMatch(/did not land/);
+    });
+
+    it("names the page and block count when content fails after creation", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.Editor.createPage": () => json(NOTES),
+        "logseq.Editor.appendBlockInPage": () => handlerError("boom"),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops
+        .createPage({ pageName: "Notes", content: "Intro" })
+        .catch((e: unknown) => e)) as Error;
+
+      expect(error.message).toContain(PAGE_UUID);
+      expect(error.message).toMatch(/0 block\(s\) before this failed/);
+      expect(error.message).toMatch(/rather than calling create again/);
+    });
+
+    it("names the blocks a half-written tree left on the page", async () => {
+      let inserts = 0;
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        // The reference cannot be resolved, so the tree goes in block by block -
+        // which is exactly when a failure can land mid-tree.
+        "logseq.Editor.getPage": (args) =>
+          json(args[0] === "Matroid" ? null : { id: 1, uuid: PAGE_UUID, title: "Page" }),
+        "logseq.Editor.getPageBlocksTree": () => json([]),
+        "logseq.Editor.createPage": () => json(null),
+        "logseq.Editor.appendBlockInPage": () => json({ id: 5, uuid: ANCHOR_UUID, title: "First" }),
+        "logseq.Editor.insertBlock": () => {
+          inserts += 1;
+          return inserts === 1
+            ? json({ id: 7, uuid: INSERTED_UUID, title: "A" })
+            : handlerError("boom");
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops
+        .createBlocks("Page", [
+          { content: "First" },
+          { content: "A [[Matroid]]" },
+          { content: "B [[Matroid]]" },
+        ])
+        .catch((e: unknown) => e)) as Error;
+
+      expect(error.message).toMatch(/1 block\(s\) were already written/);
+      expect(error.message).toContain(INSERTED_UUID);
+      expect(error.message).toMatch(/repair the page in place/);
     });
   });
 });

@@ -162,7 +162,9 @@ describe("task operations", () => {
 
   beforeEach(() => {
     originalFetch = global.fetch;
-    ops = new LogseqOperations(new LogseqClient({ baseUrl: "http://localhost:12315" }));
+    ops = new LogseqOperations(
+      new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 })
+    );
   });
 
   afterEach(() => {

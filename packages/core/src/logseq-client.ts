@@ -29,6 +29,80 @@ function asError<T>(result: { error?: string; errorDetails?: ApiErrorDetails }):
 /** Logseq wraps search hits in these markers to show where the match landed. */
 const SEARCH_HIGHLIGHT_PATTERN = /\$pfts_2lqh>\$(.*?)\$<pfts_2lqh\$/g;
 
+/** Verb prefixes that mark a `logseq.*` method as read-only. */
+const READ_ONLY_PREFIX = /^(get|list|check)/;
+
+/** Read-only methods whose names do not start with a {@link READ_ONLY_PREFIX} verb. */
+const READ_ONLY_NAMES = new Set(["search", "datascriptQuery"]);
+
+/**
+ * Reports whether a `logseq.*` method only reads from the graph.
+ *
+ * @remarks
+ * This drives retry safety, so it fails closed: anything unrecognized is
+ * treated as a mutation. A new `getFoo` read is covered automatically, while a
+ * new mutation only ever qualifies for retries that are safe regardless.
+ *
+ * @internal
+ */
+export function isReadOnlyMethod(method: string): boolean {
+  const name = method.slice(method.lastIndexOf(".") + 1);
+  return READ_ONLY_NAMES.has(name) || READ_ONLY_PREFIX.test(name);
+}
+
+/**
+ * Reports whether a failed attempt is safe to repeat.
+ *
+ * @remarks
+ * A `connection` failure means the request never reached Logseq, so replaying
+ * it cannot double-apply anything. A `timeout` is different: Logseq may have
+ * run the handler and lost the response on the way back, so repeating a
+ * mutation could create a second block or page. Those are retried for reads
+ * only. `api` failures are handler errors that would just fail again.
+ *
+ * @internal
+ */
+function isRetryable(details: ApiErrorDetails | undefined, method: string): boolean {
+  if (details?.type === "connection") return true;
+  if (details?.type === "timeout") return isReadOnlyMethod(method);
+  return false;
+}
+
+/**
+ * Warning appended to a timeout message when the call was a mutation.
+ *
+ * @remarks
+ * Logseq cannot cancel a handler that is already running, so a write that times
+ * out client-side may still land - in practice minutes later. Saying so in the
+ * error itself is what stops a caller from "retrying a failed write" into a
+ * duplicate.
+ *
+ * @internal
+ */
+function mutationCaveat(method: string): string {
+  if (isReadOnlyMethod(method)) return "";
+  return (
+    ` Because this is a write, it may still be applied after this error - ` +
+    `Logseq cannot cancel a handler already in flight. Verify the graph before ` +
+    `retrying; a blind retry is how one write becomes two.`
+  );
+}
+
+/**
+ * Error details for a timed-out call, flagged indeterminate for mutations.
+ * @internal
+ */
+function timeoutDetails(method: string, url: string): ApiErrorDetails {
+  const details: ApiErrorDetails = { type: "timeout", method, url };
+  if (!isReadOnlyMethod(method)) details.indeterminate = true;
+  return details;
+}
+
+/** Resolves after `ms` milliseconds. @internal */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Strips Logseq's search highlight markers from a string.
  *
@@ -172,26 +246,82 @@ export class LogseqClient {
   private baseUrl: string;
   private token?: string;
   private timeoutMs: number;
+  private maxRetries: number;
+  private retryBaseDelayMs: number;
+  private retryMaxDelayMs: number;
 
   /**
    * @param config - Configuration options
    * @param config.baseUrl - API base URL (default: "http://localhost:12315")
    * @param config.token - Authorization token
    * @param config.timeoutMs - Per-request timeout (default: 30000)
+   * @param config.maxRetries - Retries for transient failures (default: 2)
+   * @param config.retryBaseDelayMs - Backoff base delay (default: 250)
+   * @param config.retryMaxDelayMs - Backoff delay ceiling (default: 4000)
    */
   constructor(config: LogseqClientConfig = {}) {
     this.baseUrl = config.baseUrl ?? "http://localhost:12315";
     this.timeoutMs = config.timeoutMs ?? 30_000;
+    this.maxRetries = Math.max(0, config.maxRetries ?? 2);
+    this.retryBaseDelayMs = config.retryBaseDelayMs ?? 250;
+    this.retryMaxDelayMs = config.retryMaxDelayMs ?? 4_000;
     if (config.token !== undefined) {
       this.token = config.token;
     }
   }
 
   /**
-   * Invokes a Logseq API method.
+   * Invokes a Logseq API method, retrying transient failures.
    *
    * @param method - Method name, e.g. `"logseq.Editor.getPage"`
    * @param args - Positional arguments for the method
+   *
+   * @remarks
+   * Connection failures are retried for any method, since the request never
+   * reached Logseq. Timeouts - including the empty-body case below - are
+   * retried for read-only methods only: Logseq may have applied a mutation and
+   * lost the response, so replaying one risks a duplicate block or page.
+   * Handler errors (`api`) are never retried.
+   *
+   * Backoff is exponential with full jitter, capped at `retryMaxDelayMs`. Note
+   * that a genuine timeout costs `timeoutMs` per attempt, so a read that times
+   * out repeatedly can take roughly `(maxRetries + 1) * timeoutMs` to fail.
+   *
+   * When a call does fail, `errorDetails.attempts` records how many attempts it
+   * survived.
+   */
+  async call<T>(method: string, args: unknown[] = []): Promise<ApiResponse<T>> {
+    for (let attempt = 1; ; attempt++) {
+      const result = await this.attempt<T>(method, args);
+      if (result.success) return result;
+
+      const canRetry = attempt <= this.maxRetries && isRetryable(result.errorDetails, method);
+      if (!canRetry) {
+        if (attempt > 1 && result.errorDetails) result.errorDetails.attempts = attempt;
+        return result;
+      }
+
+      await sleep(this.backoffDelay(attempt));
+    }
+  }
+
+  /**
+   * Computes the backoff delay before retry number `attempt` (1-based).
+   *
+   * @remarks
+   * Full jitter - a uniform draw from `[0, cap]` rather than the cap itself -
+   * keeps concurrent callers from retrying in lockstep after a shared stall,
+   * which is the common case when several agents hit a backgrounded window.
+   *
+   * @internal
+   */
+  private backoffDelay(attempt: number): number {
+    const cap = Math.min(this.retryBaseDelayMs * 2 ** (attempt - 1), this.retryMaxDelayMs);
+    return Math.random() * cap;
+  }
+
+  /**
+   * Performs a single HTTP attempt against the API.
    *
    * @remarks
    * An empty response body means Logseq accepted the request but never
@@ -199,8 +329,10 @@ export class LogseqClient {
    * and Chromium throttles the timers its internal request queue depends on.
    * That case is reported as a timeout with an actionable message rather than
    * as a generic parse failure.
+   *
+   * @internal
    */
-  async call<T>(method: string, args: unknown[] = []): Promise<ApiResponse<T>> {
+  private async attempt<T>(method: string, args: unknown[]): Promise<ApiResponse<T>> {
     const url = `${this.baseUrl}/api`;
 
     try {
@@ -248,11 +380,12 @@ export class LogseqClient {
         return {
           success: false,
           error:
-            `Logseq accepted "${method}" but returned no response. ` +
-            `This usually means the Logseq window is minimized or on another ` +
-            `desktop, which throttles its internal request queue. ` +
-            `Bring the Logseq window to the foreground and retry.`,
-          errorDetails: { type: "timeout", method, url },
+            `Logseq accepted "${method}" but returned an empty response. ` +
+            `This is the signature of a minimized or off-screen Logseq window, ` +
+            `whose internal request queue Chromium throttles. ` +
+            `Bring the Logseq window to the foreground and retry.` +
+            mutationCaveat(method),
+          errorDetails: timeoutDetails(method, url),
         };
       }
 
@@ -263,9 +396,10 @@ export class LogseqClient {
           success: false,
           error:
             `Request to Logseq timed out after ${this.timeoutMs}ms ("${method}"). ` +
-            `If the Logseq window is minimized or on another desktop, bring it ` +
-            `to the foreground and retry.`,
-          errorDetails: { type: "timeout", method, url },
+            `Logseq held the connection open without answering, so it is busy or ` +
+            `wedged rather than merely throttled.` +
+            mutationCaveat(method),
+          errorDetails: timeoutDetails(method, url),
         };
       }
 

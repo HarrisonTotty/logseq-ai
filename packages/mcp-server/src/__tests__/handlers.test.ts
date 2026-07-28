@@ -7,7 +7,12 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "@logseq-ai/core";
+import {
+  LogseqApiError,
+  LogseqIndeterminateWriteError,
+  LogseqNotFoundError,
+  LogseqValidationError,
+} from "@logseq-ai/core";
 import { handleToolCall } from "../handlers/index.js";
 import { makeStubOps, PAGE, BLOCK, TASK } from "./stub-ops.js";
 import type { StubOps } from "./stub-ops.js";
@@ -573,6 +578,25 @@ describe("Error handling", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("boom");
     expect(result.content[0]?.text).toContain("logseq.Editor.getPage");
+  });
+
+  // "Error:" invites a retry, and retrying a write that quietly landed is what
+  // duplicates a block. A write of unknown outcome has to read differently.
+  it("labels a write of unknown outcome as uncertain, not failed", async () => {
+    const ops = makeStubOps();
+    ops.createPage.mockRejectedValue(
+      new LogseqIndeterminateWriteError(
+        'Create page "X" may or may not have been applied: timed out',
+        "logseq.Editor.createPage",
+        'A page titled "X" now exists'
+      )
+    );
+    const result = await handleToolCall(ops, "create_page", { pageName: "X" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toMatch(/^Uncertain:/);
+    expect(result.content[0]?.text).toContain("may or may not have been applied");
+    expect(result.content[0]?.text).toContain("now exists");
   });
 
   it("surfaces a not-found error from core", async () => {

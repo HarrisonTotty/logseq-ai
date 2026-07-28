@@ -4,7 +4,7 @@
  */
 
 import type { LogseqOperations } from "@logseq-ai/core";
-import { isLogseqError, formatError } from "@logseq-ai/core";
+import { isLogseqError, isIndeterminateWriteError, formatError } from "@logseq-ai/core";
 import type { ToolResult } from "../types.js";
 import { isValidationError, formatValidationError } from "../validation/index.js";
 import { handlePageTools } from "./page-handlers.js";
@@ -54,6 +54,17 @@ export async function handleToolCall(
       : error instanceof Error
         ? error.message
         : String(error);
+
+    // A write whose outcome is unknown must not read as a plain failure: the
+    // obvious response to "Error:" is to try again, and trying again is what
+    // duplicates a block that quietly landed after the timeout.
+    if (isIndeterminateWriteError(error)) {
+      return {
+        content: [{ type: "text", text: `Uncertain: ${message}` }],
+        isError: true,
+      };
+    }
+
     return {
       content: [{ type: "text", text: `Error: ${message}` }],
       isError: true,

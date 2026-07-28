@@ -83,7 +83,7 @@ export async function getJournalByDate(
   return {
     page: { ...pageData.page, journalDay, journal: true },
     date: isoDate,
-    content: ops.blocksToText(pageData.blocks),
+    content: await ops.renderBlocks(pageData.blocks),
   };
 }
 
@@ -145,7 +145,7 @@ export async function getRecentJournals(
       const pageData = await ops.getPage(uuid);
       if (pageData) {
         page = { ...pageData.page, journalDay, journal: true };
-        content = ops.blocksToText(pageData.blocks);
+        content = await ops.renderBlocks(pageData.blocks);
       }
     }
 
