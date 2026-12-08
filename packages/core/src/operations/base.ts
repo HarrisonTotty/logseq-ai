@@ -52,7 +52,7 @@ import { escapeQueryString, assertUuid, isUuid, truncate, epochMsToIso } from ".
 import {
   collectPageRefTitles,
   collectRefUuids,
-  hasUnresolvedPageRef,
+  hasRefMarkup,
   replaceRefUuids,
   rewritePageRefs,
 } from "./refs.js";
@@ -124,19 +124,6 @@ export class LogseqOperations {
 
   /** Uuids of pages resolved from `[[Title]]` refs, keyed by lowercased title. */
   private refPageCache = new Map<string, string>();
-
-  /**
-   * Whether batch inserts in this graph produce real `:block/refs` edges.
-   *
-   * @remarks
-   * Starts optimistic and is proven on the first batch write that carries
-   * references; see {@link verifyBatchRefs}. Once disproven, ref-bearing trees
-   * fall back to one editor call per block for the rest of the session.
-   */
-  private batchPreservesRefs = true;
-
-  /** Set once a batch write has been observed to produce `:block/refs`. */
-  private batchRefsVerified = false;
 
   /**
    * How long a post-timeout read-back waits before its second look.
@@ -1629,17 +1616,26 @@ export class LogseqOperations {
    * @returns Every created block, plus just the top-level ones
    *
    * @remarks
-   * References are resolved to uuids first (see {@link resolvePageRefs}), which
-   * lets the whole tree go in as a single `insertBatchBlock` call - one request
-   * instead of one per block, and atomic, so a timeout cannot leave a half-built
-   * page behind.
+   * A tree without reference markup goes in as a single `insertBatchBlock`
+   * call - one request instead of one per block, and atomic, so a timeout
+   * cannot leave a half-built page behind.
    *
-   * That is only safe once every reference points at a page that exists. Batch
-   * insert stores reference markup as text without creating the page behind it,
-   * so an unresolved `[[Title]]` would become a dangling link: rendered as a
-   * reference, but with no `:block/refs` edge, so backlinks and queries never
-   * see it. Anything still unresolved therefore falls back to one editor call
-   * per block, which does resolve references.
+   * A tree with any reference markup (see {@link hasRefMarkup}) is written one
+   * editor call per block instead, because batch insert cannot write
+   * references. It re-parses each block as pasted Markdown, which (on Logseq
+   * 2.0.4):
+   * - rewrites every `[[...]]` - title *or* uuid - to `[[<fresh-uuid>]]` naming
+   *   an entity it never creates, so the link renders but has no
+   *   `:block/refs` edge and resolves to nothing;
+   * - rejects `#tag` with "DB write failed with invalid data";
+   * - keeps `((block))` text but adds no `:block/refs` edge.
+   *
+   * Resolving titles to uuids first (see {@link resolvePageRefs}) does not
+   * help the batch path, and rewriting a corrupted block afterwards cannot
+   * repair it: its text already names the fresh uuid. The single-block editor
+   * calls parse page references and tags properly, so they get the resolved
+   * tree. (A `((block))` reference gets its `:block/refs` edge from neither
+   * insert path; only re-saving the block with `updateBlock` adds it.)
    *
    * @internal
    */
@@ -1652,7 +1648,7 @@ export class LogseqOperations {
 
     const resolved = await this.resolvePageRefs(nodes);
 
-    if (this.batchPreservesRefs && !hasUnresolvedPageRef(resolved)) {
+    if (!hasRefMarkup(resolved)) {
       const result = await this.client.insertBatchBlock(anchorUuid, resolved, { sibling });
       this.throwOnError(result, `Insert blocks under "${anchorUuid}"`);
 
@@ -1663,7 +1659,6 @@ export class LogseqOperations {
         .map((node) => all.find((b) => b.title === node.content || node.content.endsWith(b.title)))
         .filter((b): b is Block => b !== undefined);
 
-      await this.verifyBatchRefs(all);
       return { all, roots };
     }
 
@@ -1773,60 +1768,6 @@ export class LogseqOperations {
     }
 
     return null;
-  }
-
-  /**
-   * Confirms a batch write actually produced `:block/refs` edges, repairing the
-   * blocks and disabling the batch path if it did not.
-   *
-   * @param created - Blocks Logseq reported creating
-   *
-   * @remarks
-   * Whether batch insert parses reference markup is a property of the Logseq
-   * build, not something worth assuming: a silent failure here costs backlinks
-   * and query hits, and nothing surfaces until someone notices a page looks
-   * unlinked. So the first ref-bearing batch write of each session is checked.
-   * If the edges are missing, the affected blocks are rewritten through the
-   * single-block editor - which does parse references - and every later write
-   * takes the sequential path.
-   *
-   * @internal
-   */
-  private async verifyBatchRefs(created: Block[]): Promise<void> {
-    if (!this.batchPreservesRefs || this.batchRefsVerified) return;
-
-    const withRefs = created.filter((block) => collectRefUuids(block.title ?? "").length > 0);
-    if (withRefs.length === 0) return;
-
-    let hasEdges: boolean;
-    try {
-      const literals = withRefs.map((block) => `#uuid "${assertUuid(block.uuid)}"`).join(" ");
-      const rows = await this.query(`
-        [:find ?uuid
-         :where
-         [?b :block/uuid ?uuid]
-         [?b :block/refs _]
-         [(contains? #{${literals}} ?uuid)]]
-      `);
-      hasEdges = rows.length > 0;
-    } catch {
-      // Unverifiable is not the same as broken; leave the batch path enabled
-      // rather than degrading every write on the strength of a failed query.
-      return;
-    }
-
-    if (hasEdges) {
-      this.batchRefsVerified = true;
-      return;
-    }
-
-    this.batchPreservesRefs = false;
-
-    // Rewriting the same text through the editor is what makes Logseq parse the
-    // references it skipped.
-    for (const block of withRefs) {
-      await this.client.updateBlock(block.uuid, block.title ?? "");
-    }
   }
 
   /**
@@ -2065,8 +2006,8 @@ export class LogseqOperations {
       throw new LogseqNotFoundError("page", pageName);
     }
 
-    // insertBatchBlock needs an existing block to anchor against, so the first
-    // root block is created directly and the rest are batched after it.
+    // Both insert paths need an existing block to anchor against, so the first
+    // root block is created directly and the rest are inserted after it.
     const [first, ...rest] = blocks;
     if (!first) {
       return { created: 0, rootBlocks: [] };

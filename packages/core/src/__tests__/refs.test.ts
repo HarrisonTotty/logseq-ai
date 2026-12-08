@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   collectPageRefTitles,
   collectRefUuids,
-  hasUnresolvedPageRef,
+  hasRefMarkup,
   isUuid,
   replaceRefUuids,
   rewritePageRefs,
@@ -94,15 +94,36 @@ describe("rewritePageRefs", () => {
   });
 });
 
-describe("hasUnresolvedPageRef", () => {
-  it("is false once every reference holds a uuid", () => {
-    expect(hasUnresolvedPageRef([{ content: `See [[${MATROID}]]` }])).toBe(false);
+describe("hasRefMarkup", () => {
+  // Batch insert corrupts, rejects or drops the edge for each of these, so each
+  // must route a tree to the one-block-at-a-time path.
+  it.each([
+    ["a title reference", "See [[Matroid]]"],
+    ["a resolved uuid reference", `See [[${MATROID}]]`],
+    ["a block reference", `See ((${MATROID}))`],
+    ["a tag", "Tagged #Matroid"],
+    ["a multi-word tag", "Tagged #[[Matroid Theory]]"],
+  ])("is true for %s", (_label, content) => {
+    expect(hasRefMarkup([{ content }])).toBe(true);
   });
 
-  it("is true while any reference is still a title", () => {
+  it("finds markup in a nested child", () => {
     expect(
-      hasUnresolvedPageRef([{ content: `[[${MATROID}]]`, children: [{ content: "[[Polytope]]" }] }])
+      hasRefMarkup([
+        {
+          content: "Plain",
+          children: [{ content: "Also plain", children: [{ content: "#Deep" }] }],
+        },
+      ])
     ).toBe(true);
+  });
+
+  it.each([
+    ["plain text", "Nothing to link here"],
+    ["a Markdown heading", "## Notes"],
+    ["a lone hash", "Issue # 42"],
+  ])("is false for %s", (_label, content) => {
+    expect(hasRefMarkup([{ content }])).toBe(false);
   });
 });
 

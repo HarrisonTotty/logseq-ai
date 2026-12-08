@@ -923,7 +923,9 @@ describe("LogseqOperations", () => {
 
     // A DB graph stores references by uuid. Resolving `[[Title]]` before the
     // write is what stops each write path from minting its own page for the
-    // same title, and it is what makes the atomic batch path safe to use.
+    // same title. Reference-bearing trees then go in one editor call per block:
+    // insertBatchBlock re-parses content as pasted Markdown and corrupts every
+    // reference, uuid or title, so it only ever sees plain text.
     describe("page references", () => {
       const PAGE = { id: 1, uuid: PAGE_UUID, name: "page", title: "Page" };
       const MATROID = { id: 2, uuid: MATROID_UUID, name: "matroid", title: "Matroid" };
@@ -934,12 +936,8 @@ describe("LogseqOperations", () => {
           "logseq.Editor.getPage": (args: unknown[]) => (args[0] === "Matroid" ? MATROID : PAGE),
           "logseq.Editor.getPageBlocksTree": [],
           "logseq.Editor.appendBlockInPage": { id: 5, uuid: ANCHOR_UUID, title: "First" },
-          "logseq.Editor.insertBatchBlock": [
-            { id: 6, uuid: BATCHED_UUID, title: `See [[${MATROID_UUID}]]` },
-          ],
+          "logseq.Editor.insertBatchBlock": [{ id: 6, uuid: BATCHED_UUID, title: "Second" }],
           "logseq.Editor.insertBlock": { id: 7, uuid: INSERTED_UUID, title: "Ref" },
-          // verifyBatchRefs asks whether the new blocks gained :block/refs.
-          "logseq.DB.datascriptQuery": [[BATCHED_UUID]],
           ...extra,
         });
 
@@ -962,12 +960,11 @@ describe("LogseqOperations", () => {
 
         await ops.createBlocks("Page", [{ content: "First" }, { content: "See [[Matroid]]" }]);
 
-        const batch = calls.find((c) => c.method === "logseq.Editor.insertBatchBlock");
-        expect(JSON.stringify(batch?.args[1])).toContain(`[[${MATROID_UUID}]]`);
-        expect(JSON.stringify(batch?.args[1])).not.toContain("[[Matroid]]");
+        const insert = calls.find((c) => c.method === "logseq.Editor.insertBlock");
+        expect(insert?.args[1]).toBe(`See [[${MATROID_UUID}]]`);
       });
 
-      it("writes a reference-carrying tree in one batch call", async () => {
+      it("writes a reference-carrying tree one block at a time, never batched", async () => {
         const { fetchImpl, calls } = resolvable();
         global.fetch = fetchImpl as typeof fetch;
 
@@ -976,11 +973,23 @@ describe("LogseqOperations", () => {
           { content: "See [[Matroid]]", children: [{ content: "Also [[Matroid]]" }] },
         ]);
 
-        // One request for the whole subtree: a timeout cannot leave it half built.
-        expect(
-          methodsUsed(calls).filter((m) => m === "logseq.Editor.insertBatchBlock")
-        ).toHaveLength(1);
-        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBlock");
+        // Batch insert would rewrite both references to dangling uuids.
+        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
+        expect(calls.filter((c) => c.method === "logseq.Editor.insertBlock")).toHaveLength(2);
+      });
+
+      it.each([
+        ["a tag", "Tagged #Matroid"],
+        ["a block reference", `See ((${MATROID_UUID}))`],
+      ])("never batches %s either", async (_label, content) => {
+        const { fetchImpl, calls } = resolvable();
+        global.fetch = fetchImpl as typeof fetch;
+
+        await ops.createBlocks("Page", [{ content: "First" }, { content }]);
+
+        // Batch insert rejects tags outright and drops block-reference edges.
+        expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
+        expect(methodsUsed(calls)).toContain("logseq.Editor.insertBlock");
       });
 
       it("creates a missing target once and reuses it across calls", async () => {
@@ -994,10 +1003,7 @@ describe("LogseqOperations", () => {
             return MATROID;
           },
           "logseq.Editor.appendBlockInPage": { id: 5, uuid: ANCHOR_UUID, title: "First" },
-          "logseq.Editor.insertBatchBlock": [
-            { id: 6, uuid: BATCHED_UUID, title: `See [[${MATROID_UUID}]]` },
-          ],
-          "logseq.DB.datascriptQuery": [[BATCHED_UUID]],
+          "logseq.Editor.insertBlock": { id: 7, uuid: INSERTED_UUID, title: "Ref" },
         });
         global.fetch = fetchImpl as typeof fetch;
 
@@ -1020,56 +1026,23 @@ describe("LogseqOperations", () => {
 
         await ops.createBlocks("Page", [{ content: "First" }, { content: "See [[Matroid]]" }]);
 
-        // An unresolved [[Title]] in a batch write becomes a dangling link, so
-        // the slower editor path takes over.
         expect(methodsUsed(calls)).toContain("logseq.Editor.insertBlock");
         expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
       });
 
-      it("still batches when nothing references a page", async () => {
-        const { fetchImpl, calls } = resolvable({
-          "logseq.Editor.insertBatchBlock": [{ id: 6, uuid: BATCHED_UUID, title: "Second" }],
-        });
+      it.each([
+        ["plain text", "Second"],
+        ["a Markdown heading", "## Notes"],
+      ])("still batches %s", async (_label, content) => {
+        const { fetchImpl, calls } = resolvable();
         global.fetch = fetchImpl as typeof fetch;
 
-        await ops.createBlocks("Page", [{ content: "First" }, { content: "Second" }]);
+        await ops.createBlocks("Page", [{ content: "First" }, { content }]);
 
         expect(methodsUsed(calls)).toContain("logseq.Editor.insertBatchBlock");
         expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBlock");
         // Nothing to resolve means no page lookups beyond the destination.
         expect(calls.filter((c) => c.method === "logseq.Editor.createPage")).toHaveLength(0);
-      });
-
-      it("repairs the blocks and stops batching when refs do not materialize", async () => {
-        const { fetchImpl, calls } = resolvable({ "logseq.DB.datascriptQuery": [] });
-        global.fetch = fetchImpl as typeof fetch;
-
-        const tree = [{ content: "First" }, { content: "See [[Matroid]]" }];
-        await ops.createBlocks("Page", tree);
-
-        // The batch left the reference inert, so the block is rewritten through
-        // the editor, which does parse references.
-        const repairs = calls.filter((c) => c.method === "logseq.Editor.updateBlock");
-        expect(repairs).toHaveLength(1);
-        expect(repairs[0]?.args[0]).toBe(BATCHED_UUID);
-
-        await ops.createBlocks("Page", tree);
-
-        // ...and this graph does not get another chance to drop one.
-        expect(calls.filter((c) => c.method === "logseq.Editor.insertBatchBlock")).toHaveLength(1);
-        expect(methodsUsed(calls)).toContain("logseq.Editor.insertBlock");
-      });
-
-      it("checks the batch path once rather than on every write", async () => {
-        const { fetchImpl, calls } = resolvable();
-        global.fetch = fetchImpl as typeof fetch;
-
-        const tree = [{ content: "First" }, { content: "See [[Matroid]]" }];
-        await ops.createBlocks("Page", tree);
-        await ops.createBlocks("Page", tree);
-
-        // One confirmation is enough; paying for it per write is not.
-        expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(1);
       });
 
       it("keeps document order by chaining each sibling after the last", async () => {

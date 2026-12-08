@@ -170,9 +170,30 @@ confirm on a graph:
  (not [?b :block/refs _])]
 ```
 
+Re-checked on Logseq 2.0.4 (2026-12-08). `insertBatchBlock` goes through the
+paste path (`insert-block-tree` → `paste-blocks`), which re-parses each block as
+Markdown, so:
+
+- **Writing the reference by uuid does not help.** `[[6aaab64e-…]]` is
+  re-parsed as a page *title* and rewritten to a fresh dangling uuid, exactly
+  like `[[Some Page]]`. Resolving titles to uuids before a batch write is
+  therefore not a fix.
+- **`#tag` fails the whole call** with `DB write failed with invalid data`.
+- **`((block-uuid))` keeps its text but gets no `:block/refs` edge.** The
+  single-block inserts (`appendBlockInPage`, `insertBlock`) do not add it
+  either; only re-saving the block with `updateBlock` does.
+- Markdown links such as `[#label](https://…)`, inline code, and `## headings`
+  batch fine.
+
+A block corrupted this way cannot be repaired by re-saving its text: the text
+already names the fresh uuid. Rewrite it from the original content instead.
+
 `createBlocks` in `@logseq-ai/core` works around this: if any node in the tree
-contains `[[`, it writes the tree one block at a time with `insertBlock` instead
-of batching. Trees without references still take the fast path.
+contains reference markup (`[[`, `((`, or a `#tag`), it writes the tree one
+block at a time with `insertBlock`, after resolving `[[Title]]` to `[[uuid]]`.
+Trees without references still take the fast batch path. Page references and
+tags written this way get real edges; block references still do not (see
+above), which `createBlocks` does not yet work around.
 
 ## Child inserts land *before* existing children
 
@@ -379,7 +400,8 @@ not supported yet.
 - **`:block/order` is a fractional index** (`"a0"`, `"a1"`, `"b1V"`). Sort
   lexically to recover document order.
 - **Bulk operations can lag the UI.** Prefer `insertBatchBlock` over repeated
-  `insertBlock` calls — but not for content containing `[[refs]]`, see above.
+  `insertBlock` calls — but not for content containing `[[refs]]`, `((block
+  refs))` or `#tags`, see above.
 
 ## Migrating from file graphs
 

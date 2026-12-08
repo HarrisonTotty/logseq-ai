@@ -81,12 +81,26 @@ export function rewritePageRefs(
 }
 
 /**
- * Whether any node still references a page by title rather than by uuid.
+ * Matches markup Logseq turns into a reference: `[[page]]` (title or uuid),
+ * `((block))`, and `#tag` / `#[[tag]]`.
+ *
+ * @remarks
+ * Deliberately broad. A false positive only sends a tree down the slower
+ * one-block-at-a-time path; a false negative sends a reference through
+ * `insertBatchBlock`, which corrupts or rejects it. The `#` branch skips `##`
+ * so Markdown headings still batch.
+ */
+const REF_MARKUP_PATTERN = /\[\[|\(\(|#[^\s#]/;
+
+/**
+ * Whether any node carries reference markup.
  *
  * @see {@link LogseqOperations.insertNodes} for why this decides the write path.
  */
-export function hasUnresolvedPageRef(nodes: BlockNode[]): boolean {
-  return collectPageRefTitles(nodes).length > 0;
+export function hasRefMarkup(nodes: BlockNode[]): boolean {
+  return nodes.some(
+    (node) => REF_MARKUP_PATTERN.test(node.content) || hasRefMarkup(node.children ?? [])
+  );
 }
 
 /**
