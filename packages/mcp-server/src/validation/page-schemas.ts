@@ -4,6 +4,7 @@
  */
 
 import { z } from "zod";
+import { MOVE_BLOCK_POSITIONS } from "@logseq-ai/core";
 import { blockContent, blockContentOrEmpty } from "./block-content.js";
 
 /** A node in a block tree, validated to any depth. */
@@ -149,6 +150,37 @@ export const updateBlockSchema = z
 export const deleteBlockSchema = z.object({
   uuid: z.string().min(1, "UUID is required"),
 });
+
+/**
+ * move_block - uuid required, plus a target block with a position, or a page.
+ *
+ * @remarks
+ * A position given with a page is refused rather than ignored: dropping it
+ * would put the block somewhere other than where the caller asked.
+ */
+export const moveBlockSchema = z
+  .object({
+    uuid: z.string().min(1, "UUID is required"),
+    targetBlockUuid: z.string().min(1).optional(),
+    position: z.enum(MOVE_BLOCK_POSITIONS).optional(),
+    pageName: z.string().min(1).optional(),
+  })
+  .refine((data) => data.targetBlockUuid || data.pageName, {
+    message: "Either targetBlockUuid or pageName must be provided",
+  })
+  .refine((data) => !(data.targetBlockUuid && data.pageName), {
+    message: "Provide either targetBlockUuid or pageName, not both",
+  })
+  .refine((data) => !data.targetBlockUuid || data.position, {
+    message: `position is required with targetBlockUuid (one of ${MOVE_BLOCK_POSITIONS.join(", ")})`,
+    path: ["position"],
+  })
+  .refine((data) => !(data.pageName && data.position), {
+    message:
+      "position only applies with targetBlockUuid: a move to pageName always goes to the end " +
+      "of the page's top level",
+    path: ["position"],
+  });
 
 // query_logseq - query required
 export const queryLogseqSchema = z.object({

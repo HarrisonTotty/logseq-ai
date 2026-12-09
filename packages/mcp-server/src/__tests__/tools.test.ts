@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { TASK_STATUSES, TASK_PRIORITIES } from "@logseq-ai/core";
+import { TASK_STATUSES, TASK_PRIORITIES, MOVE_BLOCK_POSITIONS } from "@logseq-ai/core";
 import { tools } from "../tools/index.js";
 import { pageTools } from "../tools/page-tools.js";
 import { taskTools } from "../tools/task-tools.js";
@@ -128,5 +128,15 @@ describe("Task vocabulary in schemas", () => {
     // A 1.x-trained client would write "TODO buy milk"; in a DB graph that
     // prefix is literal text, so the description has to say so.
     expect(tools.find((t) => t.name === "create_task")?.description).toContain("TODO");
+  });
+});
+
+describe("move_block schema", () => {
+  it("exposes core's move positions", () => {
+    expect(schemaOf("move_block").properties?.position?.enum).toEqual([...MOVE_BLOCK_POSITIONS]);
+  });
+
+  it("requires only the block, since the destination is one of two keys", () => {
+    expect(schemaOf("move_block").required).toEqual(["uuid"]);
   });
 });

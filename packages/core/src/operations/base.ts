@@ -1873,6 +1873,36 @@ export class LogseqOperations {
   }
 
   /**
+   * Sends one `moveBlock` call, with no validation and no read-back.
+   *
+   * @param uuid - Block to move; its children move with it
+   * @param targetUuid - Anchor block, or a block or page with `children`
+   * @param options.children - Move in as the anchor's first child instead of
+   *   as its next sibling
+   * @param describe - Says where the block is now; called only when a
+   *   timed-out call leaves the outcome unknown
+   *
+   * @remarks
+   * Logseq skips unknown uuids and moves it does not allow without reporting
+   * an error. Call `moveBlock` instead, which checks both ends first and
+   * confirms where the block landed.
+   *
+   * @internal
+   */
+  async moveBlockUnchecked(
+    uuid: string,
+    targetUuid: string,
+    options: { children?: boolean },
+    describe: () => Promise<string | undefined>
+  ): Promise<void> {
+    await this.ensureDbGraph();
+    const result = await this.client.moveBlock(uuid, targetUuid, options);
+    if (!result.success) {
+      throw await this.toVerifiedError(result, `Move block "${uuid}"`, describe);
+    }
+  }
+
+  /**
    * Retrieves a block by uuid.
    *
    * @param options.includeChildren - Also return the block's nested children

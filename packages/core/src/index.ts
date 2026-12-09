@@ -10,6 +10,7 @@ export {
   journalDayToIso,
   isoToJournalDay,
   escapeQueryString,
+  MOVE_BLOCK_POSITIONS,
 } from "./operations/index.js";
 
 // DB graph vocabulary
@@ -104,6 +105,10 @@ export type {
   FindBlocksOptions,
   FindBlocksResult,
   FoundBlock,
+  // Moving blocks
+  MoveBlockPosition,
+  MoveBlockOptions,
+  MoveBlockResult,
   // Template types
   TemplateInfo,
   ListTemplatesResult,

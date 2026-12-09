@@ -203,6 +203,99 @@ describe("Page handlers", () => {
     expect(ops.updateBlock).toHaveBeenCalledWith({ uuid: UUID, content: "" });
   });
 
+  describe("move_block", () => {
+    const TARGET = "44444444-4444-4444-8444-444444444444";
+
+    it("moves relative to a target block and reports the read-back position", async () => {
+      const ops = makeStubOps();
+      const text = await callText(ops, "move_block", {
+        uuid: BLOCK.uuid,
+        targetBlockUuid: TARGET,
+        position: "after",
+      });
+
+      expect(ops.moveBlock).toHaveBeenCalledWith({
+        uuid: BLOCK.uuid,
+        targetBlockUuid: TARGET,
+        position: "after",
+      });
+      expect(text).toBe(
+        `Moved block ${BLOCK.uuid} to position 2 of 3 at the top level of "Meeting Notes".`
+      );
+    });
+
+    it("moves to a page without sending absent keys", async () => {
+      const ops = makeStubOps();
+      await callText(ops, "move_block", { uuid: BLOCK.uuid, pageName: "Meeting Notes" });
+      expect(ops.moveBlock).toHaveBeenCalledWith({ uuid: BLOCK.uuid, pageName: "Meeting Notes" });
+    });
+
+    it("names the parent block of a nested position", async () => {
+      const ops = makeStubOps();
+      ops.moveBlock.mockResolvedValue({
+        uuid: BLOCK.uuid,
+        parentUuid: TARGET,
+        pageUuid: PAGE.uuid,
+        pageName: PAGE.title,
+        index: 0,
+        siblingCount: 1,
+        moved: true,
+      });
+      const text = await callText(ops, "move_block", {
+        uuid: BLOCK.uuid,
+        targetBlockUuid: TARGET,
+        position: "firstChild",
+      });
+      expect(text).toBe(
+        `Moved block ${BLOCK.uuid} to position 1 of 1 under block ${TARGET} on "Meeting Notes".`
+      );
+    });
+
+    it("says so when the block was already in place", async () => {
+      const ops = makeStubOps();
+      ops.moveBlock.mockResolvedValue({
+        uuid: BLOCK.uuid,
+        parentUuid: PAGE.uuid,
+        pageUuid: PAGE.uuid,
+        pageName: PAGE.title,
+        index: 2,
+        siblingCount: 3,
+        moved: false,
+      });
+      const text = await callText(ops, "move_block", { uuid: BLOCK.uuid, pageName: "X" });
+      expect(text).toContain("is already at position 3 of 3");
+      expect(text).toContain("nothing was changed");
+    });
+
+    it.each([
+      [{ uuid: BLOCK.uuid }, "Either targetBlockUuid or pageName"],
+      [{ uuid: BLOCK.uuid, targetBlockUuid: TARGET }, "position is required"],
+      [{ uuid: BLOCK.uuid, pageName: "X", position: "lastChild" }, "only applies"],
+      [{ uuid: BLOCK.uuid, targetBlockUuid: TARGET, position: "after", pageName: "X" }, "not both"],
+      [{ uuid: BLOCK.uuid, targetBlockUuid: TARGET, position: "inside" }, "position"],
+    ])("rejects %j without calling core", async (args, message) => {
+      const ops = makeStubOps();
+      const result = await handleToolCall(ops, "move_block", args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain(message);
+      expect(ops.moveBlock).not.toHaveBeenCalled();
+    });
+
+    it("surfaces a refusal from core", async () => {
+      const ops = makeStubOps();
+      ops.moveBlock.mockRejectedValue(
+        new LogseqValidationError("the target is inside the block's own subtree", "targetBlockUuid")
+      );
+      const result = await handleToolCall(ops, "move_block", {
+        uuid: BLOCK.uuid,
+        targetBlockUuid: TARGET,
+        position: "lastChild",
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("own subtree");
+    });
+  });
+
   it("reports no graph as an error", async () => {
     const ops = makeStubOps();
     ops.getCurrentGraph.mockResolvedValue(null);
