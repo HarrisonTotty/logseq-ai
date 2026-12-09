@@ -175,10 +175,13 @@ function fakeSchema(
 
   const runQuery = (query: string): unknown[][] => {
     if (query.includes("[:find ?e ?uuid ?title")) {
-      // findValueHolders: every node, recycled ones too, minus empty placeholders
+      // findValueHolders: nodes holding a value, minus empty placeholders. A
+      // recycled-node filter in the query is honoured, so a test with a
+      // recycled holder shows whether the real query counts it.
       const ident = /\[\?e (\S+) \?v\]/.exec(query)?.[1] ?? "";
       const skipPlaceholder = query.includes(":logseq.property/empty-placeholder");
-      return nodes
+      const skipRecycled = query.includes(":logseq.property/deleted-at");
+      return (skipRecycled ? liveNodes() : nodes)
         .filter((n) => n.values?.[ident] !== undefined)
         .filter((n) => !(skipPlaceholder && isPlaceholder(n.values?.[ident])))
         .map((n) => [n.id, uuidFor(n.id), n.title ?? ""]);
@@ -1759,23 +1762,59 @@ describe("LogseqOperations schema tools", () => {
       const error = await ops.deleteProperty({ title: "memberOf" }).catch((e: unknown) => e);
 
       expect(error).toBeInstanceOf(LogseqApiError);
+      expect((error as LogseqApiError).method).toBe("logseq.Editor.deletePage");
       expect((error as Error).message).toMatch(
         /the property :user\.property\/memberof-Ab3k9QpZ still exists and is not in the recycle bin/
       );
+      expect((error as Error).message).toMatch(/detached it from tag "Person"/);
       expect((error as Error).message).toMatch(/detached it from tag "Team"/);
+      expect((error as Error).message).not.toMatch(/on tag/);
     });
 
-    it("reports a tag whose detach Logseq dropped", async () => {
-      use(
+    it("stops before the delete when a tag's detach is dropped", async () => {
+      // Recycling, as the live check saw: found after the delete, the tag
+      // would list a recycled property that no tool can resolve any more.
+      const fake = use(
         fakeSchema(graph(), {
           intercept: (method) =>
             method === "logseq.Editor.upsertBlockProperty" ? "drop" : undefined,
         })
       );
 
-      await expect(ops.deleteProperty({ title: "memberOf" })).rejects.toThrow(
-        /on tag "Person", it still lists "memberOf"/
+      const error = await ops.deleteProperty({ title: "memberOf" }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LogseqApiError);
+      expect((error as LogseqApiError).method).toBe("logseq.Editor.upsertBlockProperty");
+      const message = (error as Error).message;
+      expect(message).toMatch(
+        /^Detaching "memberOf" from its tags reported success, but reading it back shows on tag "Person", the properties "memberOf" are still attached\./
       );
+      expect(message).toMatch(/The property was not deleted/);
+      // Team's detach did read back; Person's did not.
+      expect(message).toMatch(/Already done before this failed: detached it from tag "Team"\./);
+      expect(message).not.toMatch(/detached it from tag "Person"/);
+      expect(fake.called("deletePage")).toHaveLength(0);
+      expect(fake.properties.find((p) => p.id === 50)?.deleted).toBeUndefined();
+    });
+
+    it("names removeBlockProperty when a tag's emptying detach is dropped", async () => {
+      const fake = use(
+        fakeSchema(graph(), {
+          intercept: (method, args) =>
+            method === "logseq.Editor.removeBlockProperty" && args[0] === uuidFor(10)
+              ? "drop"
+              : undefined,
+        })
+      );
+
+      const error = await ops.deleteProperty({ title: "memberOf" }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LogseqApiError);
+      expect((error as LogseqApiError).method).toBe("logseq.Editor.removeBlockProperty");
+      expect((error as Error).message).toMatch(
+        /on tag "Team", the properties "memberOf" are still attached/
+      );
+      expect(fake.called("deletePage")).toHaveLength(0);
     });
 
     it("reports a detach that lost the tag's other properties", async () => {
@@ -1796,6 +1835,7 @@ describe("LogseqOperations schema tools", () => {
       await expect(ops.deleteProperty({ title: "memberOf" })).rejects.toThrow(
         /on tag "Person", the properties "Role" are not attached/
       );
+      expect(fake.called("deletePage")).toHaveLength(0);
     });
 
     it("stops resolving the deleted property's title", async () => {

@@ -1649,10 +1649,16 @@ async function deletionState(
  * @remarks
  * In order: refuse while nodes (recycled ones included) hold values, unless
  * `force`, which removes each node's value with `removeBlockProperty` and
- * checks none is left; detach the property from every tag that lists it;
- * delete it - `deletePage(uuid)` for a user property, `removeProperty(ident)`
- * for a plugin-namespace one, which is the only call Logseq accepts for each;
- * then read back.
+ * checks none is left; detach the property from every tag that lists it and
+ * read those tags back; delete it - `deletePage(uuid)` for a user property,
+ * `removeProperty(ident)` for a plugin-namespace one, which is the only call
+ * Logseq accepts for each; then check it is gone.
+ *
+ * The tags are checked before the delete, so a dropped detach stops the call
+ * while the property is still live and the call can simply be repeated. Found
+ * after a recycling delete, it could not be repaired: the tag would list a
+ * recycled property, which `update_tag` cannot resolve and a repeated delete
+ * no longer finds.
  *
  * Built-in tags (Task, say) are not rewritten: taking one entry off a list
  * means writing the whole list with `reset`, and a built-in tag's list holds
@@ -1721,11 +1727,48 @@ export async function deleteProperty(
       }
     }
 
-    for (const tag of listing) {
-      if (tag.namespace === "built-in") continue;
-      const rest = tag.propertyIds.filter((id) => id !== property.id);
-      await writeIdList(ops, tag.uuid, TAG_PROPERTIES, tag.propertyIds, rest);
-      done.push(`detached it from tag "${tag.title}"`);
+    const rewritten = listing.filter((tag) => tag.namespace !== "built-in");
+    const remaining = (tag: TagEntity): number[] =>
+      tag.propertyIds.filter((id) => id !== property.id);
+    for (const tag of rewritten) {
+      await writeIdList(ops, tag.uuid, TAG_PROPERTIES, tag.propertyIds, remaining(tag));
+    }
+
+    const detachedFrom: SchemaEntityRef[] = [];
+    if (rewritten.length > 0) {
+      // The property is still live here, so tagProblems flags a tag that
+      // still lists it (as "still attached").
+      const detached = await loadSchemaGraph(ops);
+      const problems: string[] = [];
+      const failed: TagEntity[] = [];
+      for (const tag of rewritten) {
+        const now = detached.tags.get(tag.id);
+        if (!now) continue;
+        const issues = tagProblems(detached, now, {
+          parents: { present: [], absent: [] },
+          properties: remaining(tag),
+        });
+        if (issues.length === 0) {
+          detachedFrom.push(refOf(now));
+          done.push(`detached it from tag "${tag.title}"`);
+        } else {
+          failed.push(tag);
+          problems.push(...issues.map((issue) => `on tag "${tag.title}", ${issue}`));
+        }
+      }
+      if (problems.length > 0) {
+        const error = readBackFailure(
+          `Detaching "${property.title}" from its tags`,
+          problems,
+          failed.some((tag) => remaining(tag).length > 0)
+            ? "logseq.Editor.upsertBlockProperty"
+            : "logseq.Editor.removeBlockProperty"
+        );
+        error.message +=
+          ` The property was not deleted, so it can still be detached with update_tag or ` +
+          `by repeating this call.`;
+        throw error;
+      }
     }
 
     if (property.namespace === "plugin") await ops.removePluginProperty(property.ident);
@@ -1735,41 +1778,29 @@ export async function deleteProperty(
       loadSchemaGraph(ops),
       deletionState(ops, property.uuid),
     ]);
-    const problems: string[] = [];
     if (after.properties.has(property.id) || state === "live") {
-      problems.push(`the property ${property.ident} still exists and is not in the recycle bin`);
+      throw readBackFailure(
+        `Delete property "${property.title}"`,
+        [`the property ${property.ident} still exists and is not in the recycle bin`],
+        method
+      );
     }
 
-    const detachedFrom: SchemaEntityRef[] = [];
     const notes: string[] = [];
     for (const tag of listing) {
+      if (tag.namespace !== "built-in") continue;
       const now = after.tags.get(tag.id);
       if (!now) continue;
-      const stillListed = now.propertyIds.includes(property.id);
-      if (tag.namespace === "built-in") {
-        if (stillListed) {
-          notes.push(
-            `The built-in tag "${tag.title}" still lists the deleted property. Built-in tags' ` +
-              `property lists are not rewritten here (that could detach Logseq's own ` +
-              `properties); the entry points at the recycled property, which list_tags does ` +
-              `not show.`
-          );
-        } else {
-          detachedFrom.push(refOf(now));
-        }
-        continue;
+      if (now.propertyIds.includes(property.id)) {
+        notes.push(
+          `The built-in tag "${tag.title}" still lists the deleted property. Built-in tags' ` +
+            `property lists are not rewritten here (that could detach Logseq's own ` +
+            `properties); the entry points at the recycled property, which list_tags does ` +
+            `not show.`
+        );
+      } else {
+        detachedFrom.push(refOf(now));
       }
-      const issues = tagProblems(after, now, {
-        parents: { present: [], absent: [] },
-        properties: tag.propertyIds.filter((id) => id !== property.id),
-      });
-      if (stillListed) issues.unshift(`it still lists "${property.title}"`);
-      if (issues.length === 0) detachedFrom.push(refOf(now));
-      problems.push(...issues.map((issue) => `on tag "${tag.title}", ${issue}`));
-    }
-
-    if (problems.length > 0) {
-      throw readBackFailure(`Delete property "${property.title}"`, problems, method);
     }
 
     return {

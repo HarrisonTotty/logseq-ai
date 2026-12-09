@@ -365,8 +365,12 @@ Tags are dealt with before the delete:
 
 - A user or plugin tag that lists the property gets its `class/properties`
   written without it: with `reset` when entries remain, with
-  `removeBlockProperty` when none do. It is read back. It must not list the
-  property and must still list its other live properties.
+  `removeBlockProperty` when none do. It is read back before the delete. It
+  must not list the property and must still list its other live properties.
+  A dropped detach therefore stops the call while the property is still live.
+  Found after a recycling delete, it could not be repaired: the tag would list
+  a recycled property, which `update_tag` cannot resolve and a repeated
+  `delete_property` no longer finds.
 - Built-in tags (Task, say) are not rewritten. A `reset` write removes the
   whole list before adding the entries back, and a built-in tag's list holds
   Logseq's own properties (Task: status, priority, deadline, scheduled).
