@@ -35,6 +35,26 @@ Check which graph type is open before doing anything else:
 { "method": "logseq.Editor.checkCurrentIsDbGraph", "args": [] }
 ```
 
+### Response bodies: JSON, except for strings
+
+The server hands each result to Fastify's `reply.send`
+(`electron.server/api-handler!`). Objects, arrays, numbers, booleans and
+`null` go out as JSON (`application/json`), but a **string** result goes out
+as it is, labelled `text/plain; charset=utf-8`. `upsertNodes` is the method
+that matters: it answers
+
+```text
+HTTP/1.1 200 OK
+content-type: text/plain; charset=utf-8
+
+Added: {:property 1}.
+```
+
+not `"Added: {:property 1}."` (verified on 2.0.4; a dry run answers
+`Dry run: Added: {:property 1}.`). A client that `JSON.parse`s every body
+reports a parse error for a write that landed. `LogseqClient` decodes JSON
+and falls back to the raw text for a body that is not labelled JSON.
+
 ---
 
 ## The big change in 2.x: everything is data
@@ -166,8 +186,10 @@ user idents (verified on 2.0.4):
   property, not as a name — never pass one.
 - Titles are validated like page titles: not blank, no `#` or `/`, and not
   starting with `[[`.
-- The result is a summary string such as `"Added: {:property 1}."`, with no
-  ident or uuid, so look the property up by title afterwards.
+- The result is a summary such as `Added: {:property 1}.`, with no ident or
+  uuid, so look the property up by title afterwards. It is computed from the
+  operations sent, not from what was stored, and arrives as a bare
+  `text/plain` body (see [Response bodies](#response-bodies-json-except-for-strings)).
 
 `LogseqOperations.createUserProperty(title, {type, cardinality})` does all of
 this: it refuses titles a live user property already has, creates the
@@ -565,8 +587,8 @@ Markdown, so:
   therefore not a fix.
 - **`#tag` fails the whole call** with `DB write failed with invalid data`.
 - **`((block-uuid))` keeps its text but gets no `:block/refs` edge.** The
-  single-block inserts do not add it either; only re-saving the block with
-  `updateBlock` does (see [Block references need a second save](#block-references-need-a-second-save)).
+  single-block inserts do not add one either; see
+  [Block references are `[[uuid]]` in a DB graph](#block-references-are-uuid-in-a-db-graph).
 - Markdown links such as `[#label](https://…)`, inline code, and `## headings`
   batch fine.
 
@@ -575,47 +597,70 @@ already names the fresh uuid. Rewrite it from the original content instead.
 
 `createBlocks` in `@logseq-ai/core` works around this: if any node in the tree
 contains reference markup (`[[`, `((`, or a `#tag`), it writes the tree one
-block at a time with `insertBlock`, after resolving `[[Title]]` to `[[uuid]]`.
-Trees without references still take the fast batch path. Page references and
-tags written this way get real edges; block references get theirs from a
-second save, described next.
+block at a time with `insertBlock`, after resolving `[[Title]]` to `[[uuid]]`
+and writing `((uuid))` as `[[uuid]]`. Trees without references still take the
+fast batch path. Page references, block references and tags written this way
+get real edges.
 
-## Block references need a second save
+### Tags must reach Logseq by title
 
-`appendBlockInPage`, `prependBlockInPage` and `insertBlock` store a block
-containing `((block-uuid))` with the text intact but **no `:block/refs` edge**
-to the referenced block. The reference renders, but the referenced block shows
-no backlink, and `get_block_backlinks` or any `:block/refs` query misses it.
-`[[page]]` references and `#tags` in the same block do get their edges.
-(Verified on Logseq 2.0.4 for `appendBlockInPage` and `insertBlock`. In the
-bundled source `appendBlockInPage` and `prependBlockInPage` both delegate to
-the API's `insert_block`, so the prepend variant shares the behaviour.)
+`#[[Big Tag]]` and `#Tag` are left as written. Logseq's parser looks a tag up
+by title only (`page-name-string->map` with `:class? true` uses
+`ldb/page-exists?` on the title), so `#[[<tag uuid>]]` in written text made it
+mint a new tag *titled* with that uuid - `:user.class/NUM-<uuid>-<suffix>` -
+and set the block's `:block/tags` to that tag alone (seen live on 2.0.4, when
+this library still rewrote `#[[Title]]` to `#[[uuid]]`; whether the insert or
+the re-save that followed it minted the tag was not told apart, and both run
+the same parser). Given the title, Logseq finds the existing tag (or creates a
+tag, not a plain page) and stores the reference as `#[[<uuid>]]` itself
+(`title-ref->id-ref`). **(source)** That a multi-word `#[[Title]]` written by
+title over the API gets the right `:block/tags` and no stray tag has not been
+checked live yet.
 
-Saving the block again with the same text adds the edge:
+## Block references are `[[uuid]]` in a DB graph
 
-```json
-{ "method": "logseq.Editor.updateBlock", "args": ["<block-uuid>", "See ((<target-uuid>))"] }
-```
+A DB graph stores and links a block reference the same way as a page
+reference: `[[<block uuid>]]` in the text. Logseq's own editor writes that
+form when a block is picked from `((` search (`frontend.util.ref/->block-ref`
+is `page-ref/->page-ref` in 2.0.4). After every outliner write, the pipeline
+rebuilds the block's `:block/refs` (`rebuild-block-refs` →
+`block-content-refs`), and the text part of that comes from the `[[uuid]]`s in
+the title alone (`db-content/get-matched-ids`), whatever entity each names.
+`((uuid))`, the file-graph syntax, is invisible to it.
 
-`LogseqOperations` does this in one place (`linkBlockRefs`). Every
-single-block write path re-saves a block straight after its insert when its
-text holds a `((uuid))` reference, before any tags or properties are applied:
-`createBlock`, the per-block path of `createBlocks` and `insertBlockTree`,
-`prependBlock`, and a new page's initial `content` - and through them
-`append_to_today`, `create_task` and template instantiation. The re-save sends
-the exact text that was inserted, with `[[Title]]` already resolved to
-`[[uuid]]`. Blocks without a block reference cost no extra request. Only
-Logseq's own block-reference form counts: `((` + a uuid + `))`, nothing else
-inside the parentheses.
+What that did to `((uuid))` written over the API (verified live on 2.0.4,
+2026-12-09):
 
-If the re-save fails, the error names the block, which is already written.
-Re-save it with `update_block` and the same text rather than creating it again.
+- `appendBlockInPage`, `prependBlockInPage` and `insertBlock` store the text
+  but **no** `:block/refs` edge, so the referenced block shows no backlink.
+- `updateBlock(uuid, sameText)` adds nothing either: the editor save
+  (`save-block-if-changed!`) skips text equal to the stored title, so no
+  write happens.
+- A save of *changed* text can add the edge - the editor's parse finds the
+  `((uuid))` - but only while the block did not have it before. The rebuild
+  retracts every old ref it cannot derive itself, so the next save drops it
+  again. Saving `See ((A)) x` added the edge, saving `See ((A))` after it
+  removed it.
 
-In the bundled source, `updateBlock` goes through the editor's
-`save-block-if-changed!`, which skips a save whose text equals the block's
-current title. The live check above still showed the edge being added, but
-this is the first thing to re-test if backlinks go missing after a Logseq
-upgrade.
+So `LogseqOperations` writes every `((uuid))` as `[[uuid]]` (lower-cased)
+before it reaches Logseq: `resolvePageRefs` does it for `createBlock`, the
+per-block path of `createBlocks` and `insertBlockTree`, `prependBlock` and a
+new page's `content` - and through them `append_to_today`, `create_task` and
+template instantiation - and `updateBlock` does it for new text. The insert
+then records the edge, and later saves keep it. No second request is needed.
+Only Logseq's own block-reference form is rewritten: `((` + a uuid + `))`,
+nothing else inside the parentheses.
+
+For `[[<block uuid>]]` the parser itself adds nothing (`page-name->map`
+returns nil for a uuid that names a non-page entity, so no page is created);
+the edge comes from the rebuild. That `[[<block uuid>]]` written over the API
+gets its edge from the insert is read from the source and **unverified live**:
+check `get_block_backlinks` on the target after `create_block "See ((A))"`.
+
+Reads turn the form back: `[[uuid]]` naming a page renders as `[[Title]]`,
+and one naming a block (no `:block/name`) as `((uuid))`, which round-trips
+through the write tools. Rendering a block's text as `[[Some text]]` would
+read as a page link and, written back, create that page.
 
 ## Child inserts land *before* existing children
 
@@ -742,12 +787,42 @@ Consequences:
   **you cannot reuse a title held by a page in the recycle bin.** Restore it,
   rename it, or erase it for good (below).
 
+Deleting also re-parents the page to Logseq's built-in, hidden **Recycle**
+page (`:block/name "recycle"`, `logseq.outliner.recycle/recycle-page-tx-data`)
+and records where it came from (`:logseq.property.recycle/original-parent`,
+`original-page`, `original-order`).
+
+`deletePage` reports success whatever happens: the API's `<delete!` catches
+and only logs errors, and the page op declines quietly for built-ins and
+hidden pages and only clears today's journal. `LogseqOperations.deletePage`
+therefore resolves the title to one live page first (refusing built-ins, a
+recycled page, or a title several live entities share), deletes it by uuid,
+and reads it back: gone means erased (a tag or property), `deleted-at` means
+recycled, anything else is an error.
+
 `LogseqOperations` covers the escape hatches: `listDeletedPages` shows the bin,
-`restorePage` removes the `deleted-at` stamp (and reads it back — the removal
-reports success even when discarded), and `renamePage` resolves the old title
-to the live page's uuid itself (so a recycled twin cannot be renamed by
-mistake), refuses a new title held by a live *or* recycled page, then verifies
-the rename by re-reading the page.
+`restorePage` calls Logseq's own restore, `logseq.Editor.restorePage(uuid)`
+(the `:restore-recycled` op behind the bin's Restore button), and
+`renamePage` resolves the old title to the live page's uuid itself (so a
+recycled twin cannot be renamed by mistake), refuses a new title held by a
+live *or* recycled page, then verifies the rename by re-reading the page.
+
+### Restoring needs `restorePage`, not removing `deleted-at`
+
+Removing the `deleted-at` stamp with `removeBlockProperty`, which this library
+used to do, only undoes half of the delete. Verified live on 2.0.4: the page
+lost its stamp but stayed parented to the Recycle page. It then looked live,
+yet `delete_page` on it reported success and did nothing, `purge_page` refused
+it as not in the bin, and `create_page` with its title returned the same
+entity. `logseq.Editor.restorePage(uuid)` (which returned `true`) removed the
+Recycle parent, after which delete and purge worked.
+
+The restore op (`restore-tx-data`) retracts the page's parent and order, puts
+it back under its original parent if that is still live, and clears
+`deleted-at`, `deleted-by-ref` and the recycle bookkeeping. `restorePage`
+reads back both halves - no `deleted-at`, and no Recycle parent - and also
+accepts a page in the half-restored state above, so running `restore_page` on
+one repairs it.
 
 ### Erasing a recycled page for good
 
@@ -930,6 +1005,30 @@ Logseq uses Datascript. Useful patterns for DB graphs:
  [?p :block/journal-day ?day]
  [?p :block/title ?title]]
 ```
+
+### A query needs at least one data pattern
+
+Logseq's datascript infers a query's missing `:in` from its clauses
+(`datascript.parser/default-in`): `[$]` if any data pattern (`[?e :attr ?v]`,
+nested ones included) is present, `[]` otherwise. The API always passes the
+database as an input, so a query made only of function and binding clauses is
+refused before it runs (verified on 2.0.4):
+
+```clojure
+;; HTTP 500 "Extra inputs passed, expected: [], got: 1"
+[:find (pull ?e [:block/title]) :where [(ground [4136 4137]) [?e ...]]]
+
+;; HTTP 500 "Where uses unknown source vars: [$]"
+[:find ?t :where [(ground [4136]) [?e ...]] [(get-else $ ?e :block/title "") ?t]]
+
+;; Works: one data pattern is enough
+[:find (pull ?e [:block/title]) :where [(ground [4136 4137]) [?e ...]] [?e :block/uuid _]]
+```
+
+Every entity a query is likely to want has a `:block/uuid`, which makes
+`[?e :block/uuid _]` a harmless pattern to add. The unit tests' fetch stubs
+refuse a query with no data pattern the same way, so such a query cannot pass
+a test.
 
 ### Query parameters are not supported over HTTP
 
@@ -1139,21 +1238,30 @@ A property page's choices are listed as its `Choices` line, in page order.
 Naming the values costs up to two queries per read: titles and types of the
 user properties involved (`[?p :db/ident ?i] [(contains? #{...} ?i)]`), and
 the entities the values point at, bound by id with
-`[(ground [123 456]) [?e ...]]` and pulled.
+`[(ground [123 456]) [?e ...]]`, kept to real entities with
+`[?e :block/uuid _]`, and pulled. That second pattern is what makes Logseq run
+the query at all (see
+[A query needs at least one data pattern](#a-query-needs-at-least-one-data-pattern));
+without it, every node, number, date and tag value was missing from reads. A
+value whose entity lookup fails anyway is shown as `(could not be loaded)`
+rather than left out.
 
 Two details of the serialization matter here:
 
 - Datascript's pull always fills in `:db/id`, so pulling an id with no datoms
-  gives `{"id": 7}`, not a missing row. A pulled map with nothing but `id` is
-  treated as "no such entity".
+  gives `{"id": 7}`, not a missing row. The `:block/uuid` pattern drops such
+  ids; a pulled map with nothing but `id` is treated as "no such entity" too.
 - `:block.temp/*` attributes (`has-children?`, `property-keys`) keep their
   full ident in the JSON (only `block`, `db` and `file` lose their namespace),
   and the API's `remove-hidden-properties` strips them only from maps with both
   a uuid and a title. Every Logseq namespace and sub-namespace (`logseq.*`,
   `block.*`, `db.*`, `file.*`) is hidden from reads for that reason.
 
-Everything in this section comes from the 2.0.4 bundle source; it has not yet
-been checked against a live graph.
+Most of this section comes from the 2.0.4 bundle source. The live check
+(2026-12-09) confirmed text and url values leaving the outline as labelled
+lines and block-level `·` lines; tags, node, number and date values rendered
+as described once a test shim added the data pattern to the entity lookup,
+which is the form the code now sends.
 
 ## Batch writes: `upsertNodes`
 
@@ -1171,9 +1279,9 @@ properties in one transaction. Schema:
   property; see [Creating user properties](#creating-user-properties-upsertnodes)
 
 `opts` accepts `{"dry-run": true}`. The call returns a human-readable summary
-(`"Added: {:page 1, :block 2}."`) and **not** the created uuids — look entities
-up by title afterwards if you need them. Editing pages, tags or properties is
-not supported yet.
+(`Added: {:page 1, :block 2}.`, as plain text rather than JSON) and **not** the
+created uuids — look entities up by title afterwards if you need them. Editing
+pages, tags or properties is not supported yet.
 
 ## Error semantics
 

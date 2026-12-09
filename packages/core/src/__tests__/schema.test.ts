@@ -3,6 +3,7 @@ import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations } from "../operations/index.js";
 import { tagNamespace } from "../operations/schema.js";
 import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "../errors.js";
+import { logseqResponse, refusedQueryResponse } from "./mocks.js";
 
 // =============================================================================
 // Fake graph
@@ -154,7 +155,7 @@ function fakeSchema(
   const calls: Array<{ method: string; args: unknown[] }> = [];
   let nextId = 900;
 
-  const answer = (value: unknown) => new Response(JSON.stringify(value ?? null), { status: 200 });
+  const answer = (value: unknown) => logseqResponse(value);
   const entityByUuid = (uuid: unknown) =>
     tags.find((t) => t.uuid === uuid) ?? properties.find((p) => p.uuid === uuid);
   const nodeByUuid = (uuid: unknown) => nodes.find((n) => uuidFor(n.id) === uuid);
@@ -304,6 +305,8 @@ function fakeSchema(
     const body = JSON.parse(init?.body as string) as { method: string; args: unknown[] };
     const { method, args } = body;
     calls.push({ method, args });
+    const refused = refusedQueryResponse(method, args);
+    if (refused) return refused;
 
     const intercepted = options.intercept?.(method, args);
     if (intercepted instanceof Response) return intercepted;

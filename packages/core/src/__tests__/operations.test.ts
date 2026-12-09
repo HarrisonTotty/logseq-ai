@@ -1,8 +1,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations } from "../operations/index.js";
-import { LogseqIndeterminateWriteError, LogseqValidationError } from "../errors.js";
-import { mockPage, mockBlock, mockGraph, createErrorFetch } from "./mocks.js";
+import { LogseqApiError, LogseqIndeterminateWriteError, LogseqValidationError } from "../errors.js";
+import {
+  mockPage,
+  mockBlock,
+  mockGraph,
+  createErrorFetch,
+  logseqResponse,
+  refusedQueryResponse,
+} from "./mocks.js";
 
 /**
  * Answers API calls from a per-method map. Values may be static or a function
@@ -44,13 +51,17 @@ function stubFetch(responses: Record<string, unknown>) {
       }
     }
 
+    // Logseq refuses some query shapes before running them; so does the stub.
+    const refused = refusedQueryResponse(body.method, body.args);
+    if (refused) return refused;
+
     const entry = Object.prototype.hasOwnProperty.call(table, body.method)
       ? table[body.method]
       : null;
 
     const value = typeof entry === "function" ? entry(body.args) : entry;
 
-    return new Response(JSON.stringify(value ?? null), { status: 200 });
+    return logseqResponse(value);
   };
 
   return { fetchImpl, calls };
@@ -888,8 +899,9 @@ describe("LogseqOperations", () => {
       expect(text).toContain("  codeRepository-AbC12: https://github.com/acme/app");
       expect(text).toContain("  · location-L1: Room 4");
       expect(text).not.toContain("- https://github.com/acme/app");
-      // The owner is an entity id nothing could name; an id is not a value.
-      expect(text).not.toContain("owner-Xy9");
+      // The owner is an entity id nothing could name: no id is shown, but
+      // neither is the property silently dropped.
+      expect(text).toContain("  owner-Xy9: (could not be loaded)");
     });
 
     it("gives get_page_with_context title-keyed properties and the same outline", async () => {
@@ -1430,73 +1442,248 @@ describe("LogseqOperations", () => {
     });
   });
 
-  describe("restorePage", () => {
-    const RECYCLED_UUID = "6a678ba2-0000-4000-8000-0000000000ee";
-
-    /** Dispatches the three restore queries: holders, entity, and re-check. */
-    const restoreQueries =
-      (opts: { stillDeleted?: boolean; liveTwin?: boolean }) => (args: unknown[]) => {
-        const q = String(args[0]);
-        if (q.includes(":block/name")) {
-          const rows = [holderRow(RECYCLED_UUID, "Test Page", { deletedAt: 1690000000000 })];
-          if (opts.liveTwin)
-            rows.push(holderRow("6a678ba2-0000-4000-8000-0000000000dd", "Test Page"));
-          return json(rows);
-        }
-        if (q.includes("get-else")) return json([["Test Page", 1690000000000]]);
-        // The post-removal re-check.
-        return json(opts.stillDeleted ? [[1690000000000]] : []);
-      };
-
-    it("removes the deleted-at stamp and verifies it is gone", async () => {
-      const removed: unknown[] = [];
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": restoreQueries({}),
-        "logseq.Editor.removeBlockProperty": (args) => {
-          removed.push(args);
-          return json(null);
-        },
+  /**
+   * One page and the graph state restore_page and delete_page care about: its
+   * deleted-at stamp, whether it is parented to the hidden Recycle page, and
+   * whether it exists at all. The API calls change that state the way Logseq
+   * 2.0.4 does.
+   */
+  function recycleGraph(
+    initial: {
+      kind?: "Page" | "Tag" | "Property" | "Journal";
+      deletedAt?: number;
+      underRecycle?: boolean;
+      builtIn?: boolean;
+      liveTwin?: boolean;
+      /** What deletePage does: recycle (pages), erase (tags), or nothing */
+      onDelete?: "recycle" | "erase" | "nothing";
+      /** What restorePage does: Logseq's full restore, or nothing */
+      onRestore?: "restore" | "nothing";
+    } = {}
+  ) {
+    const uuid = "6a678ba2-0000-4000-8000-0000000000ee";
+    const twin = "6a678ba2-0000-4000-8000-0000000000dd";
+    const page = {
+      exists: true,
+      deletedAt: initial.deletedAt,
+      underRecycle: initial.underRecycle ?? initial.deletedAt !== undefined,
+    };
+    const calls: Array<{ method: string; args: unknown[] }> = [];
+    const row = () =>
+      holderRow(uuid, "Test Page", {
+        ...(page.deletedAt !== undefined ? { deletedAt: page.deletedAt } : {}),
+        ...(initial.builtIn ? { builtIn: true } : {}),
+        kind: initial.kind === "Journal" || !initial.kind ? "Page" : initial.kind,
       });
-      global.fetch = fetchImpl as typeof fetch;
+
+    const fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
+      calls.push(body);
+      const refused = refusedQueryResponse(body.method, body.args);
+      if (refused) return refused;
+
+      switch (body.method) {
+        case "logseq.Editor.checkCurrentIsDbGraph":
+          return json(true);
+        case "logseq.DB.datascriptQuery": {
+          const q = String(body.args[0]);
+          if (!page.exists) return json([]);
+          if (q.includes("{:block/parent")) {
+            return json([
+              [
+                {
+                  title: "Test Page",
+                  ...(page.deletedAt !== undefined
+                    ? { ":logseq.property/deleted-at": page.deletedAt }
+                    : {}),
+                  ...(page.underRecycle
+                    ? { parent: { name: "recycle", ":logseq.property/built-in?": true } }
+                    : {}),
+                },
+              ],
+            ]);
+          }
+          if (q.includes(':block/name "test page"')) {
+            return json(initial.liveTwin ? [row(), holderRow(twin, "Test Page")] : [row()]);
+          }
+          if (q.includes(`#uuid "${uuid}"`)) {
+            const holder = row();
+            if (initial.kind === "Journal") {
+              holder[0]["tags"] = [{ ident: ":logseq.class/Journal" }];
+            }
+            return json([holder]);
+          }
+          return json([]);
+        }
+        case "logseq.Editor.deletePage": {
+          const effect = initial.onDelete ?? (page.underRecycle ? "nothing" : "recycle");
+          if (effect === "recycle")
+            Object.assign(page, { deletedAt: 1765238400000, underRecycle: true });
+          if (effect === "erase") page.exists = false;
+          return json(null);
+        }
+        case "logseq.Editor.restorePage": {
+          if ((initial.onRestore ?? "restore") === "restore") {
+            Object.assign(page, { deletedAt: undefined, underRecycle: false });
+          }
+          return json(true);
+        }
+        case "logseq.Editor.removeBlockProperty":
+          // What the old restore did: the stamp goes, the Recycle parent stays.
+          page.deletedAt = undefined;
+          return json(null);
+        default:
+          return json(null);
+      }
+    };
+
+    return { fetchImpl, calls, page, uuid };
+  }
+
+  const writes = (calls: Array<{ method: string }>) =>
+    calls
+      .map((c) => c.method)
+      .filter(
+        (m) => m !== "logseq.DB.datascriptQuery" && m !== "logseq.Editor.checkCurrentIsDbGraph"
+      );
+
+  describe("restorePage", () => {
+    it("restores through Logseq's restorePage and reads both halves back", async () => {
+      const graph = recycleGraph({ deletedAt: 1690000000000 });
+      global.fetch = graph.fetchImpl as typeof fetch;
 
       const result = await ops.restorePage("Test Page");
-      expect(result).toEqual({ name: "Test Page", uuid: RECYCLED_UUID });
-      expect(removed).toEqual([[RECYCLED_UUID, "logseq.property/deleted-at"]]);
+
+      expect(result).toEqual({ name: "Test Page", uuid: graph.uuid });
+      expect(writes(graph.calls)).toEqual(["logseq.Editor.restorePage"]);
+      expect(graph.calls.find((c) => c.method === "logseq.Editor.restorePage")?.args).toEqual([
+        graph.uuid,
+      ]);
+      expect(graph.page).toMatchObject({ deletedAt: undefined, underRecycle: false });
+    });
+
+    // The state the old restore (removing deleted-at by hand) left behind.
+    it("repairs a page left parented to the Recycle page", async () => {
+      const graph = recycleGraph({ underRecycle: true });
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await ops.restorePage("Test Page");
+
+      expect(writes(graph.calls)).toEqual(["logseq.Editor.restorePage"]);
+      expect(graph.page.underRecycle).toBe(false);
+    });
+
+    it("refuses a page that is not in the recycle bin", async () => {
+      const graph = recycleGraph({});
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await expect(ops.restorePage(graph.uuid)).rejects.toThrow("not in the recycle bin");
+      expect(writes(graph.calls)).toEqual([]);
     });
 
     it("throws not-found when nothing recycled has the title", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) => {
-          const q = String(args[0]);
-          return json(q.includes(":block/name") ? [] : []);
-        },
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      const graph = recycleGraph({});
+      global.fetch = graph.fetchImpl as typeof fetch;
 
       await expect(ops.restorePage("Test Page")).rejects.toThrow("not found");
     });
 
     it("refuses when a live page holds the same title", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": restoreQueries({ liveTwin: true }),
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      const graph = recycleGraph({ deletedAt: 1690000000000, liveTwin: true });
+      global.fetch = graph.fetchImpl as typeof fetch;
 
       await expect(ops.restorePage("Test Page")).rejects.toThrow("duplicate");
+      expect(writes(graph.calls)).toEqual([]);
     });
 
     it("reports a restore Logseq quietly discarded", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": restoreQueries({ stillDeleted: true }),
-        "logseq.Editor.removeBlockProperty": () => json(null),
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      const graph = recycleGraph({ deletedAt: 1690000000000, onRestore: "nothing" });
+      global.fetch = graph.fetchImpl as typeof fetch;
 
       await expect(ops.restorePage("Test Page")).rejects.toThrow("still in the recycle bin");
+    });
+  });
+
+  describe("deletePage", () => {
+    it("deletes by uuid and reports the page recycled", async () => {
+      const graph = recycleGraph({});
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      const result = await ops.deletePage("Test Page");
+
+      expect(result).toEqual({
+        name: "Test Page",
+        uuid: graph.uuid,
+        kind: "page",
+        outcome: "recycled",
+      });
+      expect(graph.calls.find((c) => c.method === "logseq.Editor.deletePage")?.args).toEqual([
+        graph.uuid,
+      ]);
+    });
+
+    it("reports a tag Logseq erased instead of recycling", async () => {
+      const graph = recycleGraph({ kind: "Tag", onDelete: "erase" });
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      expect(await ops.deletePage("Test Page")).toMatchObject({ kind: "tag", outcome: "erased" });
+    });
+
+    // The live failure: after the old restore, delete_page said "Deleted" and
+    // nothing happened.
+    it("reports a delete Logseq quietly skipped, naming the Recycle parent", async () => {
+      const graph = recycleGraph({ underRecycle: true });
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      const error = (await ops.deletePage("Test Page").catch((e: unknown) => e)) as Error;
+
+      expect(error).toBeInstanceOf(LogseqApiError);
+      expect(error.message).toMatch(/still live/);
+      expect(error.message).toMatch(/restore_page/);
+    });
+
+    it("explains a journal page Logseq would not delete", async () => {
+      const graph = recycleGraph({ kind: "Journal", onDelete: "nothing" });
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await expect(ops.deletePage(graph.uuid)).rejects.toThrow(/today's journal/);
+    });
+
+    it("refuses built-in and recycled pages before any write", async () => {
+      const builtIn = recycleGraph({ builtIn: true });
+      global.fetch = builtIn.fetchImpl as typeof fetch;
+      await expect(ops.deletePage("Test Page")).rejects.toThrow(/built into Logseq/);
+      expect(writes(builtIn.calls)).toEqual([]);
+
+      const recycled = recycleGraph({ deletedAt: 1690000000000 });
+      global.fetch = recycled.fetchImpl as typeof fetch;
+      await expect(ops.deletePage(recycled.uuid)).rejects.toThrow(/purge_page/);
+      expect(writes(recycled.calls)).toEqual([]);
+    });
+
+    it("refuses a title several live entities share", async () => {
+      const graph = recycleGraph({ liveTwin: true });
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await expect(ops.deletePage("Test Page")).rejects.toThrow(/share this title/);
+      expect(writes(graph.calls)).toEqual([]);
+    });
+
+    it("throws not-found for a page that does not exist", async () => {
+      const graph = recycleGraph({});
+      graph.page.exists = false;
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await expect(ops.deletePage("Test Page")).rejects.toThrow("not found");
+    });
+
+    it("restores and deletes again round trip", async () => {
+      const graph = recycleGraph({});
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await ops.deletePage("Test Page");
+      await ops.restorePage("Test Page");
+      expect(await ops.deletePage("Test Page")).toMatchObject({ outcome: "recycled" });
     });
   });
 
@@ -2353,12 +2540,15 @@ describe("LogseqOperations", () => {
   // :block/refs edge, so the referenced block shows no backlink. Re-saving the
   // block with updateBlock and the same text adds the edge.
   describe("block references", () => {
+    // Logseq 2.0.4 rebuilds a block's text refs from [[uuid]] only, so a block
+    // reference is written the way Logseq's editor writes one.
     const BLOCK_REF = `See ((${TARGET_UUID}))`;
+    const NODE_REF = `See [[${TARGET_UUID}]]`;
     const MATROID = { id: 2, uuid: MATROID_UUID, name: "matroid", title: "Matroid" };
 
     const methodsUsed = (calls: Array<{ method: string }>) => calls.map((c) => c.method);
-    const resaves = (calls: Array<{ method: string; args: unknown[] }>) =>
-      calls.filter((c) => c.method === "logseq.Editor.updateBlock").map((c) => c.args);
+    const sentText = (calls: Array<{ method: string; args: unknown[] }>, method: string) =>
+      calls.filter((c) => c.method === method).map((c) => c.args[1]);
 
     it.each([
       ["appended to a page", { pageName: "Page" }, "logseq.Editor.appendBlockInPage"],
@@ -2368,74 +2558,45 @@ describe("LogseqOperations", () => {
         { parentBlockUuid: PARENT_UUID, before: true },
         "logseq.Editor.insertBlock",
       ],
-    ])("re-saves a block %s", async (_label, destination, insertMethod) => {
+    ])("writes ((uuid)) as [[uuid]] for a block %s", async (_label, destination, insertMethod) => {
       const { fetchImpl, calls } = stubFetch({
         "logseq.DB.datascriptQuery": [],
-        [insertMethod]: { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+        [insertMethod]: { id: 7, uuid: INSERTED_UUID, title: NODE_REF },
       });
       global.fetch = fetchImpl as typeof fetch;
 
       await ops.createBlock({ ...destination, content: BLOCK_REF });
 
-      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
-      const methods = methodsUsed(calls);
-      expect(methods.indexOf("logseq.Editor.updateBlock")).toBeGreaterThan(
-        methods.indexOf(insertMethod)
-      );
+      expect(sentText(calls, insertMethod)).toEqual([NODE_REF]);
+      // The insert records the edge itself; a same-text re-save is a no-op in
+      // Logseq (save-block-if-changed!) and would add nothing.
+      expect(methodsUsed(calls)).not.toContain("logseq.Editor.updateBlock");
     });
 
-    it("re-saves the text exactly as inserted, page references resolved", async () => {
+    // The live failure: #[[<tag uuid>]] made Logseq mint a tag titled with the
+    // uuid and tag the block with it instead.
+    it("resolves page references but leaves tags to Logseq by title", async () => {
       const { fetchImpl, calls } = stubFetch({
         "logseq.Editor.getPage": (args: unknown[]) => (args[0] === "Matroid" ? MATROID : null),
         "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: "x" },
       });
       global.fetch = fetchImpl as typeof fetch;
 
-      await ops.createBlock({ pageName: "Page", content: `[[Matroid]] per ((${TARGET_UUID}))` });
-
-      const written = `[[${MATROID_UUID}]] per ((${TARGET_UUID}))`;
-      const append = calls.find((c) => c.method === "logseq.Editor.appendBlockInPage");
-      expect(append?.args[1]).toBe(written);
-      expect(resaves(calls)).toEqual([[INSERTED_UUID, written]]);
-    });
-
-    // Replays the verified insert-then-save sequence before anything else
-    // touches the block.
-    it("re-saves before tagging the block", async () => {
-      const { fetchImpl, calls } = stubFetch({
-        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+      await ops.createBlock({
+        pageName: "Page",
+        content: `mix [[Matroid]] #[[Matroid]] #[[Big Tag]] ((${TARGET_UUID}))`,
       });
-      global.fetch = fetchImpl as typeof fetch;
 
-      await ops.createBlock({ pageName: "Page", content: BLOCK_REF, tags: ["Tool"] });
-
-      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
-      const methods = methodsUsed(calls);
-      expect(methods).toContain("logseq.Editor.addBlockTag");
-      expect(methods.indexOf("logseq.Editor.updateBlock")).toBeLessThan(
-        methods.indexOf("logseq.Editor.addBlockTag")
-      );
-    });
-
-    // Page references and tags get their edges from the insert itself; only a
-    // block reference needs the second request.
-    it.each([
-      ["plain text", "Nothing to link"],
-      ["a page reference", `See [[${MATROID_UUID}]]`],
-      ["a tag", "Tagged #Tool"],
-      ["parentheses around a non-uuid", "((not a uuid))"],
-    ])("does not re-save %s", async (_label, content) => {
-      const { fetchImpl, calls } = stubFetch({
-        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: content },
-      });
-      global.fetch = fetchImpl as typeof fetch;
-
-      await ops.createBlock({ pageName: "Page", content });
-
+      expect(sentText(calls, "logseq.Editor.appendBlockInPage")).toEqual([
+        `mix [[${MATROID_UUID}]] #[[Matroid]] #[[Big Tag]] [[${TARGET_UUID}]]`,
+      ]);
+      const lookups = calls.filter((c) => c.method === "logseq.Editor.getPage");
+      expect(lookups.map((c) => c.args[0])).toEqual(["Matroid"]);
+      expect(methodsUsed(calls)).not.toContain("logseq.Editor.createPage");
       expect(methodsUsed(calls)).not.toContain("logseq.Editor.updateBlock");
     });
 
-    it("re-saves each block of a tree that holds one, and only those", async () => {
+    it("writes block references in every block of a tree", async () => {
       let inserted = 0;
       const insertedUuid = (n: number) => `6a678e27-0000-4000-8000-00000000010${n}`;
       const { fetchImpl, calls } = stubFetch({
@@ -2457,95 +2618,91 @@ describe("LogseqOperations", () => {
         { content: `Last ((${TARGET_UUID}))` },
       ]);
 
-      // Insert order: Plain (1), Plain child (2), Child (3), Last (4). The
-      // first root is the anchor, written through createBlock.
       expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
-      expect(resaves(calls)).toEqual([
-        [ANCHOR_UUID, `Intro ((${TARGET_UUID}))`],
-        [insertedUuid(3), `Child ((${TARGET_UUID}))`],
-        [insertedUuid(4), `Last ((${TARGET_UUID}))`],
+      expect(sentText(calls, "logseq.Editor.appendBlockInPage")).toEqual([
+        `Intro [[${TARGET_UUID}]]`,
       ]);
+      expect(sentText(calls, "logseq.Editor.insertBlock")).toEqual([
+        "Plain",
+        "Plain child",
+        `Child [[${TARGET_UUID}]]`,
+        `Last [[${TARGET_UUID}]]`,
+      ]);
+      expect(methodsUsed(calls)).not.toContain("logseq.Editor.updateBlock");
     });
 
-    it("re-saves a tree nested under an existing block", async () => {
+    it("writes block references in a tree nested under an existing block", async () => {
       const { fetchImpl, calls } = stubFetch({
         "logseq.Editor.getBlock": { id: 7, uuid: PARENT_UUID, title: "## Section" },
         "logseq.DB.datascriptQuery": [],
-        "logseq.Editor.insertBlock": { id: 8, uuid: INSERTED_UUID, title: BLOCK_REF },
+        "logseq.Editor.insertBlock": { id: 8, uuid: INSERTED_UUID, title: NODE_REF },
       });
       global.fetch = fetchImpl as typeof fetch;
 
       await ops.createBlocks({ parentBlockUuid: PARENT_UUID, blocks: [{ content: BLOCK_REF }] });
 
-      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+      expect(sentText(calls, "logseq.Editor.insertBlock")).toEqual([NODE_REF]);
     });
 
-    it("re-saves a page's initial content", async () => {
+    it("writes block references in a page's initial content", async () => {
       const { fetchImpl, calls } = stubFetch({
         "logseq.Editor.createPage": { id: 1, uuid: PAGE_UUID, title: "Notes" },
-        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: NODE_REF },
       });
       global.fetch = fetchImpl as typeof fetch;
 
       await ops.createPage({ pageName: "Notes", content: BLOCK_REF });
 
-      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+      expect(sentText(calls, "logseq.Editor.appendBlockInPage")).toEqual([NODE_REF]);
+      expect(methodsUsed(calls)).not.toContain("logseq.Editor.updateBlock");
     });
 
-    it("re-saves a prepended block", async () => {
+    it("writes block references in a prepended block", async () => {
       const { fetchImpl, calls } = stubFetch({
-        "logseq.Editor.prependBlockInPage": { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+        "logseq.Editor.prependBlockInPage": { id: 7, uuid: INSERTED_UUID, title: NODE_REF },
       });
       global.fetch = fetchImpl as typeof fetch;
 
       await ops.prependBlock("Page", BLOCK_REF);
 
-      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+      expect(sentText(calls, "logseq.Editor.prependBlockInPage")).toEqual([NODE_REF]);
+      expect(methodsUsed(calls)).not.toContain("logseq.Editor.updateBlock");
     });
 
-    it("names the written block when the re-save fails", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.appendBlockInPage": () =>
-          json({ id: 7, uuid: INSERTED_UUID, title: BLOCK_REF }),
-        "logseq.Editor.updateBlock": () => handlerError("boom"),
+    // Saved as ((uuid)), an edge the block already had would be retracted by
+    // Logseq's ref rebuild, which only sees [[uuid]].
+    it("writes block references in update_block's new text", async () => {
+      const { fetchImpl, calls } = stubFetch({});
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.updateBlock({ uuid: INSERTED_UUID, content: `${BLOCK_REF} again` });
+
+      expect(calls.find((c) => c.method === "logseq.Editor.updateBlock")?.args).toEqual([
+        INSERTED_UUID,
+        `${NODE_REF} again`,
+      ]);
+    });
+
+    it("reads a reference to a block back as ((uuid))", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": [
+          [TARGET_UUID, "the referenced block", ""],
+          [MATROID_UUID, "Matroid", "matroid"],
+        ],
       });
       global.fetch = fetchImpl as typeof fetch;
 
-      const error = (await ops
-        .createBlock({ pageName: "Page", content: BLOCK_REF })
-        .catch((e: unknown) => e)) as Error;
-
-      expect(error.message).toMatch(/boom/);
-      expect(error.message).toContain(INSERTED_UUID);
-      expect(error.message).toMatch(/no backlink/);
-      expect(error.message).toMatch(/update_block/);
-      expect(error.message).toMatch(/rather than writing it again/);
-      expect(error.message).not.toMatch(/other block/);
-    });
-
-    it("also names the blocks a tree already wrote when a re-save fails", async () => {
-      let inserted = 0;
-      const insertedUuid = (n: number) => `6a678e27-0000-4000-8000-00000000010${n}`;
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.Editor.getPage": () => json({ id: 1, uuid: PAGE_UUID, title: "Page" }),
-        "logseq.Editor.getPageBlocksTree": () => json([]),
-        "logseq.Editor.appendBlockInPage": () => json({ id: 5, uuid: ANCHOR_UUID, title: "First" }),
-        "logseq.Editor.insertBlock": () => {
-          inserted += 1;
-          return json({ id: 10 + inserted, uuid: insertedUuid(inserted), title: "x" });
+      const text = await ops.renderBlocks([
+        {
+          id: 7,
+          uuid: INSERTED_UUID,
+          title: `${NODE_REF} on [[${MATROID_UUID}]]`,
+          parent: { id: 1 },
+          page: { id: 1 },
         },
-        "logseq.Editor.updateBlock": () => handlerError("boom"),
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      ]);
 
-      const error = (await ops
-        .createBlocks("Page", [{ content: "First" }, { content: "Plain" }, { content: BLOCK_REF }])
-        .catch((e: unknown) => e)) as Error;
-
-      expect(error.message).toContain(insertedUuid(2));
-      expect(error.message).toMatch(/1 other block\(s\) from this write are also already there/);
-      expect(error.message).toContain(insertedUuid(1));
+      expect(text).toBe(`- ${BLOCK_REF} on [[Matroid]]`);
     });
   });
 

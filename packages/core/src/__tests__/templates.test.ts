@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations } from "../operations/index.js";
+import { refusedQueryResponse } from "./mocks.js";
 
 /**
  * Answers datascript queries by matching on distinctive fragments of the query
@@ -17,6 +18,8 @@ function stubFetch(responses: Record<string, unknown>) {
   const fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
     const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
     calls.push({ method: body.method, args: body.args });
+    const refused = refusedQueryResponse(body.method, body.args);
+    if (refused) return refused;
 
     // The operations layer composes getPage + getPageBlocksTree, but fixtures
     // stay written as a single {entity, blocks} page shape.
@@ -283,7 +286,7 @@ describe("template operations", () => {
       ["append", {}],
       ["prepend", { insertPosition: "prepend" as const }],
       ["under-heading", { insertPosition: "under-heading" as const, heading: "## Log" }],
-    ])("re-saves blocks that gain a block reference (%s)", async (_label, position) => {
+    ])("writes variables' block refs as [[uuid]] (%s)", async (_label, position) => {
       const ref = "((99999999-9999-4999-8999-999999999999))";
       const written = (args: unknown[]) => ({
         id: 9,
@@ -310,14 +313,19 @@ describe("template operations", () => {
         ...position,
       });
 
-      const resaves = calls
-        .filter((c) => c.method === "logseq.Editor.updateBlock")
-        .map((c) => c.args[1]);
-      expect(resaves.sort()).toEqual([`## Agenda for ${ref}`, `Owner: ${ref}`]);
-      // Every re-save targets the block its own insert returned.
-      for (const call of calls.filter((c) => c.method === "logseq.Editor.updateBlock")) {
-        expect(call.args[0]).toBe(`uuid-of ${String(call.args[1])}`);
-      }
+      const inserts = new Set([
+        "logseq.Editor.appendBlockInPage",
+        "logseq.Editor.prependBlockInPage",
+        "logseq.Editor.insertBlock",
+      ]);
+      const sent = calls.filter((c) => inserts.has(c.method)).map((c) => String(c.args[1]));
+      const nodeRef = "[[99999999-9999-4999-8999-999999999999]]";
+      expect(sent.filter((text) => text.includes("99999999")).sort()).toEqual([
+        `## Agenda for ${nodeRef}`,
+        `Owner: ${nodeRef}`,
+      ]);
+      expect(sent.some((text) => text.includes(ref))).toBe(false);
+      expect(calls.some((c) => c.method === "logseq.Editor.updateBlock")).toBe(false);
     });
 
     it("throws when the requested heading is absent", async () => {

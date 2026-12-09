@@ -1,12 +1,15 @@
 /**
- * Page-reference handling for DB graphs.
+ * Reference handling for DB graphs.
  *
  * @remarks
- * A DB graph stores `[[Page]]` references by uuid, not by title: the block's
+ * A DB graph stores references by uuid, not by title: the block's
  * `:block/title` holds `[[6a678ba2-...]]` and a `:block/refs` edge points at the
- * target page. Titles only exist in what a human types and in what gets rendered
- * back out, so this module handles both directions - resolving titles to uuids
- * before a write, and uuids back to titles when reading.
+ * target. That one form covers pages *and* blocks - Logseq's own editor writes
+ * a block reference picked from `((` search as `[[<block uuid>]]`
+ * (`frontend.util.ref/->block-ref` in 2.0.4). Titles only exist in what a
+ * human types and in what gets rendered back out, so this module handles both
+ * directions - resolving titles to uuids before a write, and uuids back to
+ * titles (or `((uuid))` for blocks) when reading.
  * @module
  */
 
@@ -14,6 +17,12 @@ import type { BlockNode } from "../types.js";
 
 /** Matches `[[anything]]`, capturing the inner text. */
 const PAGE_REF_PATTERN = /\[\[([^\][]+)\]\]/g;
+
+/**
+ * Matches `[[anything]]` with the `#` of a tag in front of it, if any:
+ * group 1 is `"#"` or empty, group 2 the inner text.
+ */
+const REF_OR_TAG_PATTERN = /(#?)\[\[([^\][]+)\]\]/g;
 
 const UUID_PATTERN =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -33,14 +42,22 @@ export function isUuid(value: string): boolean {
  * Refs that already hold a uuid are skipped - they are resolved by definition.
  * Titles are deduplicated case-insensitively, since Logseq treats page titles
  * that way; the first spelling encountered is the one returned.
+ *
+ * Tags (`#[[Big Tag]]`) are skipped too: Logseq has to see a tag by its
+ * title. Its parser looks a tag up by title only, so `#[[<uuid>]]` made it
+ * mint a new tag *titled* with that uuid (`:user.class/NUM-<uuid>-...`) and
+ * tag the block with that instead (seen on Logseq 2.0.4). Given the title, it
+ * finds the existing tag, or creates a tag rather than a plain page, and
+ * stores the reference as `#[[<uuid>]]` itself.
  */
 export function collectPageRefTitles(nodes: BlockNode[]): string[] {
   const seen = new Map<string, string>();
 
   const visit = (list: BlockNode[]): void => {
     for (const node of list) {
-      for (const match of node.content.matchAll(PAGE_REF_PATTERN)) {
-        const trimmed = (match[1] ?? "").trim();
+      for (const match of node.content.matchAll(REF_OR_TAG_PATTERN)) {
+        if (match[1] === "#") continue;
+        const trimmed = (match[2] ?? "").trim();
         if (!trimmed || isUuid(trimmed)) continue;
         const key = trimmed.toLowerCase();
         if (!seen.has(key)) seen.set(key, trimmed);
@@ -62,17 +79,22 @@ export function collectPageRefTitles(nodes: BlockNode[]): string[] {
  *
  * @remarks
  * A title with no entry in the map is left as written, so a partially resolved
- * tree stays readable rather than losing the reference.
+ * tree stays readable rather than losing the reference. Tags (`#[[Title]]`)
+ * are never rewritten; see {@link collectPageRefTitles}.
  */
 export function rewritePageRefs(
   nodes: BlockNode[],
   uuidsByTitle: Map<string, string>
 ): BlockNode[] {
   return nodes.map((node) => {
-    const content = node.content.replace(PAGE_REF_PATTERN, (match, title: string) => {
-      const uuid = uuidsByTitle.get(title.trim().toLowerCase());
-      return uuid ? `[[${uuid}]]` : match;
-    });
+    const content = node.content.replace(
+      REF_OR_TAG_PATTERN,
+      (match, hash: string, title: string) => {
+        if (hash === "#") return match;
+        const uuid = uuidsByTitle.get(title.trim().toLowerCase());
+        return uuid ? `[[${uuid}]]` : match;
+      }
+    );
 
     return node.children
       ? { content, children: rewritePageRefs(node.children, uuidsByTitle) }
@@ -104,23 +126,47 @@ export function hasRefMarkup(nodes: BlockNode[]): boolean {
 }
 
 /**
- * Matches a `((uuid))` block reference.
+ * Matches a `((uuid))` block reference, capturing the uuid.
  *
  * @remarks
  * Mirrors Logseq's own `block-ref-re` (`logseq.common.util.block-ref`): hex
- * digits of either case, nothing else between the parentheses. Text that does
- * not match is never turned into a `:block/refs` edge, so it needs no re-save.
+ * digits of either case, nothing else between the parentheses.
  */
 const BLOCK_REF_PATTERN =
-  /\(\([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\)\)/;
+  /\(\(([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\)\)/g;
 
 /**
- * Whether block text contains a `((uuid))` block reference.
+ * Rewrites `((uuid))` block references to `[[uuid]]`, the form a DB graph
+ * stores and links.
  *
- * @see {@link LogseqOperations.linkBlockRefs} for why this matters on write.
+ * @param content - Block text about to be written
+ * @returns The text with every block reference in node-reference form; the
+ *   uuid is lower-cased, as Logseq stores uuids
+ *
+ * @remarks
+ * Logseq 2.0.4 derives a block's text references from `[[uuid]]` alone: after
+ * every write its pipeline rebuilds `:block/refs` from the `[[uuid]]`s in the
+ * title (`block-content-refs`), whatever entity each names. `((uuid))` is the
+ * file-graph syntax. Inserted as is, it got no `:block/refs` edge at all; a
+ * save of changed text could add one, which the next save took away again,
+ * and `updateBlock` skips a save whose text is unchanged. Written as
+ * `[[uuid]]`, as Logseq's editor writes a reference picked from `((` search,
+ * the reference gets its edge from the insert and keeps it through edits.
  */
-export function hasBlockRef(content: string): boolean {
-  return BLOCK_REF_PATTERN.test(content);
+export function toNodeRefs(content: string): string {
+  return content.replace(BLOCK_REF_PATTERN, (_match, uuid: string) => `[[${uuid.toLowerCase()}]]`);
+}
+
+/**
+ * Applies {@link toNodeRefs} to every block of a tree.
+ *
+ * @returns A new tree; the input is not modified
+ */
+export function rewriteBlockRefs(nodes: BlockNode[]): BlockNode[] {
+  return nodes.map((node) => {
+    const content = toNodeRefs(node.content);
+    return node.children ? { content, children: rewriteBlockRefs(node.children) } : { content };
+  });
 }
 
 /**
@@ -140,15 +186,27 @@ export function collectRefUuids(text: string): string[] {
  *
  * @param text - Rendered block text
  * @param titlesByUuid - Page titles keyed by uuid
+ * @param blockUuids - Uuids that name blocks rather than pages; their
+ *   references are shown as `((uuid))`
  *
  * @remarks
  * A uuid with no known title is left alone. That happens when the reference
  * points at something the lookup did not return - a deleted page, most often -
  * and showing the raw uuid beats silently dropping the link.
+ *
+ * A block is shown by uuid, not by its text: `[[Some block text]]` would read
+ * as a link to a page of that title, and writing it back would create one.
+ * `((uuid))` is the form the write tools accept for a block reference.
  */
-export function replaceRefUuids(text: string, titlesByUuid: Map<string, string>): string {
-  return text.replace(PAGE_REF_PATTERN, (match, inner: string) => {
-    const title = titlesByUuid.get(inner.trim());
-    return title ? `[[${title}]]` : match;
+export function replaceRefUuids(
+  text: string,
+  titlesByUuid: Map<string, string>,
+  blockUuids: ReadonlySet<string> = new Set()
+): string {
+  return text.replace(REF_OR_TAG_PATTERN, (match, hash: string, inner: string) => {
+    const uuid = inner.trim();
+    if (!hash && blockUuids.has(uuid)) return `((${uuid}))`;
+    const title = titlesByUuid.get(uuid);
+    return title ? `${hash}[[${title}]]` : match;
   });
 }

@@ -282,6 +282,24 @@ describe("Page handlers", () => {
     expect(result.content[0]?.text).toContain("not in the recycle bin");
   });
 
+  it("reports what delete_page did, as core read it back", async () => {
+    const ops = makeStubOps();
+    const recycled = await callText(ops, "delete_page", { pageName: "Meeting Notes" });
+    expect(recycled).toContain(`Deleted page: ${PAGE.title} (uuid ${PAGE.uuid}), moved to the`);
+    expect(recycled).toContain("restore_page");
+
+    ops.deletePage.mockResolvedValue({
+      name: "Person",
+      uuid: PAGE.uuid,
+      kind: "tag",
+      outcome: "erased",
+    });
+    const erased = await callText(ops, "delete_page", { pageName: "Person" });
+    expect(erased).toContain("Deleted tag: Person");
+    expect(erased).toContain("cannot be restored and its title is free again");
+    expect(erased).not.toContain("recycle bin -");
+  });
+
   it("points delete_page and list_deleted_pages at purge_page", async () => {
     const ops = makeStubOps();
     expect(await callText(ops, "delete_page", { pageName: "Meeting Notes" })).toContain(

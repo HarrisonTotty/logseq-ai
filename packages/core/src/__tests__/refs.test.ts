@@ -2,11 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   collectPageRefTitles,
   collectRefUuids,
-  hasBlockRef,
   hasRefMarkup,
   isUuid,
   replaceRefUuids,
+  rewriteBlockRefs,
   rewritePageRefs,
+  toNodeRefs,
 } from "../operations/refs.js";
 
 const MATROID = "6a678ba2-0000-4000-8000-000000000002";
@@ -57,6 +58,14 @@ describe("collectPageRefTitles", () => {
   it("trims surrounding whitespace", () => {
     expect(collectPageRefTitles([{ content: "[[ Matroid ]]" }])).toEqual(["Matroid"]);
   });
+
+  // Logseq looks a tag up by title only; given #[[<uuid>]] it minted a new tag
+  // titled with the uuid (Logseq 2.0.4).
+  it("skips tags, which Logseq has to see by title", () => {
+    expect(
+      collectPageRefTitles([{ content: "[[Matroid]] #[[Matroid Theory]] #Polytope" }])
+    ).toEqual(["Matroid"]);
+  });
 });
 
 describe("rewritePageRefs", () => {
@@ -93,6 +102,12 @@ describe("rewritePageRefs", () => {
     rewritePageRefs(nodes, resolved);
     expect(nodes[0]?.content).toBe("[[Matroid]]");
   });
+
+  it("leaves a tag by title even when the title resolves", () => {
+    expect(rewritePageRefs([{ content: "mix [[Matroid]] #[[Matroid]]" }], resolved)).toEqual([
+      { content: `mix [[${MATROID}]] #[[Matroid]]` },
+    ]);
+  });
 });
 
 describe("hasRefMarkup", () => {
@@ -128,15 +143,20 @@ describe("hasRefMarkup", () => {
   });
 });
 
-describe("hasBlockRef", () => {
-  // Only this form gets a :block/refs edge from a re-save, so only this form
-  // is worth the extra request.
+describe("toNodeRefs", () => {
+  // Logseq 2.0.4 links a block's text references only from [[uuid]], which is
+  // also how its editor writes a block reference.
   it.each([
-    ["a block reference", `See ((${MATROID}))`],
-    ["an upper-case uuid", `See ((${MATROID.toUpperCase()}))`],
-    ["a reference mid-sentence", `Per ((${MATROID})), and [[${POLYTOPE}]] too`],
-  ])("is true for %s", (_label, content) => {
-    expect(hasBlockRef(content)).toBe(true);
+    ["a block reference", `See ((${MATROID}))`, `See [[${MATROID}]]`],
+    ["a reference at the end", `((${MATROID}))`, `[[${MATROID}]]`],
+    ["an upper-case uuid", `See ((${MATROID.toUpperCase()}))`, `See [[${MATROID}]]`],
+    [
+      "several references",
+      `Per ((${MATROID})), and ((${POLYTOPE})) too`,
+      `Per [[${MATROID}]], and [[${POLYTOPE}]] too`,
+    ],
+  ])("rewrites %s", (_label, content, expected) => {
+    expect(toNodeRefs(content)).toBe(expected);
   });
 
   it.each([
@@ -146,8 +166,17 @@ describe("hasBlockRef", () => {
     ["double parentheses around a non-uuid", "((not a uuid))"],
     ["padding inside the parentheses", `(( ${MATROID} ))`],
     ["single parentheses", `(${MATROID})`],
-  ])("is false for %s", (_label, content) => {
-    expect(hasBlockRef(content)).toBe(false);
+  ])("leaves %s alone", (_label, content) => {
+    expect(toNodeRefs(content)).toBe(content);
+  });
+
+  it("rewrites a whole tree without touching the input", () => {
+    const nodes = [{ content: `a ((${MATROID}))`, children: [{ content: `b ((${POLYTOPE}))` }] }];
+
+    expect(rewriteBlockRefs(nodes)).toEqual([
+      { content: `a [[${MATROID}]]`, children: [{ content: `b [[${POLYTOPE}]]` }] },
+    ]);
+    expect(nodes[0]?.content).toBe(`a ((${MATROID}))`);
   });
 });
 
@@ -173,5 +202,23 @@ describe("replaceRefUuids", () => {
 
   it("leaves a uuid alone when no title is known", () => {
     expect(replaceRefUuids(`See [[${MATROID}]]`, new Map())).toBe(`See [[${MATROID}]]`);
+  });
+
+  it("names a stored tag by title", () => {
+    expect(replaceRefUuids(`Tagged #[[${MATROID}]]`, new Map([[MATROID, "Matroid"]]))).toBe(
+      "Tagged #[[Matroid]]"
+    );
+  });
+
+  // [[Some block text]] would read as a page link, and writing it back would
+  // create that page.
+  it("shows a reference to a block as ((uuid))", () => {
+    expect(
+      replaceRefUuids(
+        `See [[${MATROID}]] on [[${POLYTOPE}]]`,
+        new Map([[POLYTOPE, "Polytope"]]),
+        new Set([MATROID])
+      )
+    ).toBe(`See ((${MATROID})) on [[Polytope]]`);
   });
 });

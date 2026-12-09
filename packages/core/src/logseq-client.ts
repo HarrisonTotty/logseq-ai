@@ -266,6 +266,39 @@ export function isRecycled(raw: Record<string, unknown>): boolean {
 }
 
 /**
+ * Decodes the body of a successful API response.
+ *
+ * @param body - The raw, non-empty response text
+ * @param contentType - The response's `Content-Type` header, if any
+ * @returns The decoded result
+ * @throws {SyntaxError} If a body labelled as JSON does not parse
+ *
+ * @remarks
+ * Logseq's HTTP server hands each result to Fastify's `reply.send`, which
+ * serializes objects, arrays, numbers, booleans and `null` as JSON but sends a
+ * **string** result as it is, labelled `text/plain; charset=utf-8`.
+ * `upsertNodes` is such a method: it answers `Added: {:property 1}.`, not
+ * `"Added: {:property 1}."` (verified on Logseq 2.0.4). Parsing every body
+ * as JSON made each `upsertNodes` call report a parse error for a write that
+ * had landed.
+ *
+ * So a body that does not parse is returned as the string it is, unless it was
+ * labelled as JSON. A plain-text body that happens to be valid JSON (a string
+ * result such as `"42"`) still comes back parsed; none of the methods wrapped
+ * here returns such a string.
+ *
+ * @internal
+ */
+export function parseResultBody(body: string, contentType: string | null): unknown {
+  try {
+    return JSON.parse(body);
+  } catch (error) {
+    if (contentType && /\bjson\b/i.test(contentType)) throw error;
+    return body;
+  }
+}
+
+/**
  * Low-level HTTP client for Logseq's local API server (Logseq 2.x DB graphs).
  *
  * Provides direct access to the `logseq.*` plugin API over HTTP. For most use
@@ -447,7 +480,10 @@ export class LogseqClient {
         };
       }
 
-      return { success: true, data: JSON.parse(body) as T };
+      return {
+        success: true,
+        data: parseResultBody(body, response.headers.get("content-type")) as T,
+      };
     } catch (error) {
       if (error instanceof Error && error.name === "TimeoutError") {
         return {
@@ -724,6 +760,27 @@ export class LogseqClient {
    */
   async deletePage(pageName: string): Promise<ApiResponse<void>> {
     return this.call<void>("logseq.Editor.deletePage", [pageName]);
+  }
+
+  /**
+   * Restores a page from the recycle bin.
+   *
+   * @param pageUuid - Uuid of the recycled page
+   * @returns `true` if Logseq ran the restore; `false` if it found no page
+   *
+   * @remarks
+   * This is `logseq.api/restore_page`, the recycle bin's own Restore (the
+   * `:restore-recycled` outliner op). Besides the `deleted-at` stamp it undoes
+   * the move into the bin: a recycled page is parented to Logseq's hidden
+   * Recycle page, and the op puts the page back under its original parent (or
+   * none) and clears the recycle bookkeeping. Removing `deleted-at` alone left
+   * the page under Recycle, where Logseq then silently declined to delete it
+   * again (verified on Logseq 2.0.4). Callers should still read the page back.
+   */
+  async restorePage(pageUuid: string): Promise<ApiResponse<boolean>> {
+    const result = await this.call<boolean | null>("logseq.Editor.restorePage", [pageUuid]);
+    if (!result.success) return asError<boolean>(result);
+    return { success: true, data: result.data === true };
   }
 
   /**
@@ -1159,7 +1216,8 @@ export class LogseqClient {
    *
    * The summary does **not** include created uuids; look entities up by title
    * afterwards if you need them. Editing pages, tags or properties is not yet
-   * supported by Logseq.
+   * supported by Logseq. Logseq sends the summary as a bare `text/plain`
+   * body, not as a JSON string; see {@link parseResultBody}.
    */
   async upsertNodes(
     operations: Array<Record<string, unknown>>,

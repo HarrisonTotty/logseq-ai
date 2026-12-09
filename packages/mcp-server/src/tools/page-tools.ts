@@ -292,13 +292,15 @@ export const pageTools: Tool[] = [
       "so it can be restored with restore_page. While it sits in the bin, its title " +
       "cannot be reused by create_page; purge_page erases it for good and frees the title. " +
       "Tags and properties are not recycled: deleting one erases it for good (use " +
-      "delete_property for a property).",
+      "delete_property for a property). The page is read back afterwards and the reply " +
+      "says whether it was recycled or erased; built-in pages are refused, and a title " +
+      "several entities share needs the uuid.",
     inputSchema: {
       type: "object",
       properties: {
         pageName: {
           type: "string",
-          description: "Name of the page to delete",
+          description: "Title or uuid of the page, tag or property to delete",
         },
       },
       required: ["pageName"],
@@ -347,6 +349,7 @@ export const pageTools: Tool[] = [
     description:
       "Restore a page from Logseq's recycle bin, by title or uuid. The page and its " +
       "blocks become visible again and its title becomes reusable. " +
+      "Also repairs a page an earlier restore left parented to the hidden Recycle page. " +
       "Fails if a live page now holds the same title.",
     inputSchema: {
       type: "object",
@@ -362,13 +365,14 @@ export const pageTools: Tool[] = [
   {
     name: "purge_page",
     description:
-      "Permanently erase a page, tag or property that is already in Logseq's recycle " +
+      "Permanently erase a page or journal that is already in Logseq's recycle " +
       "bin, so its title can be reused at once (otherwise Logseq keeps it reserved " +
       "until it erases the bin's contents itself after 30 days). Removes the page and its " +
       "blocks. This CANNOT be undone - restore_page will no longer find it. Only pages " +
       "already in the bin are accepted: delete a live page with delete_page first. " +
       "Requires confirm: true. If several recycled entities share the title, pass the uuid " +
-      "shown by list_deleted_pages. Pages nested under it (namespace pages such as " +
+      "shown by list_deleted_pages. Tags and properties never get there: delete_page " +
+      "and delete_property erase them at once. Pages nested under it (namespace pages such as " +
       '"Projects/Alpha" under "Projects", pages outlined under it in the Library) are ' +
       "erased with it even though they are not in the bin and still show up as live; the " +
       "call refuses and names them unless includeNestedPages is true.",

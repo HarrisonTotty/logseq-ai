@@ -225,16 +225,17 @@ export async function handlePageTools(
 
     case "delete_page": {
       const { pageName } = validate(deletePageSchema, args);
-      await ops.deletePage(pageName);
+      const deleted = await ops.deletePage(pageName);
+      const text =
+        deleted.outcome === "recycled"
+          ? `Deleted ${deleted.kind}: ${deleted.name} (uuid ${deleted.uuid}), moved to the ` +
+            `recycle bin - its title cannot be reused until it is restored with ` +
+            `restore_page, or erased for good with purge_page`
+          : `Deleted ${deleted.kind}: ${deleted.name} (uuid ${deleted.uuid}). Logseq erased ` +
+            `it rather than moving it to the recycle bin, so it cannot be restored and its ` +
+            `title is free again`;
       return {
-        content: [
-          {
-            type: "text",
-            text:
-              `Deleted page: ${pageName} (moved to the recycle bin - its title cannot be ` +
-              `reused until it is restored, or erased for good with purge_page)`,
-          },
-        ],
+        content: [{ type: "text", text }],
       };
     }
 

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations, formatJournalTitle } from "../operations/index.js";
 import { journalDayToIso, isoToJournalDay, addDaysIso } from "../operations/helpers.js";
-import { mockTaskQueryResult } from "./mocks.js";
+import { mockTaskQueryResult, refusedQueryResponse } from "./mocks.js";
 
 // =============================================================================
 // Journal helpers
@@ -61,6 +61,8 @@ function stubFetch(responses: Record<string, unknown>) {
   const fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
     const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
     calls.push({ method: body.method, args: body.args });
+    const refused = refusedQueryResponse(body.method, body.args);
+    if (refused) return refused;
 
     // The operations layer composes getPage + getPageBlocksTree, but fixtures
     // stay written as a single {entity, blocks} page shape.
@@ -263,19 +265,22 @@ describe("LogseqOperations - journals and discovery", () => {
       expect(append?.args).toEqual(["journal-uuid", "Note"]);
     });
 
-    it("re-saves a note holding a block reference so it gets a backlink", async () => {
+    // Logseq links a block's text references only from [[uuid]].
+    it("writes a note's block reference as [[uuid]] so it gets a backlink", async () => {
       const content = "Re ((6a678e27-0000-4000-8000-000000000030))";
+      const stored = "Re [[6a678e27-0000-4000-8000-000000000030]]";
       const { fetchImpl, calls } = stubFetch({
         "logseq.DB.datascriptQuery": [["Jul 27th, 2026", "journal-uuid"]],
         "logseq.Editor.getPageData": pageData({ id: 1, uuid: "journal-uuid", title: "j" }),
-        "logseq.Editor.appendBlockInPage": { id: 9, uuid: "new-block", title: content },
+        "logseq.Editor.appendBlockInPage": { id: 9, uuid: "new-block", title: stored },
       });
       global.fetch = fetchImpl as typeof fetch;
 
       await ops.appendToToday(content);
 
-      const resaves = calls.filter((c) => c.method === "logseq.Editor.updateBlock");
-      expect(resaves.map((c) => c.args)).toEqual([["new-block", content]]);
+      const append = calls.find((c) => c.method === "logseq.Editor.appendBlockInPage");
+      expect(append?.args[1]).toBe(stored);
+      expect(calls.some((c) => c.method === "logseq.Editor.updateBlock")).toBe(false);
     });
   });
 

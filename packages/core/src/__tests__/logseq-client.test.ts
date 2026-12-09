@@ -10,6 +10,7 @@ import {
   createEmptyBodyFetch,
   createFlakyFetch,
   createTimeoutFetch,
+  logseqResponse,
 } from "./mocks.js";
 
 describe("LogseqClient", () => {
@@ -331,6 +332,27 @@ describe("LogseqClient", () => {
     });
   });
 
+  describe("restorePage", () => {
+    it("calls Logseq's own restore with the uuid", async () => {
+      let sent: { method?: string; args?: unknown[] } = {};
+      global.fetch = (async (_url: string, options?: RequestInit) => {
+        sent = JSON.parse(options?.body as string);
+        return logseqResponse(true);
+      }) as typeof fetch;
+
+      const result = await client.restorePage(mockPage.uuid);
+
+      expect(sent).toEqual({ method: "logseq.Editor.restorePage", args: [mockPage.uuid] });
+      expect(result).toEqual({ success: true, data: true });
+    });
+
+    it("reports false when Logseq found no page", async () => {
+      global.fetch = (async () => logseqResponse(null)) as typeof fetch;
+
+      expect(await client.restorePage(mockPage.uuid)).toEqual({ success: true, data: false });
+    });
+  });
+
   describe("deleteRecycledPagePermanently", () => {
     it("sends the uuid and reports that Logseq ran the deletion", async () => {
       let sent: { method?: string; args?: unknown[] } = {};
@@ -499,7 +521,7 @@ describe("LogseqClient", () => {
       let capturedArgs: unknown[] = [];
       global.fetch = (async (_url: string, options?: RequestInit) => {
         capturedArgs = JSON.parse(options?.body as string).args;
-        return new Response(JSON.stringify("Dry run: Added: {:page 1}."), { status: 200 });
+        return logseqResponse("Dry run: Added: {:page 1}.");
       }) as typeof fetch;
 
       await client.upsertNodes([{ operation: "add", entityType: "page", data: { title: "X" } }], {
@@ -507,6 +529,42 @@ describe("LogseqClient", () => {
       });
 
       expect(capturedArgs[1]).toEqual({ "dry-run": true });
+    });
+
+    // The live body, byte for byte: Fastify sends a string result unquoted.
+    it("reads the plain-text summary Logseq sends", async () => {
+      global.fetch = (async () =>
+        new Response("Added: {:property 1}.", {
+          status: 200,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        })) as typeof fetch;
+
+      const result = await client.upsertNodes([
+        { operation: "add", entityType: "property", data: { title: "Team" } },
+      ]);
+
+      expect(result).toEqual({ success: true, data: "Added: {:property 1}." });
+    });
+  });
+
+  describe("response bodies", () => {
+    it("still fails a body labelled as JSON that does not parse", async () => {
+      global.fetch = (async () =>
+        new Response("{not json", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })) as typeof fetch;
+
+      const result = await client.getPage("Test Page");
+
+      expect(result.success).toBe(false);
+    });
+
+    it("decodes JSON bodies whatever their label", async () => {
+      global.fetch = (async () =>
+        new Response(JSON.stringify(mockGraph), { status: 200 })) as typeof fetch;
+
+      expect((await client.getCurrentGraph()).data).toEqual(mockGraph);
     });
   });
 

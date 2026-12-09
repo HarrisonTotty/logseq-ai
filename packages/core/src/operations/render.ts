@@ -54,6 +54,15 @@ export const CHOICES_IDENT = ":block/_closed-value-property";
 const TAGS_IDENT = ":block/tags";
 
 /**
+ * Stands in for a value whose entity could not be looked up.
+ *
+ * @remarks
+ * Shown rather than leaving the property out, so a reader can tell a failed
+ * read from a property with no value.
+ */
+export const UNLOADED_VALUE = "(could not be loaded)";
+
+/**
  * Leads each of a block's property lines in a rendered outline.
  *
  * @remarks
@@ -305,9 +314,9 @@ export function isDisplayedProperty(ident: string): boolean {
  *   nothing to show are absent
  *
  * @remarks
- * Lookups that fail degrade the output rather than the read: a property whose
- * values cannot be named is left out, as it was before properties were
- * rendered at all.
+ * Lookups that fail degrade the output rather than the read, visibly: a
+ * property whose schema lookup failed is titled by its ident's name, and a
+ * value whose entity lookup failed shows as {@link UNLOADED_VALUE}.
  */
 export async function describeProperties(
   runQuery: QueryRunner,
@@ -643,7 +652,7 @@ interface RenderedValue {
 }
 
 /**
- * Renders a property's items, dropping values that cannot be named.
+ * Renders a property's items, dropping values whose entity no longer exists.
  *
  * @param context.tagHolder - Set for a `Tags` line: the holder whose tags
  *   these are
@@ -673,10 +682,14 @@ function renderValues(
         if (entity.recycled) continue;
         if (context.tagHolder && !showTag(entity, context.tagHolder)) continue;
         text = formatEntity(entity, schema.type);
-      } else if ("maybeRef" in item && lookup.complete) {
-        // Nothing has that id, so it was a number after all. Had the lookup
-        // failed there would be no telling, and an id shown as a value is
-        // worse than no value.
+      } else if (!lookup.complete) {
+        // The lookup failed, so there is no telling what the id names, and an
+        // id shown as a value is misleading. Dropping the value silently is
+        // worse still: it hid a refused query for every node, date and tag.
+        text = UNLOADED_VALUE;
+        id = undefined;
+      } else if ("maybeRef" in item) {
+        // Nothing has that id, so it was a number after all.
         text = formatScalar(id, schema.type);
         id = undefined;
       }
@@ -839,6 +852,14 @@ async function loadPropertySchemas(
  * @remarks
  * `ground` binds the ids directly, so the lookup costs one pull per id rather
  * than a scan of every entity in the graph.
+ *
+ * The `[?e :block/uuid _]` pattern is required, not decoration. Logseq's
+ * datascript infers a query's missing `:in` from its data patterns, and a
+ * query made only of `ground` gets `:in []`; the API always passes the
+ * database, so Logseq 2.0.4 refused the query with `Extra inputs passed,
+ * expected: [], got: 1` and every node, number, date and tag value went
+ * missing from reads. Every entity a value can point at has a uuid, so the
+ * pattern drops only ids that name nothing.
  */
 async function loadValueEntities(
   runQuery: QueryRunner,
@@ -855,7 +876,8 @@ async function loadValueEntities(
                        :logseq.property/value :logseq.property/deleted-at
                        :logseq.property.class/hide-from-node])
        :where
-       [(ground [${safe.join(" ")}]) [?e ...]]]
+       [(ground [${safe.join(" ")}]) [?e ...]]
+       [?e :block/uuid _]]
     `);
   } catch {
     return null;

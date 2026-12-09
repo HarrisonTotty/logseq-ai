@@ -8,6 +8,7 @@ import {
   propertyNamespace,
 } from "../operations/properties.js";
 import { LogseqApiError, LogseqIndeterminateWriteError, LogseqValidationError } from "../errors.js";
+import { logseqResponse, refusedQueryResponse } from "./mocks.js";
 import type { PropertyValueInput } from "../types.js";
 
 /**
@@ -217,7 +218,7 @@ function fakeGraph(
     return map;
   };
 
-  const answer = (value: unknown) => new Response(JSON.stringify(value ?? null), { status: 200 });
+  const answer = (value: unknown) => logseqResponse(value);
   const failure = (message: string) =>
     new Response(JSON.stringify({ error: message }), { status: 500 });
   const deletedAt = (deleted: boolean | undefined) => (deleted ? 1765238400000 : false);
@@ -310,6 +311,8 @@ function fakeGraph(
   const fetchImpl = async (_url: string, init?: RequestInit): Promise<Response> => {
     const body = JSON.parse(init?.body as string) as { method: string; args: unknown[] };
     calls.push({ method: body.method, args: body.args });
+    const refused = refusedQueryResponse(body.method, body.args);
+    if (refused) return refused;
 
     switch (body.method) {
       case "logseq.Editor.checkCurrentIsDbGraph":
@@ -683,7 +686,7 @@ describe("LogseqOperations property creation", () => {
 
     it("reports a creation Logseq acknowledged but did not store", async () => {
       const { fetchImpl } = fakeGraph([], {
-        onUpsertNodes: () => new Response(JSON.stringify("Added: {:property 1}."), { status: 200 }),
+        onUpsertNodes: () => logseqResponse("Added: {:property 1}."),
       });
       global.fetch = fetchImpl as typeof fetch;
 
@@ -697,7 +700,7 @@ describe("LogseqOperations property creation", () => {
       const { fetchImpl, properties } = fakeGraph([], {
         onUpsertNodes: () => {
           properties.push({ ...user("Score", 20), type: ":default" });
-          return new Response(JSON.stringify("Added: {:property 1}."), { status: 200 });
+          return logseqResponse("Added: {:property 1}.");
         },
       });
       global.fetch = fetchImpl as typeof fetch;

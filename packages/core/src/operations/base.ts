@@ -36,6 +36,7 @@ import type {
   TaskStatus,
   TaskPriority,
   DeletedPage,
+  DeletePageResult,
   NestedPage,
   PurgedPage,
   PageKind,
@@ -87,10 +88,11 @@ import {
 import {
   collectPageRefTitles,
   collectRefUuids,
-  hasBlockRef,
   hasRefMarkup,
   replaceRefUuids,
+  rewriteBlockRefs,
   rewritePageRefs,
+  toNodeRefs,
 } from "./refs.js";
 import {
   ALIAS_PROPERTY_IDENT,
@@ -178,6 +180,13 @@ const PAGE_HOLDER_PULL = `[:block/uuid :block/title
                            :logseq.property/deleted-at
                            :logseq.property/built-in?
                            {:block/tags [:db/ident]}]`;
+
+/**
+ * `:block/name` of Logseq's built-in Recycle page, the hidden page every
+ * recycled page and block is parented to (`logseq.outliner.recycle`).
+ * @internal
+ */
+const RECYCLE_PAGE_NAME = "recycle";
 
 /**
  * A page entity - ordinary page, journal, tag or property - holding a title.
@@ -939,7 +948,7 @@ export class LogseqOperations {
       .join("\n");
 
     // One lookup names every reference, in the outline and the page's values.
-    const titles = await this.lookupRefTitles(
+    const refs = await this.lookupRefTitles(
       collectRefUuids([outline, ...pageProperties.flatMap((p) => p.values)].join("\n"))
     );
 
@@ -947,9 +956,9 @@ export class LogseqOperations {
       properties: pageProperties.map(({ title, ident, values }) => ({
         title,
         ident,
-        values: values.map((value) => replaceRefUuids(value, titles)),
+        values: values.map((value) => replaceRefUuids(value, refs.titles, refs.blocks)),
       })),
-      content: replaceRefUuids(outline, titles),
+      content: replaceRefUuids(outline, refs.titles, refs.blocks),
     };
   }
 
@@ -1012,35 +1021,53 @@ export class LogseqOperations {
   protected async resolveRefTitles(text: string): Promise<string> {
     const uuids = collectRefUuids(text);
     if (uuids.length === 0) return text;
-    return replaceRefUuids(text, await this.lookupRefTitles(uuids));
+    const refs = await this.lookupRefTitles(uuids);
+    return replaceRefUuids(text, refs.titles, refs.blocks);
   }
 
   /**
-   * Resolves entity uuids to display titles in one query.
+   * Resolves the targets of `[[uuid]]` references in one query.
    *
-   * @returns Titles keyed by uuid; unresolvable uuids are simply absent, and a
-   *   failed lookup yields an empty map rather than throwing
+   * @returns Page titles keyed by uuid, and the uuids that name blocks;
+   *   unresolvable uuids are in neither, and a failed lookup yields empty
+   *   results rather than throwing
+   *
+   * @remarks
+   * A DB graph writes a block reference as `[[<block uuid>]]` too (see
+   * {@link toNodeRefs}), so the uuids are split by kind: an entity with a
+   * `:block/name` is a page (tags and properties included), anything else a
+   * block. A row without the name column counts as a page.
    *
    * @internal
    */
-  protected async lookupRefTitles(uuids: string[]): Promise<Map<string, string>> {
-    if (uuids.length === 0) return new Map();
+  protected async lookupRefTitles(
+    uuids: string[]
+  ): Promise<{ titles: Map<string, string>; blocks: Set<string> }> {
+    const titles = new Map<string, string>();
+    const blocks = new Set<string>();
+    if (uuids.length === 0) return { titles, blocks };
 
     const literals = [...new Set(uuids)].map((uuid) => `#uuid "${assertUuid(uuid)}"`).join(" ");
 
     try {
       const rows = await this.query(`
-        [:find ?uuid ?title
+        [:find ?uuid ?title ?name
          :where
          [?e :block/uuid ?uuid]
-         [?e :block/title ?title]
-         [(contains? #{${literals}} ?uuid)]]
+         [(contains? #{${literals}} ?uuid)]
+         [(get-else $ ?e :block/title "") ?title]
+         [(get-else $ ?e :block/name "") ?name]]
       `);
 
-      return new Map(rows.map((row) => [String(row[0]), String(row[1])]));
+      for (const row of rows) {
+        const uuid = String(row[0]);
+        if (row[2] === "") blocks.add(uuid);
+        else if (row[1]) titles.set(uuid, String(row[1]));
+      }
     } catch {
-      return new Map();
+      // Raw uuids beat no text at all.
     }
+    return { titles, blocks };
   }
 
   /**
@@ -1295,7 +1322,6 @@ export class LogseqOperations {
         const appended = await this.client.appendBlockInPage(page.uuid, content);
         this.throwOnError(appended, `Add content to page "${options.pageName}"`);
         blocksCreated++;
-        if (appended.data) await this.linkBlockRefs(appended.data, content);
       }
 
       if (!options.blocks || options.blocks.length === 0) {
@@ -1318,7 +1344,8 @@ export class LogseqOperations {
   }
 
   /**
-   * Resolves `[[Title]]` references in a single block's text to `[[uuid]]`.
+   * Resolves `[[Title]]` references in a single block's text to `[[uuid]]`,
+   * and writes `((uuid))` block references as `[[uuid]]`.
    *
    * @see {@link resolvePageRefs} for why references are resolved before writing.
    * @internal
@@ -1425,16 +1452,97 @@ export class LogseqOperations {
   /**
    * Deletes a page.
    *
+   * @param pageName - Title or uuid of a live page, journal, tag or property
+   * @returns What the delete did, read back from the graph
+   * @throws {LogseqNotFoundError} If nothing live has the title or uuid
+   * @throws {LogseqValidationError} If the page is built in, already in the
+   *   recycle bin, or several live entities share the title
+   * @throws {LogseqApiError} If Logseq reports success but the page is still
+   *   live
+   *
    * @remarks
    * Logseq moves the page to the recycle bin rather than erasing it. It stops
    * appearing in queries and search, and can be restored from the Logseq UI or
    * with {@link restorePage}. Its title stays reserved while it is in the bin;
    * {@link purgePage} erases it for good. Tags and properties are the
    * exception: Logseq hard-retracts them, so they cannot be restored.
+   *
+   * The page is read back by uuid afterwards. `deletePage` answers success
+   * whatever happened: its API handler swallows errors, and the page op
+   * declines quietly for built-ins, today's journal (it only clears the
+   * blocks), and a page still parented to the hidden Recycle page - which an
+   * older `restore_page` left behind, and where a delete did nothing at all
+   * (seen on Logseq 2.0.4).
    */
-  async deletePage(pageName: string): Promise<void> {
-    const result = await this.client.deletePage(pageName);
-    this.throwOnError(result, `Delete page "${pageName}"`);
+  async deletePage(pageName: string): Promise<DeletePageResult> {
+    await this.ensureDbGraph();
+
+    const target = await this.findLiveTarget(pageName, "delete");
+    if (target.builtIn) {
+      throw new LogseqValidationError(
+        `Cannot delete ${describeHolder(target)}: it is built into Logseq.`,
+        "pageName"
+      );
+    }
+
+    const result = await this.client.deletePage(target.uuid);
+    // Whatever the answer, its title must stop resolving to it.
+    this.forgetCachedRefPages([target.uuid]);
+    if (target.kind === "property") this.invalidatePropertyCache();
+    this.throwOnError(result, `Delete ${target.kind} "${target.title}"`);
+
+    const summary = { name: target.title, uuid: target.uuid, kind: target.kind };
+    const after = await this.findPageByUuid(target.uuid);
+    if (!after) return { ...summary, outcome: "erased" };
+    if (after.recycled) return { ...summary, outcome: "recycled" };
+
+    const state = await this.recycleState(target.uuid);
+    const reason = state?.underRecycle
+      ? ` It is still parented to Logseq's hidden Recycle page, left there by an earlier ` +
+        `restore; run restore_page on it (uuid ${target.uuid}) to put it back properly, ` +
+        `then delete it again.`
+      : target.kind === "journal"
+        ? ` Logseq does not delete today's journal page; it only clears its blocks.`
+        : "";
+    throw new LogseqApiError(
+      `Delete of ${describeHolder(target)} reported success, but the page is still live ` +
+        `and not in the recycle bin - Logseq did not delete it.${reason}`,
+      "logseq.Editor.deletePage"
+    );
+  }
+
+  /**
+   * Reads where a page stands relative to the recycle bin.
+   *
+   * @returns Its title, `deleted-at` stamp, and whether it is parented to
+   *   Logseq's hidden Recycle page; null if no entity has the uuid
+   *
+   * @remarks
+   * Logseq parks a recycled page under the built-in Recycle page as well as
+   * stamping it. A page that is under Recycle without the stamp is half
+   * restored: it looks live, but Logseq treats it as hidden.
+   *
+   * @internal
+   */
+  private async recycleState(
+    uuid: string
+  ): Promise<{ title: string; deletedAt: number | undefined; underRecycle: boolean } | null> {
+    const rows = await this.query(`
+      [:find (pull ?p [:block/title :logseq.property/deleted-at
+                       {:block/parent [:block/name :logseq.property/built-in?]}])
+       :where
+       [?p :block/uuid #uuid "${assertUuid(uuid)}"]]
+    `);
+    const raw = rows[0]?.[0] as Record<string, unknown> | undefined;
+    if (!raw) return null;
+    const parent = raw["parent"] as Record<string, unknown> | undefined;
+    const deletedAt = raw[":logseq.property/deleted-at"];
+    return {
+      title: String(raw["title"] ?? ""),
+      deletedAt: typeof deletedAt === "number" ? deletedAt : undefined,
+      underRecycle:
+        parent?.["name"] === RECYCLE_PAGE_NAME && parent[":logseq.property/built-in?"] === true,
+    };
   }
 
   /**
@@ -1476,40 +1584,46 @@ export class LogseqOperations {
   }
 
   /**
-   * Resolves the subject of a rename to exactly one live page entity.
+   * Resolves the subject of a rename or delete to exactly one live page
+   * entity.
    *
+   * @param name - Title or uuid, as the caller passed it
+   * @param action - What is about to happen to it, for the messages
    * @throws {LogseqNotFoundError} If nothing live matches
    * @throws {LogseqValidationError} If the uuid names a recycled entity, or
    *   several live entities share the title
    * @internal
    */
-  private async findRenameTarget(oldName: string): Promise<PageHolder> {
-    if (isUuid(oldName)) {
-      const holder = await this.findPageByUuid(oldName);
+  private async findLiveTarget(name: string, action: "rename" | "delete"): Promise<PageHolder> {
+    const field = action === "rename" ? "oldName" : "pageName";
+    if (isUuid(name)) {
+      const holder = await this.findPageByUuid(name);
       if (!holder) {
-        throw new LogseqNotFoundError("page", oldName);
+        throw new LogseqNotFoundError("page", name);
       }
       if (holder.recycled) {
         throw new LogseqValidationError(
-          `Cannot rename ${describeHolder(holder)}: it is in the recycle bin. ` +
-            `Restore it first.`,
-          "oldName"
+          `Cannot ${action} ${describeHolder(holder)}: it is in the recycle bin. ` +
+            (action === "rename"
+              ? `Restore it first.`
+              : `Restore it with restore_page, or erase it for good with purge_page.`),
+          field
         );
       }
       return holder;
     }
 
-    const live = (await this.findPagesByName(oldName)).filter((h) => !h.recycled);
+    const live = (await this.findPagesByName(name)).filter((h) => !h.recycled);
     const [only, ...others] = live;
     if (!only) {
-      throw new LogseqNotFoundError("page", oldName);
+      throw new LogseqNotFoundError("page", name);
     }
     if (others.length > 0) {
       throw new LogseqValidationError(
-        `Cannot rename "${oldName}": ${live.length} entities share this title - ` +
+        `Cannot ${action} "${name}": ${live.length} entities share this title - ` +
           `${live.map(describeHolder).join(", ")}. Pass the uuid of the one to ` +
-          `rename as oldName.`,
-        "oldName"
+          `${action} as ${field}.`,
+        field
       );
     }
     return only;
@@ -1547,7 +1661,7 @@ export class LogseqOperations {
   async renamePage(oldName: string, newName: string): Promise<RenamedPage> {
     await this.ensureDbGraph();
 
-    const target = await this.findRenameTarget(oldName);
+    const target = await this.findLiveTarget(oldName, "rename");
     if (target.builtIn) {
       throw new LogseqValidationError(
         `Cannot rename ${describeHolder(target)}: it is built into Logseq, which relies ` +
@@ -1642,11 +1756,18 @@ export class LogseqOperations {
    * @throws {LogseqNotFoundError} If no recycled page matches
    * @throws {LogseqValidationError} If a live page also holds the title, which
    *   restoring would duplicate
+   * @throws {LogseqApiError} If the page reads back as still in the bin
    *
    * @remarks
-   * Restoring removes the `:logseq.property/deleted-at` stamp. The removal is
-   * read back afterwards: Logseq reports success for property writes it
-   * quietly discards, and a "restored" page still in the bin would be worse
+   * Uses Logseq's own restore (`logseq.Editor.restorePage`), which also moves
+   * the page out from under the hidden Recycle page it was parked on.
+   * Removing the `deleted-at` stamp by hand, as this did before, left the page
+   * there: it looked restored, but a later delete did nothing and a purge
+   * refused it (Logseq 2.0.4). A page in that half-restored state is accepted
+   * here too, so restoring it again repairs it.
+   *
+   * Both halves are read back afterwards: Logseq reports success for writes
+   * it quietly discards, and a "restored" page still in the bin would be worse
    * than an error.
    */
   async restorePage(pageName: string): Promise<{ name: string; uuid: string }> {
@@ -1656,26 +1777,27 @@ export class LogseqOperations {
     if (isUuid(pageName)) {
       uuid = pageName;
     } else {
-      const recycled = (await this.findPagesByName(pageName)).find((h) => h.recycled);
-      if (!recycled) {
+      const holders = await this.findPagesByName(pageName);
+      const recycled = holders.find((h) => h.recycled);
+      let found = recycled?.uuid;
+      for (const holder of recycled ? [] : holders) {
+        if ((await this.recycleState(holder.uuid))?.underRecycle) {
+          found = holder.uuid;
+          break;
+        }
+      }
+      if (!found) {
         throw new LogseqNotFoundError("page", `${pageName} (in the recycle bin)`);
       }
-      uuid = recycled.uuid;
+      uuid = found;
     }
 
-    const entity = await this.query(`
-      [:find ?title ?at
-       :where
-       [?p :block/uuid #uuid "${assertUuid(uuid)}"]
-       [?p :block/title ?title]
-       [(get-else $ ?p :logseq.property/deleted-at false) ?at]]
-    `);
-    const row = entity[0];
-    if (!row) {
+    const state = await this.recycleState(uuid);
+    if (!state) {
       throw new LogseqNotFoundError("page", pageName);
     }
-    const title = String(row[0]);
-    if (!row[1]) {
+    const title = state.title;
+    if (state.deletedAt === undefined && !state.underRecycle) {
       throw new LogseqValidationError(
         `Page "${title}" is not in the recycle bin - nothing to restore.`,
         "pageName"
@@ -1692,19 +1814,20 @@ export class LogseqOperations {
       );
     }
 
-    await this.removeBlockProperty(uuid, "logseq.property/deleted-at");
+    const result = await this.client.restorePage(uuid);
+    // A restored page takes its title back from whatever was cached for it.
+    this.refPageCache.delete(title.toLowerCase());
+    this.throwOnError(result, `Restore page "${title}"`);
 
-    const check = await this.query(`
-      [:find ?at
-       :where
-       [?p :block/uuid #uuid "${uuid}"]
-       [?p :logseq.property/deleted-at ?at]]
-    `);
-    if (check.length > 0) {
+    const after = await this.recycleState(uuid);
+    if (!after || after.deletedAt !== undefined || after.underRecycle) {
       throw new LogseqApiError(
         `Restore of "${title}" reported success, but the page is still in the recycle ` +
-          `bin - Logseq discarded the property removal.`,
-        "logseq.Editor.removeBlockProperty"
+          `bin` +
+          (after && after.deletedAt === undefined
+            ? ` - it is still parented to Logseq's hidden Recycle page.`
+            : ` - Logseq did not restore it.`),
+        "logseq.Editor.restorePage"
       );
     }
 
@@ -2749,10 +2872,9 @@ export class LogseqOperations {
    * @throws {LogseqValidationError} If neither or both of pageName and parentBlockUuid are given
    *
    * @remarks
-   * `[[Title]]` references are resolved to uuids before the write (see
-   * {@link resolvePageRefs}), and a block holding a `((uuid))` block reference
-   * is saved a second time so the referenced block gets its backlink (see
-   * {@link linkBlockRefs}).
+   * `[[Title]]` references are resolved to uuids, and `((uuid))` block
+   * references written as `[[uuid]]`, before the write (see
+   * {@link resolvePageRefs}), so the insert records both kinds of edge.
    *
    * @example
    * ```typescript
@@ -2799,10 +2921,6 @@ export class LogseqOperations {
 
     const block = result.data;
 
-    // Straight after the insert, before tags and properties: this replays the
-    // insert-then-save sequence verified on Logseq 2.0.4.
-    await this.linkBlockRefs(block, content);
-
     for (const tag of options.tags ?? []) {
       const tagResult = await this.client.addBlockTag(block.uuid, tag);
       this.throwOnError(tagResult, `Tag block with "${tag}"`);
@@ -2837,6 +2955,13 @@ export class LogseqOperations {
    *
    * @throws {LogseqValidationError} If neither content nor properties is given
    * @throws {LogseqNotFoundError} If the block doesn't exist
+   *
+   * @remarks
+   * `((uuid))` block references in the new text are written as `[[uuid]]`
+   * (see {@link toNodeRefs}). Saved as `((uuid))`, a reference the block
+   * already had lost its `:block/refs` edge: Logseq rebuilds a saved block's
+   * refs from its `[[uuid]]`s and retracts the rest. `[[Title]]` and `#tag`
+   * are left to Logseq's editor save, which resolves them by title.
    */
   async updateBlock(options: UpdateBlockOptions): Promise<void> {
     if (options.content === undefined && !options.properties) {
@@ -2850,7 +2975,7 @@ export class LogseqOperations {
     const prepared = options.properties ? await this.prepareProperties(options.properties) : [];
 
     if (options.content !== undefined) {
-      const result = await this.client.updateBlock(options.uuid, options.content);
+      const result = await this.client.updateBlock(options.uuid, toNodeRefs(options.content));
       this.throwOnError(result, `Update block "${options.uuid}"`);
     }
 
@@ -2876,7 +3001,6 @@ export class LogseqOperations {
       );
     }
 
-    await this.linkBlockRefs(result.data, resolved);
     return result.data;
   }
 
@@ -2964,10 +3088,8 @@ export class LogseqOperations {
    * Resolving titles to uuids first (see {@link resolvePageRefs}) does not
    * help the batch path, and rewriting a corrupted block afterwards cannot
    * repair it: its text already names the fresh uuid. The single-block editor
-   * calls parse page references and tags properly, so they get the resolved
-   * tree. A `((block))` reference gets its `:block/refs` edge from neither
-   * insert path, so each block holding one is re-saved straight after its
-   * insert (see {@link linkBlockRefs}).
+   * calls record an edge for every `[[uuid]]`, a block's included, and parse
+   * tags by title, so they get the resolved tree.
    *
    * @internal
    */
@@ -3021,8 +3143,6 @@ export class LogseqOperations {
       target = block.uuid;
       after = true;
 
-      await this.linkBlockRefs(block, node.content, all);
-
       const children = await this.insertNodes(block.uuid, node.children ?? [], false);
       all.push(...children.all);
     }
@@ -3032,7 +3152,7 @@ export class LogseqOperations {
 
   /**
    * Replaces `[[Title]]` references with `[[uuid]]`, creating any target page
-   * that does not exist yet.
+   * that does not exist yet, and `((uuid))` block references with `[[uuid]]`.
    *
    * @param nodes - Tree about to be written
    * @returns The tree with resolvable references rewritten
@@ -3045,11 +3165,19 @@ export class LogseqOperations {
    * in {@link insertNodes}.
    *
    * A title that cannot be resolved is left as written rather than failing the
-   * whole call - the sequential path still handles it correctly.
+   * whole call - the sequential path still handles it correctly. Tags
+   * (`#[[Title]]`) stay as written: Logseq resolves a tag by its title only
+   * (see {@link collectPageRefTitles}).
+   *
+   * Block references are rewritten because Logseq links a block's text
+   * references only from `[[uuid]]` (see {@link toNodeRefs}); every
+   * single-block write path, and through them `append_to_today`,
+   * `create_task` and template instantiation, gets the edge from its insert.
    *
    * @internal
    */
-  protected async resolvePageRefs(nodes: BlockNode[]): Promise<BlockNode[]> {
+  protected async resolvePageRefs(input: BlockNode[]): Promise<BlockNode[]> {
+    const nodes = rewriteBlockRefs(input);
     const titles = collectPageRefTitles(nodes);
     if (titles.length === 0) return nodes;
 
@@ -3122,58 +3250,6 @@ export class LogseqOperations {
     }
 
     return null;
-  }
-
-  /**
-   * Re-saves a just-inserted block whose text holds a `((uuid))` block
-   * reference, so Logseq records the reference.
-   *
-   * @param block - The block the insert returned
-   * @param content - The exact text that was inserted
-   * @param written - Every block this call has written so far, this one
-   * included; named in the error so a failure can be repaired in place
-   * @throws {LogseqError} If the re-save fails; the block itself stays written
-   *
-   * @remarks
-   * On Logseq 2.0.4 the single-block inserts - `appendBlockInPage`,
-   * `insertBlock` and `prependBlockInPage`, which all go through the API's
-   * `insert_block` - store `((uuid))` text but no `:block/refs` edge. The
-   * referenced block then shows no backlink, and `get_block_backlinks` and
-   * every `:block/refs` query miss the reference. Saving the block again with
-   * the same text through `updateBlock` adds the edge.
-   *
-   * Every single-block write path calls this right after its insert, so the
-   * workaround lives in one place. Page references and tags already get their
-   * edges from the insert, so text without a block reference costs no extra
-   * request.
-   *
-   * @internal
-   */
-  protected async linkBlockRefs(
-    block: Block,
-    content: string,
-    written: Block[] = [block]
-  ): Promise<void> {
-    if (!hasBlockRef(content)) return;
-
-    const result = await this.client.updateBlock(block.uuid, content);
-    if (result.success) return;
-
-    const error = this.toError(result, `Save the ((block)) reference in block "${block.uuid}"`);
-    error.message +=
-      ` The block was written and is still there (uuid ${block.uuid}), but its ` +
-      `reference may not be recorded, so the referenced block may show no backlink ` +
-      `to it. Re-save it with update_block using the same content rather than ` +
-      `writing it again.`;
-
-    const others = written.filter((b) => b.uuid !== block.uuid);
-    if (others.length > 0) {
-      error.message +=
-        ` ${others.length} other block(s) from this write are also already there ` +
-        `(${others.map((b) => b.uuid).join(", ")}).`;
-    }
-
-    throw error;
   }
 
   /**
@@ -3330,10 +3406,10 @@ export class LogseqOperations {
     const truncated = sorted.length > limit;
     const kept = sorted.slice(0, limit);
 
-    const titles = await this.lookupRefTitles(kept.flatMap((b) => collectRefUuids(b.content)));
+    const refs = await this.lookupRefTitles(kept.flatMap((b) => collectRefUuids(b.content)));
     const blocks: FoundBlock[] = kept.map((b) => ({
       ...b,
-      content: replaceRefUuids(b.content, titles),
+      content: replaceRefUuids(b.content, refs.titles, refs.blocks),
     }));
 
     return { blocks, total: blocks.length, truncated };

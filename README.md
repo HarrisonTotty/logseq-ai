@@ -311,7 +311,7 @@ the `minRequestIntervalMs` option.
 | `get_page_with_context` | Get page with its properties, backlinks and forward links |
 | `list_pages` | List all pages in the graph |
 | `create_page` | Create a new page (optionally with tags, typed properties and blocks) |
-| `delete_page` | Delete a page (moves it to the recycle bin) |
+| `delete_page` | Delete a page (moves it to the recycle bin; tags and properties are erased) and report which happened |
 | `rename_page` | Rename a page, tag or property (by title or uuid); references and values follow automatically |
 | `list_deleted_pages` | List pages in the recycle bin |
 | `restore_page` | Restore a page from the recycle bin |
@@ -476,14 +476,19 @@ timeout cannot leave a half-built page behind. If a title cannot be resolved,
 that tree falls back to one insert per block, which resolves references itself
 at the cost of atomicity.
 
-Block references are written as `((block-uuid))`. Logseq's single-block inserts
-store them without the reference edge, so the referenced block would show no
-backlink; every block holding one is saved a second time right after it is
-created, which adds the edge (`get_block_backlinks` then finds it).
+Tags (`#Tag`, `#[[Big Tag]]`) are left as written: Logseq finds a tag by its
+title, and given `#[[<uuid>]]` it would mint a new tag named after the uuid.
+
+Block references are written as `((block-uuid))`. A DB graph links a block's
+text references only from `[[uuid]]` - that is how Logseq's own editor stores a
+reference picked from `((` search - so every write tool (`update_block`
+included) stores `((uuid))` as `[[uuid]]`. The insert then records the edge,
+and later edits keep it (`get_block_backlinks` finds it).
 
 Reads go the other way: `get_page` and friends render `[[uuid]]` back as
-`[[Page Title]]`, resolving every reference on the page in one query. A uuid
-whose page cannot be named is left as-is rather than dropped.
+`[[Page Title]]` for a page and as `((uuid))` for a block, resolving every
+reference on the page in one query. A uuid nothing can be found for is left
+as-is rather than dropped.
 
 #### Properties in Reads
 
@@ -562,14 +567,20 @@ place is read back and reported.
 
 #### The Recycle Bin
 
-`delete_page` never erases a page: Logseq stamps the page `deleted-at` and
-hides it, and the title cannot be reused while the page sits in the bin. Tags
-and properties are the exception - Logseq erases them outright, with no way
-back (use `delete_property` for a property, which checks values and tags
-first). `list_deleted_pages` shows what is in there, `restore_page` brings a
-page back (verified by re-reading, since Logseq reports success even for
-property writes it discards), and `rename_page` frees a title without deleting anything. Rename and restore both
-refuse conflicting titles - live or recycled - rather than creating duplicates.
+`delete_page` never erases a page: Logseq stamps the page `deleted-at`, parks
+it under its hidden Recycle page, and the title cannot be reused while the page
+sits in the bin. Tags and properties are the exception - Logseq erases them
+outright, with no way back (use `delete_property` for a property, which checks
+values and tags first). Logseq's `deletePage` answers success even when it
+deletes nothing, so `delete_page` reads the page back and says which happened
+(recycled or erased), or fails. `list_deleted_pages` shows what is in there,
+`restore_page` brings a page back with Logseq's own restore, which also takes
+it out from under the Recycle page (verified by re-reading), and `rename_page`
+frees a title without deleting anything. A page restored by an earlier version,
+which only removed the stamp and left the page under Recycle where deletes do
+nothing, is put right by running `restore_page` on it again. Rename and restore
+both refuse conflicting titles - live or recycled - rather than creating
+duplicates.
 
 To reuse a deleted page's title straight away, `purge_page` erases the page from
 the bin for good, using the same API call as the Delete button in Logseq's
@@ -651,7 +662,7 @@ Common tasks are wrapped in a [justfile](justfile). Run `just` to see them all.
 
 ```bash
 just check          # format-check, lint, typecheck, test — everything CI enforces
-just test           # run all test suites (1105 tests)
+just test           # run all test suites (1123 tests)
 just typecheck      # tsc across all three packages
 just lint           # eslint
 just format-check   # prettier, without writing
@@ -670,8 +681,8 @@ surfaces before the test suite runs.
 
 | Package      | Tests | Covers                                                          |
 | ------------ | ----- | --------------------------------------------------------------- |
-| `core`       | 734   | Client transport and request pacing, DB idents, operations, rendering, property references and values, schema, tagging, moves, tasks, templates, errors |
-| `mcp-server` | 371   | Tool registry wiring, Zod validation, handler dispatch and output, environment config |
+| `core`       | 751   | Client transport and request pacing, DB idents, operations, rendering, property references and values, schema, tagging, moves, tasks, templates, errors |
+| `mcp-server` | 372   | Tool registry wiring, Zod validation, handler dispatch and output, environment config |
 
 The `mcp-server` tests run against a stubbed `LogseqOperations` (one handler
 test drives a real one over a stubbed `fetch`), so they need no running

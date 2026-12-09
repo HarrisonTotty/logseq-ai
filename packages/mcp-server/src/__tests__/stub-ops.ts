@@ -116,7 +116,12 @@ export function makeStubOps(): StubOps {
     }),
     listPages: vi.fn().mockResolvedValue([PAGE]),
     createPage: vi.fn().mockResolvedValue(PAGE),
-    deletePage: vi.fn().mockResolvedValue(undefined),
+    deletePage: vi.fn().mockResolvedValue({
+      name: PAGE.title,
+      uuid: PAGE.uuid,
+      kind: "page",
+      outcome: "recycled",
+    }),
     renamePage: vi.fn().mockResolvedValue({ ...PAGE, kind: "page", previousTitle: "Old" }),
     listDeletedPages: vi.fn().mockResolvedValue([]),
     restorePage: vi.fn().mockResolvedValue({ name: PAGE.title, uuid: PAGE.uuid }),

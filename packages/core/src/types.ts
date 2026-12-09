@@ -1053,6 +1053,24 @@ export interface NestedPage {
 }
 
 /**
+ * What deleting a page did, as read back from the graph.
+ */
+export interface DeletePageResult {
+  /** Display title of the deleted page */
+  name: string;
+  /** Stable page identifier */
+  uuid: string;
+  /** Which kind of page entity was deleted */
+  kind: PageKind;
+  /**
+   * `recycled`: moved to the recycle bin, where it keeps its title until it
+   * is restored or purged. `erased`: gone for good, as Logseq does with tags
+   * and properties.
+   */
+  outcome: "recycled" | "erased";
+}
+
+/**
  * A page erased from Logseq's recycle bin for good.
  */
 export interface PurgedPage extends DeletedPage {

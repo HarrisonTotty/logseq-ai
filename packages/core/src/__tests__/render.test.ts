@@ -16,8 +16,10 @@ import {
   propertyLines,
   splitPropertyValueBlocks,
   valueBlockAsRoot,
+  UNLOADED_VALUE,
   type PropertyHolder,
 } from "../operations/render.js";
+import { rejectedQueryError } from "./mocks.js";
 
 const FROM = ":logseq.property/created-from-property";
 
@@ -30,6 +32,9 @@ function fakeQueries(schemaRows: QueryResult, entityRows: QueryResult) {
   const queries: string[] = [];
   const run = async (query: string): Promise<QueryResult> => {
     queries.push(query);
+    // Logseq refuses a query with no data pattern before running it.
+    const refused = rejectedQueryError(query);
+    if (refused) throw new Error(refused);
     if (query.includes(":logseq.property/type")) return schemaRows;
     if (query.includes("ground")) return entityRows;
     return [];
@@ -359,11 +364,43 @@ describe("describeProperties", () => {
 
     const described = await describeProperties(failing, [holder], new Map());
 
-    // The text value survives; the ref cannot be named and is left out rather
-    // than shown as an id.
+    // The text value survives; the ref cannot be named, and says so rather
+    // than vanishing or showing as an id.
     expect(described.get(holder)).toEqual([
+      {
+        title: "lead-l1",
+        ident: ":user.property/lead-l1",
+        values: [UNLOADED_VALUE],
+        valueIds: [[]],
+      },
       { title: "team-t1", ident: ":user.property/team-t1", values: ["Platform"], valueIds: [[]] },
     ]);
+  });
+
+  // Logseq 2.0.4 refuses a query made only of `ground` (no data pattern), so
+  // the entity lookup has to carry one or every node value goes missing.
+  it("names node values with a lookup Logseq accepts", async () => {
+    const holder: PropertyHolder = {
+      title: "x",
+      tags: [{ id: 30 }],
+      properties: { ":user.property/member-of-m1": [{ id: 7 }] },
+    };
+    const { run, queries } = fakeQueries(
+      [[":user.property/member-of-m1", "memberOf", "node"]],
+      [
+        [{ id: 7, uuid: "u7", title: "Team", name: "team" }],
+        [{ id: 30, uuid: "u30", title: "Person", name: "person" }],
+      ]
+    );
+
+    const described = await describeProperties(run, [holder], new Map());
+
+    expect(described.get(holder)?.map((p) => [p.title, p.values])).toEqual([
+      ["Tags", ["[[Person]]"]],
+      ["memberOf", ["[[Team]]"]],
+    ]);
+    const pull = queries.find((q) => q.includes("ground"));
+    expect(pull).toContain("[?e :block/uuid _]");
   });
 
   it("shows a number of unknown meaning as a number once no entity has that id", async () => {

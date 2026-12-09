@@ -127,6 +127,61 @@ export const mockIdentResolutionResult = [
 ];
 
 /**
+ * Answers a stubbed API call the way Logseq's HTTP server does.
+ *
+ * @remarks
+ * The server hands each result to Fastify's `reply.send`: a string goes out
+ * as it is, labelled `text/plain` (`upsertNodes` answers
+ * `Added: {:property 1}.`), and anything else as JSON. A stub that wraps a
+ * string result in `JSON.stringify` hides a client that cannot read the real
+ * answer.
+ */
+export function logseqResponse(value: unknown): Response {
+  if (typeof value === "string") {
+    return new Response(value, {
+      status: 200,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+  return new Response(JSON.stringify(value ?? null), {
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+/**
+ * Matches a Datalog data pattern such as `[?e :block/uuid _]` or
+ * `[?b ?a ?v]`, as opposed to a function or predicate clause.
+ */
+const DATA_PATTERN = /\[\s*(\?[\w-]+|_|\d+)\s+(:[\w.?/-]+|\?[\w-]+)/;
+
+/**
+ * Returns the error Logseq answers for a query it rejects up front, or null.
+ *
+ * @remarks
+ * Logseq's datascript infers a query's missing `:in` from its data patterns:
+ * `[$]` when there is at least one (nested ones count), `[]` otherwise. The
+ * API always passes the database, so a query without a data pattern fails
+ * with HTTP 500 `Extra inputs passed, expected: [], got: 1` (verified on
+ * Logseq 2.0.4 for a `[(ground [...]) [?e ...]]`-only query). Query stubs
+ * call this so a query shape the real graph refuses cannot pass a test.
+ */
+export function rejectedQueryError(query: string): string | null {
+  const where = query.split(":where")[1] ?? "";
+  return DATA_PATTERN.test(where) ? null : "Extra inputs passed, expected: [], got: 1";
+}
+
+/**
+ * The HTTP 500 Logseq answers for a `datascriptQuery` it refuses up front
+ * (see {@link rejectedQueryError}), or null for any other call.
+ */
+export function refusedQueryResponse(method: string, args: readonly unknown[]): Response | null {
+  if (method !== "logseq.DB.datascriptQuery") return null;
+  const error = rejectedQueryError(String(args[0]));
+  return error ? new Response(JSON.stringify({ error }), { status: 500 }) : null;
+}
+
+/**
  * Creates a mock fetch that resolves predefined responses per API method.
  */
 export function createMockFetch(responses: Map<string, unknown>) {

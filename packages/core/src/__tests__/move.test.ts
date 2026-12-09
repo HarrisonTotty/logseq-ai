@@ -8,6 +8,7 @@ import {
   LogseqValidationError,
 } from "../errors.js";
 import type { MoveBlockOptions } from "../types.js";
+import { refusedQueryResponse } from "./mocks.js";
 
 /** Builds a well-formed uuid from a small number, so fixtures stay readable. */
 const u = (n: number): string => `00000000-0000-4000-8000-${n.toString().padStart(12, "0")}`;
@@ -91,6 +92,8 @@ class FakeGraph {
   fetchImpl = async (_url: string, options?: RequestInit): Promise<Response> => {
     const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
     this.calls.push(body);
+    const refused = refusedQueryResponse(body.method, body.args);
+    if (refused) return refused;
 
     switch (body.method) {
       case "logseq.Editor.checkCurrentIsDbGraph":

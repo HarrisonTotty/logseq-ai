@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations } from "../operations/index.js";
 import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "../errors.js";
+import { logseqResponse, refusedQueryResponse } from "./mocks.js";
 
 // =============================================================================
 // Fake graph
@@ -92,7 +93,7 @@ function fakeGraph(
   const nodes: FakeNode[] = [...(initial.nodes ?? [])];
   const calls: Array<{ method: string; args: unknown[] }> = [];
 
-  const answer = (value: unknown) => new Response(JSON.stringify(value ?? null), { status: 200 });
+  const answer = (value: unknown) => logseqResponse(value);
   // Datascript compares uuids by their string, so the query must use the
   // stored (lower-case) form.
   const nodeByUuid = (uuid: unknown) => nodes.find((n) => n.uuid === uuid);
@@ -170,6 +171,8 @@ function fakeGraph(
       args: unknown[];
     };
     calls.push({ method, args });
+    const refused = refusedQueryResponse(method, args);
+    if (refused) return refused;
 
     const intercepted = options.intercept?.(method, args);
     if (intercepted instanceof Response) return intercepted;
