@@ -88,7 +88,11 @@ describe("Page handlers", () => {
 
     try {
       const ops = new LogseqOperations(
-        new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 })
+        new LogseqClient({
+          baseUrl: "http://localhost:12315",
+          retryBaseDelayMs: 0,
+          minRequestIntervalMs: 0,
+        })
       );
       const result = await handleToolCall(ops, "get_block", { uuid: VALUE_UUID });
 
