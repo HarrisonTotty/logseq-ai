@@ -66,6 +66,19 @@ import {
   propertyNamespace,
 } from "./properties.js";
 import {
+  findJournalPages,
+  loadWriteSchemas,
+  preparePropertyValues,
+  readStoredValues,
+  readsBackAs,
+  sameStoredValues,
+  writePayload,
+  type PreparedProperty,
+  type PropertyKeyEntry,
+  type PropertyWriteSchema,
+  type StoredValue,
+} from "./property-values.js";
+import {
   collectPageRefTitles,
   collectRefUuids,
   hasRefMarkup,
@@ -948,6 +961,10 @@ export class LogseqOperations {
         ? { pageName: pageNameOrOptions, content, properties }
         : pageNameOrOptions;
 
+    // Property values are checked before the page exists, so an unknown page
+    // or a bad date fails the call instead of leaving a half-filled page.
+    const prepared = options.properties ? await this.prepareProperties(options.properties) : [];
+
     const result = await this.client.createPage(options.pageName, undefined, {
       createFirstBlock: false,
       redirect: false,
@@ -969,7 +986,7 @@ export class LogseqOperations {
 
     // From here on the page exists, so any failure has to say so - otherwise the
     // caller retries the whole call and creates a second copy.
-    return this.fillPage(page, options);
+    return this.fillPage(page, options, prepared);
   }
 
   /**
@@ -981,9 +998,15 @@ export class LogseqOperations {
    * landed. Retrying the original call would duplicate the page; the caller
    * needs to fix this one in place.
    *
+   * @param properties - The page's property values, already prepared
+   *
    * @internal
    */
-  private async fillPage(page: Page, options: CreatePageOptions): Promise<Page | CreatePageResult> {
+  private async fillPage(
+    page: Page,
+    options: CreatePageOptions,
+    properties: readonly PreparedProperty[]
+  ): Promise<Page | CreatePageResult> {
     let blocksCreated = 0;
 
     try {
@@ -992,8 +1015,8 @@ export class LogseqOperations {
         this.throwOnError(tagResult, `Tag page "${options.pageName}" with "${tag}"`);
       }
 
-      if (options.properties && Object.keys(options.properties).length > 0) {
-        await this.applyProperties(page.uuid, options.properties);
+      if (properties.length > 0) {
+        await this.writeProperties(page.uuid, properties);
       }
 
       // Address the page by uuid from here on: a title can resolve to an older
@@ -1341,15 +1364,18 @@ export class LogseqOperations {
   /**
    * Sets property values on a page.
    *
-   * @returns The page's properties after the update
+   * @returns The page's properties after the update, how many changed, and
+   *   the keys that did not read back as requested
    * @throws {LogseqNotFoundError} If the page doesn't exist
-   * @throws {LogseqValidationError} If a property title is ambiguous, or a key
-   *   shaped like an ident matches no property
+   * @throws {LogseqValidationError} If a property title is ambiguous, a key
+   *   shaped like an ident matches no property, or a value does not suit its
+   *   property (see {@link prepareProperties}); nothing is written then
    *
    * @remarks
    * Properties in DB graphs are first-class entities, not `key:: value` text in
-   * the first block. Values are merged into whatever the page already has;
-   * pass an empty string to clear one.
+   * the first block. Properties left out keep their values; each one given is
+   * set to exactly the value or values given (see `PropertyValueInput`),
+   * and an empty string clears it.
    *
    * A property that does not exist yet is created as a user property
    * (`:user.property/...`) of the default (text) type; see
@@ -1360,7 +1386,7 @@ export class LogseqOperations {
    * ```typescript
    * await ops.updatePageProperties({
    *   pageName: "John Doe",
-   *   properties: { Team: "Platform", "Job title": "Senior Engineer" },
+   *   properties: { Team: "Platform", "Job title": "Senior Engineer", memberOf: ["MLOps", "SRE"] },
    * });
    * ```
    */
@@ -1375,82 +1401,289 @@ export class LogseqOperations {
     if (!pageData) {
       throw new LogseqNotFoundError("page", pageName);
     }
+    const uuid = pageData.page.uuid;
 
-    const before = await this.readPageProperties(pageData.page.uuid);
-    await this.applyProperties(pageData.page.uuid, properties);
-    const after = await this.readPageProperties(pageData.page.uuid);
+    const prepared = await this.prepareProperties(properties);
+    const before = await this.readStoredProperties(uuid, prepared);
+    const written = await this.writeProperties(uuid, prepared);
+    const after = await this.readStoredProperties(uuid, written);
 
     // Compare what is actually stored, before against after. Comparing the
     // request against `before` would count a write as successful even when
     // Logseq accepted the call and stored nothing: upsertBlockProperty reports
-    // success even for a value it discarded. Properties are resolved or
-    // created before any value is written, so a missing property is not the
-    // cause: the value did not take, or it does not read back as sent.
+    // success even for a value it discarded. Properties and values are
+    // resolved before any value is written, so neither is the cause: the
+    // value did not take, or it does not read back as sent.
     let changed = 0;
     const unwritten: string[] = [];
-    for (const [key, value] of Object.entries(properties)) {
-      const stored = lookupProperty(after, key);
-      if (stored !== lookupProperty(before, key)) changed++;
+    written.forEach((property, index) => {
+      const stored = after[index] ?? [];
+      if (!sameStoredValues(before[index] ?? [], stored)) changed++;
+      if (!readsBackAs(property, stored)) unwritten.push(property.key);
+    });
 
-      // An empty string is a request to clear, which reads back as an absent
-      // key rather than an empty one.
-      const wanted = String(value);
-      const satisfied = wanted === "" ? stored === undefined || stored === "" : stored === wanted;
-      if (!satisfied) unwritten.push(key);
-    }
-
-    return { pageName, properties: after, changed, unwritten };
+    return {
+      pageName,
+      properties: await this.readPageProperties(uuid),
+      changed,
+      unwritten,
+    };
   }
 
   /**
    * Writes property values onto a block or page entity.
    *
-   * @remarks
-   * Keys are all resolved before any value is written: an ambiguous title
-   * fails the call before anything is created or stored, and a property that
-   * cannot be created leaves no values half-written.
-   *
+   * @see {@link prepareProperties} and {@link writeProperties}, which callers
+   *   that create the entity first use separately, so a bad value fails the
+   *   call before anything exists.
    * @internal
    */
   protected async applyProperties(
     uuid: string,
     properties: Record<string, unknown>
   ): Promise<void> {
-    const targets = await this.resolvePropertyTargets(Object.entries(properties));
-
-    for (const { key, ident, value } of targets) {
-      const set = await this.client.upsertBlockProperty(uuid, ident.replace(/^:/, ""), value);
-      this.throwOnError(set, `Set property "${key}"`);
-    }
+    await this.writeProperties(uuid, await this.prepareProperties(properties));
   }
 
   /**
-   * Resolves the keys of a property map to idents, creating user properties
-   * for any that match nothing.
+   * Resolves the keys of a property map and converts its values, without
+   * writing anything.
    *
-   * @returns The entries in order, each with its ident
+   * @param properties - Values keyed by property title or ident; undefined
+   *   values are skipped
+   * @returns One prepared write per key, in order
+   * @throws {LogseqValidationError} If a title is ambiguous, an ident-shaped
+   *   key matches no property, or any value cannot be used - every unusable
+   *   value is named in one error
+   *
+   * @remarks
+   * Each value is read by its property's type (see `PropertyValueInput`
+   * and the `property-values` module): node values are resolved to existing
+   * pages, refusing ones that lack the property's allowed tags; dates to
+   * journal pages; checkboxes and numbers are parsed. A key that matches no
+   * property is checked as the single-valued text property it will be created
+   * as.
+   *
+   * The title index is cached, but the schemas are read fresh: the type
+   * decides how a value is converted, so it must be the current one. If a
+   * cached ident has gone (deleted, or recycled, since the index was loaded),
+   * the index is reloaded once before giving up, so a recycled property's
+   * title is treated as new rather than written to.
+   *
+   * @internal
+   */
+  protected async prepareProperties(
+    properties: Record<string, unknown>
+  ): Promise<PreparedProperty[]> {
+    const entries = Object.entries(properties).filter(([, value]) => value !== undefined);
+    if (entries.length === 0) return [];
+
+    const load = async () => {
+      const keys = await this.resolvePropertyKeys(entries);
+      const schemas = await loadWriteSchemas(
+        (q) => this.query(q),
+        keys.flatMap((entry) => (entry.ident ? [entry.ident] : []))
+      );
+      const stale = keys.filter((entry) => entry.ident && !isLive(schemas.get(entry.ident)));
+      return { keys, schemas, stale };
+    };
+
+    let loaded = await load();
+    if (loaded.stale.length > 0) {
+      this.invalidatePropertyCache();
+      loaded = await load();
+    }
+    const [stale] = loaded.stale;
+    if (stale) {
+      throw new LogseqValidationError(
+        `Property "${stale.key}" (${stale.ident}) is in the recycle bin or no longer exists.`,
+        "properties",
+        stale.key
+      );
+    }
+
+    return preparePropertyValues((q) => this.query(q), loaded.keys, loaded.schemas);
+  }
+
+  /**
+   * Writes prepared property values onto a page or block.
+   *
+   * @param uuid - The page or block
+   * @param prepared - From {@link prepareProperties}
+   * @returns The writes as made, in the same order: idents of created
+   *   properties and ids of created journal pages filled in
+   * @throws {LogseqValidationError} If a node value is the target itself
+   *
+   * @remarks
+   * Missing properties are created first, as user text properties; a key
+   * that only clears a property that does not exist is skipped rather than
+   * created. Missing journal pages for date values are created next. Then
+   * each value is written: a cleared property is removed, a many-valued one
+   * is written with `reset` so it ends up holding exactly the values given,
+   * and a built-in schema type is written as given.
+   *
+   * Logseq refuses a node as its own property value, but as a UI
+   * notification an HTTP caller may never see, so that is checked here.
+   *
+   * @internal
+   */
+  protected async writeProperties(
+    uuid: string,
+    prepared: readonly PreparedProperty[]
+  ): Promise<PreparedProperty[]> {
+    const target = uuid.toLowerCase();
+    const self = prepared.find(
+      (property) =>
+        !property.asIs &&
+        property.values.some(
+          (value) => value.kind === "node" && value.uuid.toLowerCase() === target
+        )
+    );
+    if (self) {
+      throw new LogseqValidationError(
+        `${self.key}: a page or block cannot be a property value of itself.`,
+        "properties",
+        self.key
+      );
+    }
+
+    const withIdents: PreparedProperty[] = [];
+    for (const property of prepared) {
+      if (property.ident || (!property.asIs && property.values.length === 0)) {
+        withIdents.push(property);
+        continue;
+      }
+      // Re-resolving after each creation lets a later key that differs only in
+      // case land on the property an earlier one just created.
+      const ident =
+        (await this.resolvePropertyIdent(property.key)) ??
+        (await this.createUserProperty(property.key)).ident;
+      withIdents.push({ ...property, ident });
+    }
+
+    const written = await this.fillJournalIds(withIdents);
+
+    for (const property of written) {
+      if (!property.ident) continue;
+      const key = property.ident.replace(/^:/, "");
+      if (property.asIs) {
+        const set = await this.client.upsertBlockProperty(uuid, key, property.value);
+        this.throwOnError(set, `Set property "${property.key}"`);
+      } else if (property.values.length === 0) {
+        const cleared = await this.client.removeBlockProperty(uuid, key);
+        this.throwOnError(cleared, `Clear property "${property.key}"`);
+      } else {
+        const set = await this.client.upsertBlockProperty(
+          uuid,
+          key,
+          writePayload(property),
+          property.cardinality === "many" ? { reset: true } : undefined
+        );
+        this.throwOnError(set, `Set property "${property.key}"`);
+      }
+    }
+    return written;
+  }
+
+  /**
+   * Creates the journal pages date values point at that do not exist yet,
+   * and fills in their ids.
+   *
+   * @remarks
+   * `createJournalPage` answers with a page, but the id is taken from a
+   * lookup by `:block/journal-day` afterwards, the same way the values were
+   * resolved, rather than trusted from the response.
+   *
+   * @internal
+   */
+  private async fillJournalIds(properties: PreparedProperty[]): Promise<PreparedProperty[]> {
+    const missing = new Map<number, string>();
+    for (const property of properties) {
+      if (property.asIs || !property.ident) continue;
+      for (const value of property.values) {
+        if (value.kind === "journal" && value.id === undefined) missing.set(value.day, value.iso);
+      }
+    }
+    if (missing.size === 0) return properties;
+
+    for (const iso of missing.values()) {
+      const created = await this.client.createJournalPage(iso);
+      this.throwOnError(created, `Create journal page for ${iso}`);
+    }
+    const found = await findJournalPages((q) => this.query(q), new Set(missing.keys()));
+
+    const ids = new Map<number, { id: number; title: string }>();
+    for (const [day, iso] of missing) {
+      const live = (found.get(day) ?? []).find((journal) => !journal.recycled);
+      if (!live) {
+        throw new LogseqApiError(
+          `Created the journal page for ${iso}, but it cannot be found afterwards, so no ` +
+            `property values were written.`,
+          "logseq.Editor.createJournalPage"
+        );
+      }
+      ids.set(day, { id: live.id, title: live.title });
+    }
+
+    return properties.map((property) =>
+      property.asIs
+        ? property
+        : {
+            ...property,
+            values: property.values.map((value) =>
+              value.kind === "journal" && value.id === undefined
+                ? { ...value, ...ids.get(value.day) }
+                : value
+            ),
+          }
+    );
+  }
+
+  /**
+   * Reads back what a page or block holds for some prepared properties.
+   *
+   * @returns Stored values in the same order; a property with no ident yet
+   *   reads as no value
+   * @internal
+   */
+  private async readStoredProperties(
+    uuid: string,
+    properties: readonly PreparedProperty[]
+  ): Promise<StoredValue[][]> {
+    const known = properties.flatMap((property) =>
+      property.ident ? [{ ident: property.ident, type: property.type }] : []
+    );
+    const stored =
+      known.length > 0 ? await readStoredValues((q) => this.query(q), uuid, known) : new Map();
+    return properties.map((property) => (property.ident ? (stored.get(property.ident) ?? []) : []));
+  }
+
+  /**
+   * Resolves the keys of a property map to idents, without creating anything.
+   *
+   * @returns The entries in order; a key that matches no property has no
+   *   ident and is created when written
    *
    * @remarks
    * The property index is cached for the life of this instance, so a property
    * added in the Logseq UI since then looks missing. Re-reading once before
-   * creating is what stops that from becoming a second property with the same
-   * title. Each creation refreshes the index too, so two keys that differ only
-   * in case end up on the one new property.
+   * treating a key as new is what stops that from becoming a second property
+   * with the same title.
    *
    * A key shaped like an ident that matches nothing (a mistyped
    * `:user.property/...`) is refused rather than created: it is not meant as a
    * title, and Logseq would only reject it with a message about `/` in page
-   * names. Every key is checked before the first property is created.
+   * names.
    *
    * @throws {LogseqValidationError} If a title is ambiguous, or an ident-shaped
    *   key matches no property
    *
    * @internal
    */
-  private async resolvePropertyTargets(
+  private async resolvePropertyKeys(
     entries: Array<[string, unknown]>
-  ): Promise<Array<{ key: string; ident: string; value: unknown }>> {
-    const resolved: Array<{ key: string; ident: string | undefined; value: unknown }> = [];
+  ): Promise<PropertyKeyEntry[]> {
+    const resolved: PropertyKeyEntry[] = [];
     for (const [key, value] of entries) {
       resolved.push({ key, ident: await this.resolvePropertyIdent(key), value });
     }
@@ -1470,18 +1703,7 @@ export class LogseqOperations {
         );
       }
     }
-
-    const targets: Array<{ key: string; ident: string; value: unknown }> = [];
-    for (const { key, ident, value } of resolved) {
-      // Re-resolving after each creation lets a later key that differs only in
-      // case land on the property an earlier one just created.
-      const target =
-        ident ??
-        (await this.resolvePropertyIdent(key)) ??
-        (await this.createUserProperty(key)).ident;
-      targets.push({ key, ident: target, value });
-    }
-    return targets;
+    return resolved;
   }
 
   /**
@@ -1828,6 +2050,9 @@ export class LogseqOperations {
       );
     }
 
+    // Checked before the block exists, so a bad value cannot leave it behind.
+    const prepared = options.properties ? await this.prepareProperties(options.properties) : [];
+
     const content = await this.resolveContentRefs(options.content);
 
     const result = options.pageName
@@ -1852,8 +2077,8 @@ export class LogseqOperations {
       this.throwOnError(tagResult, `Tag block with "${tag}"`);
     }
 
-    if (options.properties && Object.keys(options.properties).length > 0) {
-      await this.applyProperties(block.uuid, options.properties);
+    if (prepared.length > 0) {
+      await this.writeProperties(block.uuid, prepared);
     }
 
     return block;
@@ -1890,13 +2115,16 @@ export class LogseqOperations {
       );
     }
 
+    // Checked before the text changes, so a bad value leaves the block as it was.
+    const prepared = options.properties ? await this.prepareProperties(options.properties) : [];
+
     if (options.content !== undefined) {
       const result = await this.client.updateBlock(options.uuid, options.content);
       this.throwOnError(result, `Update block "${options.uuid}"`);
     }
 
-    if (options.properties && Object.keys(options.properties).length > 0) {
-      await this.applyProperties(options.uuid, options.properties);
+    if (prepared.length > 0) {
+      await this.writeProperties(options.uuid, prepared);
     }
   }
 
@@ -2465,6 +2693,11 @@ function formatPropertyValue(value: unknown): string {
     return label === undefined ? JSON.stringify(value) : String(label);
   }
   return String(value);
+}
+
+/** Whether a property's schema was found and it is not recycled. @internal */
+function isLive(schema: PropertyWriteSchema | undefined): boolean {
+  return schema !== undefined && !schema.recycled;
 }
 
 /**

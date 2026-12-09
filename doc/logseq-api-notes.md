@@ -197,9 +197,81 @@ created before any value is written, so an unwritten key means the value
 itself did not take or did not read back as sent.
 
 The only reliable check is to read the property back after writing.
-`updatePageProperties` does this and returns the keys that did not take in
-`unwritten`; `update_page_properties` reports them as an error rather than a
-checkmark.
+`updatePageProperties` does this (see [Reading values back](#reading-values-back))
+and returns the keys that did not take in `unwritten`; `update_page_properties`
+reports them as an error rather than a checkmark.
+
+### Writing typed values
+
+`upsertBlockProperty(uuid, ident, value, opts)` converts a value itself, from
+the property's type. Read from the 2.0.4 source (API `set-block-properties!`,
+outliner `set-block-property!`, `convert-ref-property-value`,
+`batch-set-property!`) unless marked verified:
+
+| Type | What to send | What a wrong value does |
+|------|--------------|-------------------------|
+| `node` | the target's `:db/id`, or a list of them (**verified**) | a title string goes to `find-or-create-property-value` and is stored as a new *text value block*, not a link |
+| `date` | the journal page's `:db/id` (`date` is a ref type like `node`) | as for `node` |
+| `default` (text), `url` | a string; it becomes a value block with the text in `:block/title` | a whole number is read as a `:db/id` (the `(integer? v)` branch) and links whatever entity has it |
+| `number` | a number; the API routes it through `batch-set-property!` with `entity-id? false`, so it is stored in a value block's `:logseq.property/value` | |
+| `checkbox` | a boolean; not a ref type, stored as is | |
+
+- A **single-valued** property refuses any array, even one with a single
+  element: "Property … has cardinality `one` but passed multiple values".
+- A **many-valued** property gets each element of an array written separately,
+  each *added* to the stored values. `{reset: true}` (`reset-property-values`)
+  removes the property first, so the values end up as the ones sent.
+- A node cannot be its own value ("Can't set this block itself as own property
+  value"). Logseq raises it as a notification-type error, which an HTTP caller
+  may not see, so `writeProperties` refuses it first.
+- `createJournalPage("YYYY-MM-DD")` reads a date-only string as that exact
+  calendar day in every time zone (`journal-page-input->yyyy-mm-dd`) and
+  returns the existing journal if there is one.
+
+The operations layer (`packages/core/src/operations/property-values.ts`) does
+the conversion before writing: node values are resolved to existing pages by
+title (`:block/name`), `[[Title]]` or uuid, never created; dates are looked up
+by `:block/journal-day` and their journal pages created if missing; checkboxes
+and numbers are parsed; text gets numbers as strings. A node property's allowed
+tags (`:logseq.property/classes`) are enforced here - a page qualifies through a
+tag that extends an allowed one, at any depth - because nothing in the write
+path checks them. Every value is resolved before the first write, and
+`create_page` / `create_block` / `update_block` do it before the page, block or
+text changes. Types outside the user set (`page`, `class`, ... as used by
+`:block/alias` and `:block/tags`) are passed through unchanged, without `reset`.
+
+### Reading values back
+
+`getPageProperties` is not a usable read-back **(source)**: it goes through
+`into-readable-db-properties`, which is `readable-properties` with
+`{:original-key? true :key-fn str}`, so its keys are ident strings
+(`":user.property/team-Ab3k9QpZ"`) rather than titles, and ref values are
+flattened to their title or value (`property-value-content`).
+
+`updatePageProperties` reads written properties back with Datalog instead,
+one query for ref types and one for scalars:
+
+```clojure
+[:find ?a-str ?v ?title ?value
+ :where
+ [?e :block/uuid #uuid "…"]
+ [?e ?a ?v]
+ [(str ?a) ?a-str]
+ [(contains? #{":user.property/team-Ab3k9QpZ"} ?a-str)]
+ [(get-else $ ?v :block/title "") ?title]
+ [(get-else $ ?v :logseq.property/value "") ?value]
+ (not [?v :db/ident :logseq.property/empty-placeholder])]
+```
+
+With `?e` bound first, `[?e ?a ?v]` is an index lookup on that entity's own
+datoms, and comparing `(str ?a)` works for any ident. A value block keeps text
+in `:block/title` and numbers in `:logseq.property/value`
+(`build-property-value-block`). Node and date values are compared by the
+`:db/id` they were resolved to, so two pages sharing a title are not confused,
+and `[[MLOps]]`, `mlops` and the page's uuid all count as the stored "MLOps".
+**Unverified live:** the variable-attribute pattern over HTTP, and whether a
+text value containing `[[links]]` reads back with its links rewritten to
+`[[uuid]]` form (which would report it as unwritten).
 
 ## Tag and property schema
 

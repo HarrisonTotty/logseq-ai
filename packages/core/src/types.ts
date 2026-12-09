@@ -119,7 +119,10 @@ export interface CreateBlockOptions {
   content: string;
   /** Tags to apply, by class ident, uuid, or title */
   tags?: string[];
-  /** Property values keyed by `:db/ident` */
+  /**
+   * Property values keyed by property title or `:db/ident`; see
+   * {@link PropertyValueInput} for how each value is read
+   */
   properties?: Record<string, unknown>;
   /** Insert before the reference block instead of after */
   before?: boolean;
@@ -133,7 +136,10 @@ export interface UpdateBlockOptions {
   uuid: string;
   /** New text */
   content?: string;
-  /** Property values to set, keyed by `:db/ident` */
+  /**
+   * Property values to set, keyed by property title or `:db/ident`; see
+   * {@link PropertyValueInput} for how each value is read
+   */
   properties?: Record<string, unknown>;
 }
 
@@ -556,13 +562,31 @@ export interface FindOrphanPagesResult {
 }
 
 /**
+ * A property value as callers pass it.
+ *
+ * @remarks
+ * How a value is read depends on the property's type:
+ * - `node`: page titles, `[[Title]]`, or page or block uuids - existing ones
+ *   only; nothing is created;
+ * - `date`: `YYYY-MM-DD`, stored as a link to that day's journal page;
+ * - `checkbox`: a boolean, or `"true"` / `"false"`;
+ * - `number`: a number, or a number written as text;
+ * - text and url: a string (a number or boolean is stored as its text).
+ *
+ * An array gives the values of a many-valued property; a single-valued one
+ * takes at most one. A string is never split, since titles can contain
+ * commas. An empty string or empty array clears the property.
+ */
+export type PropertyValueInput = string | number | boolean | readonly string[];
+
+/**
  * Options for updating page properties.
  */
 export interface UpdatePagePropertiesOptions {
   /** Name of the page to update */
   pageName: string;
   /** Properties to set, keyed by property title or `:db/ident` */
-  properties: Record<string, string>;
+  properties: Record<string, PropertyValueInput>;
 }
 
 /**
@@ -579,7 +603,9 @@ export interface UpdatePagePropertiesResult {
    *
    * Logseq accepts a property write and reports success even when it stores
    * nothing, so this is read back from the page rather than inferred from the
-   * request. A non-empty list means those writes did not take.
+   * request. A node value counts as stored when the property links the page
+   * it was resolved to, whichever way the caller named it (title, `[[Title]]`
+   * or uuid). A non-empty list means those writes did not take.
    */
   unwritten: string[];
 }
@@ -970,7 +996,10 @@ export interface CreatePageOptions {
   content?: string | undefined;
   /** Tags to apply to the page, by title, ident, or uuid */
   tags?: string[] | undefined;
-  /** Property values keyed by property title or `:db/ident` */
+  /**
+   * Property values keyed by property title or `:db/ident`; see
+   * {@link PropertyValueInput} for how each value is read
+   */
   properties?: Record<string, unknown> | undefined;
   /** Blocks to add after the initial content */
   blocks?: BlockNode[] | undefined;

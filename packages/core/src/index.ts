@@ -113,6 +113,7 @@ export type {
   OrphanPage,
   UpdatePagePropertiesOptions,
   UpdatePagePropertiesResult,
+  PropertyValueInput,
   // Property schema
   PropertyType,
   PropertyCardinality,

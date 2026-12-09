@@ -1259,14 +1259,39 @@ describe("LogseqOperations", () => {
   });
 
   describe("updatePageProperties", () => {
-    it("writes each property through upsertBlockProperty", async () => {
-      // The operation reads properties back after writing, so the stub has to
-      // reflect the write: "Old" before, "Platform" after.
-      let reads = 0;
+    const PAGE_UUID = "6a678ba2-0000-4000-8000-0000000000aa";
+    const alice = pageData({ id: 1, uuid: PAGE_UUID, title: "Alice" });
+
+    /**
+     * Answers the queries updatePageProperties issues for a text property
+     * "Team": the title index, the property's schema, and the read-back of the
+     * page's value, which `stored` supplies (undefined: no value).
+     */
+    const teamQueries = (stored: () => string | undefined) => (args: unknown[]) => {
+      const query = args[0] as string;
+      if (query.includes("[:find ?ident ?title")) return [[":user.property/team", "Team"]];
+      if (query.includes("[:find ?ident ?p ?type ?cardinality ?deleted")) {
+        return [[":user.property/team", 10, "default", ":db.cardinality/one", false]];
+      }
+      if (query.includes("[:find ?a-str ?v ?title ?value")) {
+        const value = stored();
+        return value === undefined ? [] : [[":user.property/team", 500, value, ""]];
+      }
+      return [];
+    };
+
+    it("writes each property through upsertBlockProperty and reads it back by ident", async () => {
+      // The read-back goes by ident, not through getPageProperties, so the
+      // stub has to reflect the write: "Old" before, "Platform" after.
+      let team: string | undefined = "Old";
       const { fetchImpl, calls } = stubFetch({
-        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
-        "logseq.Editor.getPageProperties": () => ({ Team: reads++ === 0 ? "Old" : "Platform" }),
-        "logseq.DB.datascriptQuery": [[":user.property/team", "Team"]],
+        "logseq.Editor.getPageData": alice,
+        "logseq.Editor.getPageProperties": () => ({ ":user.property/team": team }),
+        "logseq.DB.datascriptQuery": teamQueries(() => team),
+        "logseq.Editor.upsertBlockProperty": (args: unknown[]) => {
+          team = args[2] as string;
+          return null;
+        },
       });
       global.fetch = fetchImpl as typeof fetch;
 
@@ -1276,9 +1301,10 @@ describe("LogseqOperations", () => {
       });
 
       const set = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
-      expect(set?.args).toEqual(["page-uuid", "user.property/team", "Platform"]);
+      expect(set?.args).toEqual([PAGE_UUID, "user.property/team", "Platform"]);
       expect(result.changed).toBe(1);
       expect(result.unwritten).toEqual([]);
+      expect(result.properties).toEqual({ ":user.property/team": "Platform" });
     });
 
     it("reports a property Logseq accepted but did not store", async () => {
@@ -1286,9 +1312,9 @@ describe("LogseqOperations", () => {
       // and the property exists, so nothing else complains. Only the read-back
       // reveals it.
       const { fetchImpl } = stubFetch({
-        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
+        "logseq.Editor.getPageData": alice,
         "logseq.Editor.getPageProperties": { Team: "Old" },
-        "logseq.DB.datascriptQuery": [[":user.property/team", "Team"]],
+        "logseq.DB.datascriptQuery": teamQueries(() => "Old"),
       });
       global.fetch = fetchImpl as typeof fetch;
 
@@ -1302,11 +1328,15 @@ describe("LogseqOperations", () => {
     });
 
     it("treats an empty value as a successful clear", async () => {
-      let reads = 0;
-      const { fetchImpl } = stubFetch({
-        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
-        "logseq.Editor.getPageProperties": () => (reads++ === 0 ? { Team: "Old" } : {}),
-        "logseq.DB.datascriptQuery": [[":user.property/team", "Team"]],
+      let team: string | undefined = "Old";
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": alice,
+        "logseq.Editor.getPageProperties": {},
+        "logseq.DB.datascriptQuery": teamQueries(() => team),
+        "logseq.Editor.removeBlockProperty": () => {
+          team = undefined;
+          return null;
+        },
       });
       global.fetch = fetchImpl as typeof fetch;
 
@@ -1315,6 +1345,8 @@ describe("LogseqOperations", () => {
         properties: { Team: "" },
       });
 
+      const removed = calls.find((c) => c.method === "logseq.Editor.removeBlockProperty");
+      expect(removed?.args).toEqual([PAGE_UUID, "user.property/team"]);
       expect(result.changed).toBe(1);
       expect(result.unwritten).toEqual([]);
     });
@@ -1324,24 +1356,28 @@ describe("LogseqOperations", () => {
       // creation goes through upsertNodes and the property is found by title.
       let created = false;
       const { fetchImpl, calls } = stubFetch({
-        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
+        "logseq.Editor.getPageData": alice,
         "logseq.Editor.getPageProperties": {},
         "logseq.DB.datascriptQuery": (args: unknown[]) => {
           const query = args[0] as string;
           if (!created) return [];
-          return query.includes("?lower-title")
-            ? [
-                [
-                  901,
-                  ":user.property/nickname-Zq8x2LmN",
-                  "Nickname",
-                  "prop-uuid",
-                  // Logseq sends an un-namespaced keyword as its bare name.
-                  "default",
-                  ":db.cardinality/one",
-                ],
-              ]
-            : [[":user.property/nickname-Zq8x2LmN", "Nickname"]];
+          if (query.includes("?lower-title")) {
+            return [
+              [
+                901,
+                ":user.property/nickname-Zq8x2LmN",
+                "Nickname",
+                "prop-uuid",
+                // Logseq sends an un-namespaced keyword as its bare name.
+                "default",
+                ":db.cardinality/one",
+              ],
+            ];
+          }
+          if (query.includes("[:find ?ident ?title")) {
+            return [[":user.property/nickname-Zq8x2LmN", "Nickname"]];
+          }
+          return [];
         },
         "logseq.Editor.upsertNodes": () => {
           created = true;
