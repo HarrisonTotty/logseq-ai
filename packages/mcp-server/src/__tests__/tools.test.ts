@@ -137,7 +137,11 @@ describe("Property creation in descriptions", () => {
       expect(schema.description).toContain("never created");
       expect(schema.description).toContain("allowed tags");
       expect(schema.description).toContain("YYYY-MM-DD");
-      expect(schema.description).toMatch(/datetime takes epoch milliseconds \(not an ISO date\)/);
+      // Values read with get_page can be written back as they read.
+      expect(schema.description).toMatch(/existing journal page's title, '\[\[Dec 9th, 2026\]\]'/);
+      expect(schema.description).toMatch(
+        /datetime takes 'YYYY-MM-DD' \(UTC midnight\), an ISO 8601/
+      );
       expect(schema.description).toMatch(/never split on commas/);
       // Built-ins with their own schema types are added to, not replaced.
       expect(schema.description).toMatch(/except built-ins such as Alias and Tags/);
@@ -277,10 +281,15 @@ describe("rename_page schema", () => {
 describe("delete_page schema", () => {
   // Logseq 2.0.4 hard-retracts tags and properties instead of recycling them
   // (api-facts, 2026-12-09), so restore_page cannot bring one back.
-  it("warns that tags and properties are erased, not recycled", () => {
+  it("warns that a tag is erased, not recycled, and sends properties to delete_property", () => {
     const description = tools.find((t) => t.name === "delete_page")?.description ?? "";
-    expect(description).toMatch(/Tags and properties are not recycled/);
-    expect(description).toContain("delete_property");
+    expect(description).toMatch(/A tag is not recycled: Logseq erases it for good/);
+    expect(description).toMatch(/Properties are refused here: use delete_property/);
+  });
+
+  it("takes an optional force flag for tags", () => {
+    expect(schemaOf("delete_page").properties?.force?.type).toBe("boolean");
+    expect(schemaOf("delete_page").required).toEqual(["pageName"]);
   });
 });
 
@@ -367,13 +376,16 @@ describe("Schema tools", () => {
     expect(tools.find((t) => t.name === "create_tag")?.description).toMatch(/must already exist/);
   });
 
-  it("explains delete_property's force option and the reserved title", () => {
+  it("explains delete_property's force option and that the property is erased", () => {
     const schema = schemaOf("delete_property");
     expect(schema.required).toEqual(["title"]);
     expect(schema.properties?.force?.type).toBe("boolean");
     const description = tools.find((t) => t.name === "delete_property")?.description;
     expect(description).toMatch(/unless force is true/);
-    expect(description).toMatch(/title stays reserved/);
+    expect(description).toMatch(/erases a deleted property outright/);
+    expect(description).toMatch(/title is free at once/);
+    // Hard retraction is verified, so no hypothetical recycle-bin branch.
+    expect(description).not.toMatch(/stays reserved|if it ever/);
     expect(description).toMatch(/detached from every tag/);
   });
 

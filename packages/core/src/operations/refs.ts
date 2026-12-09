@@ -48,7 +48,8 @@ export function isUuid(value: string): boolean {
  * mint a new tag *titled* with that uuid (`:user.class/NUM-<uuid>-...`) and
  * tag the block with that instead (seen on Logseq 2.0.4). Given the title, it
  * finds the existing tag, or creates a tag rather than a plain page, and
- * stores the reference as `#[[<uuid>]]` itself.
+ * stores the reference as `#[[<uuid>]]` itself - per the source; the title
+ * form is not yet confirmed live.
  */
 export function collectPageRefTitles(nodes: BlockNode[]): string[] {
   const seen = new Map<string, string>();
@@ -149,9 +150,10 @@ const BLOCK_REF_PATTERN =
  * title (`block-content-refs`), whatever entity each names. `((uuid))` is the
  * file-graph syntax. Inserted as is, it got no `:block/refs` edge at all; a
  * save of changed text could add one, which the next save took away again,
- * and `updateBlock` skips a save whose text is unchanged. Written as
- * `[[uuid]]`, as Logseq's editor writes a reference picked from `((` search,
- * the reference gets its edge from the insert and keeps it through edits.
+ * and `updateBlock` skips a save whose text is unchanged (all seen live on
+ * 2.0.4). Written as `[[uuid]]`, as Logseq's editor writes a reference picked
+ * from `((` search, the reference gets its edge from the insert and keeps it
+ * through edits - per the source; that is not yet confirmed live.
  */
 export function toNodeRefs(content: string): string {
   return content.replace(BLOCK_REF_PATTERN, (_match, uuid: string) => `[[${uuid.toLowerCase()}]]`);

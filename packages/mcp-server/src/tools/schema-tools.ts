@@ -22,8 +22,9 @@ const includeBuiltIn = {
 const includePlugin = {
   type: "boolean" as const,
   description:
-    "Also list plugin-namespace ones (:plugin.*._test_plugin/...), which API calls such as " +
-    "createTag/upsertProperty create (default: false)",
+    "Also list plugin-namespace ones (:plugin.class.<plugin>/..., :plugin.property.<plugin>/...) " +
+    "of every plugin: those other installed plugins created, and the _test_plugin ones that " +
+    "API calls such as createTag/upsertProperty create (default: false)",
 };
 
 const tagList = (what: string) => ({
@@ -191,13 +192,11 @@ export const schemaTools: Tool[] = [
     name: "delete_property",
     description:
       "Delete a user or plugin-namespace property. It is detached from every tag that lists " +
-      "it first (built-in tags such as Task are left to Logseq's delete; the result says if " +
-      "one still lists it). Refused for built-in properties, and while any node (recycled " +
+      "it first (built-in tags such as Task lose their entry with Logseq's delete instead). " +
+      "Refused for built-in properties, and while any node (recycled " +
       "ones included) holds a value for it unless force is true, which removes those values " +
-      "first. Every step is read back. Logseq erases a deleted property outright (there is " +
-      "no restoring it), so its title is free at once; if it ever moves one to the recycle " +
-      "bin instead, the title stays reserved until it is restored or permanently deleted. " +
-      "The result says which happened.",
+      "first. Every step is read back. Logseq erases a deleted property outright rather " +
+      "than recycling it: there is no restoring it, and its title is free at once.",
     inputSchema: {
       type: "object",
       properties: {

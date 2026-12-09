@@ -143,6 +143,7 @@ export type {
   PageWithContext,
   BacklinkReference,
   DeletedPage,
+  DeletePageOptions,
   DeletePageResult,
   NestedPage,
   PurgedPage,

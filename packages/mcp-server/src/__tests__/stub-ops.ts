@@ -225,10 +225,8 @@ export function makeStubOps(): StubOps {
     updateProperty: vi.fn().mockResolvedValue({ property: PROPERTY, notes: [] }),
     deleteProperty: vi.fn().mockResolvedValue({
       property: PROPERTY,
-      outcome: "recycled",
       removedValues: 0,
       detachedFrom: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
-      notes: [],
     }),
     addTags: vi.fn().mockResolvedValue(NODE_TAGS),
     removeTags: vi.fn().mockResolvedValue({ ...NODE_TAGS, tags: [] }),

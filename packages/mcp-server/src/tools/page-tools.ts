@@ -50,9 +50,12 @@ const PROPERTY_VALUE_RULES =
   "Each value follows its property's type: a node property takes page titles, " +
   "'[[Title]]' or uuids of EXISTING pages or blocks (pages are never created; if the " +
   "property has allowed tags, each page must carry one of them or a tag that extends " +
-  "one); a date property takes 'YYYY-MM-DD' (linked to that day's journal page); a " +
-  "checkbox takes true/false; a number takes a number; a datetime takes epoch " +
-  "milliseconds (not an ISO date). Give several values of a many-valued property as an " +
+  "one; a block is shown in reads as 'text ((uuid))' - pass the uuid); a date property " +
+  "takes 'YYYY-MM-DD' (linked to that day's journal page) or an existing journal page's " +
+  "title, '[[Dec 9th, 2026]]' as reads show it; a checkbox takes true/false; a number " +
+  "takes a number; a datetime takes 'YYYY-MM-DD' (UTC midnight), an ISO 8601 date and " +
+  "time with Z or an offset ('2026-12-09T15:30Z', as reads show it) or epoch " +
+  "milliseconds. Give several values of a many-valued property as an " +
   "array - a string is never split on commas. Each property given is set to exactly the " +
   "value(s) given, except built-ins such as Alias and Tags, whose values are added to the " +
   "existing ones; an empty string clears it. A value that cannot be used fails the whole " +
@@ -127,7 +130,8 @@ export const pageTools: Tool[] = [
     description:
       "Get a Logseq page by name or uuid as plain text. A page with tags or properties " +
       "starts with a 'Properties:' section - one 'Title: value' line per property, links to " +
-      "pages and other nodes as [[Title]] - followed by 'Blocks:' and the block outline. " +
+      "pages as [[Title]] and to blocks as 'text ((uuid))' - followed by 'Blocks:' and the " +
+      "block outline. " +
       `${BLOCK_PROPERTIES_NOTE} ` +
       "Set includeUuids when you intend to edit: each block line then ends with its " +
       "uuid, ready for update_block, delete_block, or create_blocks (parentBlockUuid). " +
@@ -291,16 +295,24 @@ export const pageTools: Tool[] = [
       "Delete a page. Logseq moves it to the recycle bin rather than erasing it, " +
       "so it can be restored with restore_page. While it sits in the bin, its title " +
       "cannot be reused by create_page; purge_page erases it for good and frees the title. " +
-      "Tags and properties are not recycled: deleting one erases it for good (use " +
-      "delete_property for a property). The page is read back afterwards and the reply " +
-      "says whether it was recycled or erased; built-in pages are refused, and a title " +
-      "several entities share needs the uuid.",
+      "A tag is not recycled: Logseq erases it for good and takes it off every page and " +
+      "block that carries it, so deleting a tag is refused while any node (recycled ones " +
+      "included) still carries it, unless force is true. Properties are refused here: use " +
+      "delete_property. The page is read back afterwards and the reply says whether it was " +
+      "recycled or erased; built-in pages are refused, and a title several entities share " +
+      "needs the uuid.",
     inputSchema: {
       type: "object",
       properties: {
         pageName: {
           type: "string",
-          description: "Title or uuid of the page, tag or property to delete",
+          description: "Title or uuid of the page or tag to delete",
+        },
+        force: {
+          type: "boolean",
+          description:
+            "Only for a tag: delete it even though pages or blocks still carry it, which " +
+            "takes it off all of them for good (default: false)",
         },
       },
       required: ["pageName"],
@@ -371,8 +383,8 @@ export const pageTools: Tool[] = [
       "blocks. This CANNOT be undone - restore_page will no longer find it. Only pages " +
       "already in the bin are accepted: delete a live page with delete_page first. " +
       "Requires confirm: true. If several recycled entities share the title, pass the uuid " +
-      "shown by list_deleted_pages. Tags and properties never get there: delete_page " +
-      "and delete_property erase them at once. Pages nested under it (namespace pages such as " +
+      "shown by list_deleted_pages. Tags and properties never get there: Logseq erases them " +
+      "when they are deleted. Pages nested under it (namespace pages such as " +
       '"Projects/Alpha" under "Projects", pages outlined under it in the Library) are ' +
       "erased with it even though they are not in the bin and still show up as live; the " +
       "call refuses and names them unless includeNestedPages is true.",
@@ -625,7 +637,8 @@ export const pageTools: Tool[] = [
       "not named keep their values. Pass an empty string to clear one. " +
       "A property that doesn't exist yet is created as a text property in the user " +
       "namespace; when a user property and a plugin one share a title, the user one is used. " +
-      "Every value is read back afterwards, and any that did not store as sent is reported.",
+      "Every value is read back afterwards, and any that did not store as sent is reported; " +
+      "the reply lists the page's properties by title, as get_page shows them.",
     inputSchema: {
       type: "object",
       properties: {

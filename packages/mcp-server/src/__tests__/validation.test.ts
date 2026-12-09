@@ -503,6 +503,24 @@ describe("Page Schemas", () => {
       ).toThrow(/not both/);
     });
 
+    // A live-test nit: both destinations and no position also said "position
+    // is required with targetBlockUuid", pointing the caller the wrong way.
+    it.each([
+      ["no position", {}],
+      ["a position", { position: "after" }],
+    ])("gives one error for both destinations with %s", (_label, extra) => {
+      const result = moveBlockSchema.safeParse({
+        uuid,
+        targetBlockUuid: target,
+        pageName: "A",
+        ...extra,
+      });
+      expect(result.success).toBe(false);
+      expect(result.error?.issues.map((issue) => issue.message)).toEqual([
+        "Provide either targetBlockUuid or pageName, not both",
+      ]);
+    });
+
     it("requires a position with a target block, and refuses one with a page", () => {
       expect(() => moveBlockSchema.parse({ uuid, targetBlockUuid: target })).toThrow(
         /position is required/

@@ -132,9 +132,9 @@ const cardinalityKeyword = (cardinality: "one" | "many"): string =>
  * @param options.intercept - Return a Response to answer a call with it, or
  *   `"drop"` to report success without applying the write
  * @param options.deleteMode - What `deletePage` does to a tag or property:
- *   `"recycle"` (default) stamps it deleted, as the live check saw;
- *   `"retract"` erases it, every ref to it and every value of a property,
- *   as the 2.0.4 source says
+ *   `"retract"` (default) erases it, every ref to it and every value of a
+ *   property, as Logseq 2.0.4 does (verified live); `"recycle"` stamps it
+ *   deleted instead, which no version has been seen to do
  */
 function fakeSchema(
   initial: {
@@ -275,7 +275,7 @@ function fakeSchema(
 
   /** What `deletePage` (and `removeProperty`) do to a tag or property. */
   const deleteEntity = (entity: FakeTag | FakeProperty): void => {
-    if (options.deleteMode !== "retract") {
+    if (options.deleteMode === "recycle") {
       entity.deleted = true;
       return;
     }
@@ -730,7 +730,8 @@ describe("LogseqOperations schema tools", () => {
       [
         "a recycled page",
         { pages: [{ id: 20, uuid: uuidFor(20), title: "Person", deleted: true }] },
-        /recycle bin/,
+        // The tool surface can empty the bin now, so the advice names the tool.
+        /recycle bin[\s\S]*purge it from the bin \(purge_page\)/,
       ],
     ])("refuses a title held by %s without creating anything", async (_label, graph, message) => {
       const fake = use(fakeSchema(graph));
@@ -1279,7 +1280,8 @@ describe("LogseqOperations schema tools", () => {
           title: tombstone,
         });
         expect(result.notes.join(" ")).toMatch(/new ident \(:user\.property\/memberof-Zq8x2LmN\)/);
-        expect(fake.tags.find((t) => t.id === 12)?.propertyIds).toEqual([50, 900]);
+        // The delete erased the old property, and its entry with it.
+        expect(fake.tags.find((t) => t.id === 12)?.propertyIds).toEqual([900]);
       });
 
       it("keeps a tag's other properties when the delete erases the old one", async () => {
@@ -1380,7 +1382,7 @@ describe("LogseqOperations schema tools", () => {
 
         const write = fake.called("upsertBlockProperty").find((c) => c.args[0] === task.uuid);
         expect(write?.args).toEqual([task.uuid, "logseq.property.class/properties", [900]]);
-        expect(task.propertyIds).toEqual([60, 50, 900]);
+        expect(task.propertyIds).toEqual([60, 900]);
       });
 
       it("refuses before renaming when another user property differs only in case", async () => {
@@ -1564,26 +1566,37 @@ describe("LogseqOperations schema tools", () => {
         methods.indexOf("logseq.Editor.deletePage")
       );
 
-      expect(result).toMatchObject({
-        property: { id: 50, title: "memberOf", ident: MEMBER_OF, type: "node" },
-        outcome: "recycled",
+      expect(result).toEqual({
+        property: expect.objectContaining({
+          id: 50,
+          title: "memberOf",
+          ident: MEMBER_OF,
+          type: "node",
+        }),
         removedValues: 0,
-        detachedFrom: [{ title: "Person" }, { title: "Team" }],
-        notes: [],
+        detachedFrom: [
+          expect.objectContaining({ title: "Person" }),
+          expect.objectContaining({ title: "Team" }),
+        ],
       });
-      expect(fake.properties.find((p) => p.id === 50)?.deleted).toBe(true);
+      expect(fake.properties.find((p) => p.id === 50)).toBeUndefined();
       expect(fake.tags.find((t) => t.id === 12)?.propertyIds).toEqual([51]);
       expect(fake.tags.find((t) => t.id === 10)?.propertyIds).toEqual([]);
       expect(fake.tags.find((t) => t.id === 13)?.propertyIds).toEqual([51]);
     });
 
-    it("reports an erased property when Logseq retracts it", async () => {
-      use(fakeSchema(graph(), { deleteMode: "retract" }));
+    // Logseq 2.0.4 erases a deleted property; one that lands in the recycle
+    // bin would keep its title reserved, which the reply would not say.
+    it("reports a property Logseq recycled instead of erasing as an error", async () => {
+      use(fakeSchema(graph(), { deleteMode: "recycle" }));
 
-      const result = await ops.deleteProperty({ title: "memberOf" });
+      const error = await ops.deleteProperty({ title: "memberOf" }).catch((e: unknown) => e);
 
-      expect(result.outcome).toBe("erased");
-      expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Person", "Team"]);
+      expect(error).toBeInstanceOf(LogseqApiError);
+      expect((error as Error).message).toMatch(
+        /moved property "memberOf" \(:user\.property\/memberof-Ab3k9QpZ\) to the recycle bin/
+      );
+      expect((error as Error).message).toMatch(/detached it from tag "Person"/);
     });
 
     it("refuses while nodes hold values, recycled ones included, and writes nothing", async () => {
@@ -1630,7 +1643,6 @@ describe("LogseqOperations schema tools", () => {
       );
       expect(fake.nodes.every((n) => n.values?.[MEMBER_OF] === undefined)).toBe(true);
       expect(result.removedValues).toBe(2);
-      expect(result.outcome).toBe("recycled");
     });
 
     it("does not count an empty placeholder as a value", async () => {
@@ -1716,10 +1728,10 @@ describe("LogseqOperations schema tools", () => {
       ]);
       expect(fake.called("deletePage")).toHaveLength(0);
       expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Tool"]);
-      expect(fake.properties.find((p) => p.id === 55)?.deleted).toBe(true);
+      expect(fake.properties.find((p) => p.id === 55)).toBeUndefined();
     });
 
-    it("leaves a built-in tag's list to Logseq and notes an entry the delete kept", async () => {
+    it("leaves a built-in tag's list to Logseq's delete, which takes the entry", async () => {
       const base = graph();
       const fake = use(
         fakeSchema({
@@ -1733,34 +1745,10 @@ describe("LogseqOperations schema tools", () => {
 
       const result = await ops.deleteProperty({ title: "memberOf" });
 
+      // Task's list is never written; the hard retraction drops the entry.
       expect(fake.calls.some((c) => c.args[0] === task.uuid)).toBe(false);
-      expect(task.propertyIds).toEqual([60, 50]);
-      expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Person", "Team"]);
-      expect(result.notes.join(" ")).toMatch(
-        /built-in tag "Task" still lists the deleted property/
-      );
-    });
-
-    it("counts a built-in tag as detached when the delete took its entry", async () => {
-      const base = graph();
-      const fake = use(
-        fakeSchema(
-          {
-            ...base,
-            properties: [...base.properties, builtinProp(":logseq.property/status", "Status", 60)],
-          },
-          { deleteMode: "retract" }
-        )
-      );
-      const task = fake.tags.find((t) => t.ident === ":logseq.class/Task");
-      if (!task) throw new Error("fake has no Task tag");
-      task.propertyIds = [60, 50];
-
-      const result = await ops.deleteProperty({ title: "memberOf" });
-
       expect(task.propertyIds).toEqual([60]);
       expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Person", "Task", "Team"]);
-      expect(result.notes).toEqual([]);
     });
 
     it("reports a delete that Logseq dropped, with the detaches already done", async () => {
@@ -1775,7 +1763,7 @@ describe("LogseqOperations schema tools", () => {
       expect(error).toBeInstanceOf(LogseqApiError);
       expect((error as LogseqApiError).method).toBe("logseq.Editor.deletePage");
       expect((error as Error).message).toMatch(
-        /the property :user\.property\/memberof-Ab3k9QpZ still exists and is not in the recycle bin/
+        /the property :user\.property\/memberof-Ab3k9QpZ still exists/
       );
       expect((error as Error).message).toMatch(/detached it from tag "Person"/);
       expect((error as Error).message).toMatch(/detached it from tag "Team"/);
@@ -1783,8 +1771,8 @@ describe("LogseqOperations schema tools", () => {
     });
 
     it("stops before the delete when a tag's detach is dropped", async () => {
-      // Recycling, as the live check saw: found after the delete, the tag
-      // would list a recycled property that no tool can resolve any more.
+      // Every step is read back before the next; the property is still live,
+      // so the call can simply be repeated.
       const fake = use(
         fakeSchema(graph(), {
           intercept: (method) =>

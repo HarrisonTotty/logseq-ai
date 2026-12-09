@@ -280,6 +280,18 @@ function fakeGraph(
     if (query.includes("[:find ?t ?parent")) {
       return nodes.flatMap((n) => (n.extendsIds ?? []).map((parent) => [n.id, parent]));
     }
+    if (query.includes("[:find ?name ?p ?uuid ?title ?day ?deleted")) {
+      return nodes
+        .filter((n) => n.journalDay !== undefined && has(n.title.toLowerCase()))
+        .map((n) => [
+          n.title.toLowerCase(),
+          n.id,
+          n.uuid,
+          n.title,
+          n.journalDay,
+          deletedAt(n.deleted),
+        ]);
+    }
     if (query.includes("[:find ?day ?p ?uuid ?title ?deleted")) {
       return nodes
         .filter((n) => n.journalDay !== undefined && has(n.journalDay))
@@ -1446,6 +1458,43 @@ describe("LogseqOperations property creation", () => {
         }
       );
 
+      // get_page renders a date value as its journal's title, `[[Dec 9th, 2026]]`.
+      it.each(["Dec 9th, 2026", "[[Dec 9th, 2026]]", " [[dec 9th, 2026]] ", "[[2026-12-09]]"])(
+        "links the existing journal page given as %j, as reads render it",
+        async (value) => {
+          const { fetchImpl, calls } = fakeGraph([dateProperty()], {
+            nodes: [page("Dec 9th, 2026", 60, { journalDay: 20261209 })],
+            responses: pageResponses(() => ({})),
+          });
+          global.fetch = fetchImpl as typeof fetch;
+
+          const result = await setOn("Alice", { Started: value });
+
+          expect(writes(calls)).toEqual([[PAGE_UUID, STARTED, 60]]);
+          expect(called(calls, "createJournalPage")).toBe(false);
+          expect(result.unwritten).toEqual([]);
+        }
+      );
+
+      it.each([
+        ["a title no journal has", "Dec 10th, 2026", /is not a date - use YYYY-MM-DD or the title/],
+        ["a page that is no journal", "[[Alice]]", /is not a date - use YYYY-MM-DD or the title/],
+        ["a recycled journal", "Dec 8th, 2026", /"Dec 8th, 2026" is in the recycle bin/],
+      ])("refuses %s, creating nothing", async (_label, value, message) => {
+        const { fetchImpl, calls } = fakeGraph([dateProperty()], {
+          nodes: [
+            page("Alice", 61),
+            page("Dec 8th, 2026", 62, { journalDay: 20261208, deleted: true }),
+          ],
+          responses: pageResponses(() => ({})),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        await expect(setOn("Alice", { Started: value })).rejects.toThrow(message);
+        expect(called(calls, "createJournalPage")).toBe(false);
+        expect(called(calls, "upsertBlockProperty")).toBe(false);
+      });
+
       it("refuses a journal page given its own date", async () => {
         // Logseq's self-value check covers every ref type, date included, and
         // reports it as a UI notification.
@@ -1528,6 +1577,13 @@ describe("LogseqOperations property creation", () => {
       it.each([
         [1765238400000, 1765238400000],
         ["1765238400000", 1765238400000],
+        // The forms reads render: UTC midnight as a date, anything else in UTC.
+        ["2026-12-09", Date.UTC(2026, 11, 9)],
+        ["2026-12-09T15:30Z", Date.UTC(2026, 11, 9, 15, 30)],
+        // Other ISO 8601 spellings of an instant.
+        ["2026-12-09T16:30+01:00", Date.UTC(2026, 11, 9, 15, 30)],
+        ["2026-12-09T10:30-0500", Date.UTC(2026, 11, 9, 15, 30)],
+        ["2026-12-09 15:30:45.5z", Date.UTC(2026, 11, 9, 15, 30, 45, 500)],
       ])("writes the datetime %j as epoch milliseconds", async (value, expected) => {
         const { fetchImpl, calls } = fakeGraph([datetime], {
           responses: pageResponses(() => ({})),
@@ -1549,7 +1605,10 @@ describe("LogseqOperations property creation", () => {
         ["Level", "-1e400", /Level: "-1e400" is not a number/],
         ["Active", "yes", /Active: "yes" is not true or false/],
         ["Active", 1, /Active: 1 is not true or false/],
-        ["Due", "2026-12-09", /Due: "2026-12-09" is not a datetime - use epoch milliseconds/],
+        ["Due", "next friday", /Due: "next friday" is not a datetime - use YYYY-MM-DD/],
+        ["Due", "2026-12-09T15:30", /Due: "2026-12-09T15:30" has no time zone - add Z/],
+        ["Due", "2026-12-09T24:00Z", /Due: "2026-12-09T24:00Z" is not a valid date and time/],
+        ["Due", "2026-02-30T10:00Z", /Due: "2026-02-30T10:00Z" is not a valid date and time/],
         ["Due", "1e400", /Due: "1e400" is not a datetime/],
         ["Due", true, /Due: true is not a datetime/],
       ])("refuses %s = %j", async (key, value, message) => {

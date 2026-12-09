@@ -1424,6 +1424,32 @@ describe("LogseqOperations", () => {
       // never looks the title up again.
       expect(titleLookups).toHaveLength(2);
     });
+
+    // The cache is keyed by the ref text written: a namespace page is linked
+    // as [[Projects/Alpha]] but titled "Alpha", so clearing by title missed it.
+    it("drops a lookup cached under a namespace path, not just the title", async () => {
+      const titleLookups: unknown[] = [];
+      renaming(
+        { alpha: [holderRow(mockPage.uuid, "Alpha")] },
+        {
+          "logseq.Editor.getPage": (args) => {
+            if (args[0] === "Projects/Alpha") {
+              titleLookups.push(args[0]);
+              return json({ id: 1, uuid: mockPage.uuid, name: "alpha", title: "Alpha" });
+            }
+            return json({ id: 1, uuid: args[0], name: "new title", title: "New Title" });
+          },
+          "logseq.Editor.appendBlockInPage": (args) =>
+            json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) }),
+        }
+      );
+
+      await ops.createBlock({ pageName: "Journal", content: "See [[Projects/Alpha]]" });
+      await ops.renamePage("Alpha", "New Title");
+      await ops.createBlock({ pageName: "Journal", content: "See [[Projects/Alpha]]" });
+
+      expect(titleLookups).toHaveLength(2);
+    });
   });
 
   describe("listDeletedPages", () => {
@@ -1455,6 +1481,8 @@ describe("LogseqOperations", () => {
       underRecycle?: boolean;
       builtIn?: boolean;
       liveTwin?: boolean;
+      /** Titles of the nodes carrying the page, when it is a tag */
+      tagged?: string[];
       /** What deletePage does: recycle (pages), erase (tags), or nothing */
       onDelete?: "recycle" | "erase" | "nothing";
       /** What restorePage does: Logseq's full restore, or nothing */
@@ -1502,6 +1530,15 @@ describe("LogseqOperations", () => {
                 },
               ],
             ]);
+          }
+          if (q.includes("[?n :block/tags ?t]")) {
+            return json(
+              (initial.tagged ?? []).map((title, i) => [
+                500 + i,
+                `6a678ba2-0000-4000-8000-0000000005${String(i).padStart(2, "0")}`,
+                title,
+              ])
+            );
           }
           if (q.includes(':block/name "test page"')) {
             return json(initial.liveTwin ? [row(), holderRow(twin, "Test Page")] : [row()]);
@@ -1626,7 +1663,52 @@ describe("LogseqOperations", () => {
       const graph = recycleGraph({ kind: "Tag", onDelete: "erase" });
       global.fetch = graph.fetchImpl as typeof fetch;
 
-      expect(await ops.deletePage("Test Page")).toMatchObject({ kind: "tag", outcome: "erased" });
+      const result = await ops.deletePage("Test Page");
+      expect(result).toMatchObject({ kind: "tag", outcome: "erased" });
+      expect(result.untaggedNodes).toBeUndefined();
+    });
+
+    // deletePage hard-retracts a property with every value, skipping what
+    // delete_property checks first.
+    it("refuses a property before any write, pointing at delete_property", async () => {
+      const graph = recycleGraph({ kind: "Property", onDelete: "erase" });
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await expect(ops.deletePage("Test Page")).rejects.toThrow(/use delete_property/);
+      expect(writes(graph.calls)).toEqual([]);
+    });
+
+    // Logseq erases a deleted tag and every tagging with it.
+    it("refuses a tag that nodes still carry, naming them, unless forced", async () => {
+      const refused = recycleGraph({ kind: "Tag", onDelete: "erase", tagged: ["Alice", "Bob"] });
+      global.fetch = refused.fetchImpl as typeof fetch;
+
+      const error = (await ops.deletePage("Test Page").catch((e: unknown) => e)) as Error;
+      expect(error).toBeInstanceOf(LogseqValidationError);
+      expect(error.message).toContain('2 node(s) still carry it (e.g. "Alice", "Bob")');
+      expect(error.message).toMatch(/remove_tags, or pass force: true/);
+      expect(writes(refused.calls)).toEqual([]);
+
+      const forced = recycleGraph({ kind: "Tag", onDelete: "erase", tagged: ["Alice", "Bob"] });
+      global.fetch = forced.fetchImpl as typeof fetch;
+
+      expect(await ops.deletePage("Test Page", { force: true })).toMatchObject({
+        kind: "tag",
+        outcome: "erased",
+        untaggedNodes: 2,
+      });
+      expect(writes(forced.calls)).toEqual(["logseq.Editor.deletePage"]);
+    });
+
+    it("does not count tagged nodes for an ordinary page", async () => {
+      const graph = recycleGraph({});
+      global.fetch = graph.fetchImpl as typeof fetch;
+
+      await ops.deletePage("Test Page");
+      const queries = graph.calls
+        .filter((c) => c.method === "logseq.DB.datascriptQuery")
+        .map((c) => String(c.args[0]));
+      expect(queries.some((q) => q.includes(":block/tags ?t"))).toBe(false);
     });
 
     // The live failure: after the old restore, delete_page said "Deleted" and
@@ -3103,7 +3185,62 @@ describe("LogseqOperations", () => {
       expect(set?.args).toEqual([PAGE_UUID, "user.property/team", "Platform"]);
       expect(result.changed).toBe(1);
       expect(result.unwritten).toEqual([]);
-      expect(result.properties).toEqual({ ":user.property/team": "Platform" });
+    });
+
+    // The reply used to echo getPageProperties as is: ident keys, Logseq's
+    // bookkeeping and flattened values (a live-test nit).
+    it("replies with the page's properties keyed by title, as get_page shows them", async () => {
+      const BOB_PAGE = "6a678ba2-0000-4000-8000-0000000000ab";
+      let team: string | undefined = "Old";
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": () =>
+          pageData({
+            id: 1,
+            uuid: PAGE_UUID,
+            title: "Alice",
+            tags: [{ id: 30 }],
+            ":user.property/team": 500,
+            ":user.property/lead": 501,
+            ":logseq.property/created-by-ref": 700,
+          }),
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (query.includes("[:find ?ident ?title ?type")) {
+            return [
+              [":user.property/team", "Team", "default"],
+              [":user.property/lead", "Lead", "node"],
+            ];
+          }
+          if (query.includes("ground")) {
+            return [
+              [{ id: 500, uuid: "6a678ba2-0000-4000-8000-0000000005aa", title: team }],
+              [{ id: 501, uuid: BOB_PAGE, title: "Bob", name: "bob" }],
+              [
+                {
+                  id: 30,
+                  uuid: "6a678ba2-0000-4000-8000-0000000003aa",
+                  title: "Person",
+                  name: "person",
+                },
+              ],
+            ];
+          }
+          return teamQueries(() => team)(args);
+        },
+        "logseq.Editor.upsertBlockProperty": (args: unknown[]) => {
+          team = args[2] as string;
+          return null;
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.updatePageProperties({
+        pageName: "Alice",
+        properties: { Team: "Platform" },
+      });
+
+      expect(result.properties).toEqual({ Tags: "[[Person]]", Lead: "[[Bob]]", Team: "Platform" });
+      expect(calls.some((c) => c.method === "logseq.Editor.getPageProperties")).toBe(false);
     });
 
     it("reports a property Logseq accepted but did not store", async () => {
@@ -3220,7 +3357,11 @@ describe("LogseqOperations", () => {
             return [["Team Page", "see [[MLOps]]", "blk1"]];
           }
           if (query.includes("?linked-title")) {
-            return [["Kubernetes"], ["Docker"], ["Kubernetes"]];
+            // A referenced block has no :block/name; a query that does not
+            // ask for one also returns the block's text as a "page".
+            return query.includes("[?linked :block/name _]")
+              ? [["Kubernetes"], ["Docker"], ["Kubernetes"]]
+              : [["Kubernetes"], ["Docker"], ["Kubernetes"], ["See the rollout notes"]];
           }
           return [];
         },

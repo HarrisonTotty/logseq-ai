@@ -133,7 +133,8 @@ const BUILT_IN_ORDER = new Map([...DISPLAYED_BUILT_IN_PROPERTIES.keys()].map((k,
 
 /**
  * Property types whose values are nodes - pages, journals, tags, properties or
- * tagged blocks - and so render as `[[Title]]`.
+ * blocks. Pages render as `[[Title]]`; a block a `node` value points at
+ * renders as `text ((uuid))` (see {@link formatBlockValue}).
  */
 const NODE_TYPES = new Set(["node", "date", "page", "class", "property", "entity", "asset"]);
 
@@ -200,6 +201,11 @@ interface ValueEntity {
   recycled?: boolean;
   /** A tag Logseq hides from the nodes it is on */
   hiddenTag?: boolean;
+  /**
+   * An ordinary block: no `:block/name` (pages, tags and properties have
+   * one), no ident, and not a property value
+   */
+  block?: boolean;
 }
 
 /**
@@ -726,6 +732,9 @@ function showTag(tag: ValueEntity, holder: PropertyHolder): boolean {
 function formatEntity(entity: ValueEntity, type: string): string | undefined {
   const title = entity.title?.trim() ? entity.title : undefined;
 
+  // A node property can point at a block (writes accept block uuids).
+  if (type === "node" && entity.block && entity.uuid) return formatBlockValue(entity.uuid, title);
+
   const asNode = NODE_TYPES.has(type) || (!REF_TYPES.has(type) && entity.name !== undefined);
   if (asNode) {
     // A node value stored as a hidden value block holds the target's uuid as
@@ -740,6 +749,22 @@ function formatEntity(entity: ValueEntity, type: string): string | undefined {
     return formatScalar(entity.value, type);
   }
   return title;
+}
+
+/**
+ * Renders a block a node value points at as `text ((uuid))`.
+ *
+ * @remarks
+ * `[[block text]]` would read as a link to a page of that title, and written
+ * back it would name (or, in block text, create) such a page. The uuid in
+ * `((uuid))` form is what the write tools accept for a block, and it is how an
+ * `includeUuids` outline line ends. Only the first line of the text is shown,
+ * so a long block does not turn into a multi-line value.
+ */
+function formatBlockValue(uuid: string, title: string | undefined): string {
+  const [first = "", ...rest] = (title ?? "").trim().split("\n");
+  const text = first.trim() + (rest.length > 0 ? " …" : "");
+  return text ? `${text} ((${uuid}))` : `((${uuid}))`;
 }
 
 /** Renders a value stored on the holder itself. */
@@ -874,7 +899,8 @@ async function loadValueEntities(
     rows = await runQuery(`
       [:find (pull ?e [:db/id :db/ident :block/uuid :block/title :block/name
                        :logseq.property/value :logseq.property/deleted-at
-                       :logseq.property.class/hide-from-node])
+                       :logseq.property.class/hide-from-node
+                       :logseq.property/created-from-property])
        :where
        [(ground [${safe.join(" ")}]) [?e ...]]
        [?e :block/uuid _]]
@@ -900,6 +926,12 @@ async function loadValueEntities(
     const deletedAt = record[":logseq.property/deleted-at"];
     entity.recycled = deletedAt !== undefined && deletedAt !== null;
     entity.hiddenTag = record[":logseq.property.class/hide-from-node"] === true;
+    const fromProperty = record[CREATED_FROM_PROPERTY];
+    entity.block =
+      entity.uuid !== undefined &&
+      entity.name === undefined &&
+      entity.ident === undefined &&
+      (fromProperty === undefined || fromProperty === null);
     entities.set(id, entity);
   }
   return entities;

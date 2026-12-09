@@ -224,8 +224,11 @@ export async function handlePageTools(
     }
 
     case "delete_page": {
-      const { pageName } = validate(deletePageSchema, args);
-      const deleted = await ops.deletePage(pageName);
+      const { pageName, force } = validate(deletePageSchema, args);
+      const deleted = await ops.deletePage(pageName, { force });
+      const untagged = deleted.untaggedNodes
+        ? `. It was taken off the ${deleted.untaggedNodes} node(s) that carried it`
+        : "";
       const text =
         deleted.outcome === "recycled"
           ? `Deleted ${deleted.kind}: ${deleted.name} (uuid ${deleted.uuid}), moved to the ` +
@@ -233,7 +236,7 @@ export async function handlePageTools(
             `restore_page, or erased for good with purge_page`
           : `Deleted ${deleted.kind}: ${deleted.name} (uuid ${deleted.uuid}). Logseq erased ` +
             `it rather than moving it to the recycle bin, so it cannot be restored and its ` +
-            `title is free again`;
+            `title is free again${untagged}`;
       return {
         content: [{ type: "text", text }],
       };

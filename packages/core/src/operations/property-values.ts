@@ -34,7 +34,15 @@ import {
   TAG_EXTENDS_PROPERTY_IDENT,
   USER_PROPERTY_TYPES,
 } from "../db-idents.js";
-import { assertUuid, escapeQueryString, isUuid, isoToJournalDay, notRecycled } from "./helpers.js";
+import {
+  assertUuid,
+  escapeQueryString,
+  isUuid,
+  isoToEpochMs,
+  isoToJournalDay,
+  journalDayToIso,
+  notRecycled,
+} from "./helpers.js";
 import { keywordName } from "./properties.js";
 
 /** Runs a Datalog query and returns its rows. */
@@ -213,7 +221,19 @@ interface DateRef {
   day: number;
 }
 
-type ParsedValue = PreparedValue | NodeRef | DateRef;
+/**
+ * A date given as a journal page's title (`Dec 9th, 2026`, or `[[...]]` as
+ * reads render it), before the title lookup. @internal
+ */
+interface JournalTitleRef {
+  kind: "journal-title-ref";
+  /** Title, unwrapped */
+  title: string;
+  /** The value as the caller wrote it, for messages */
+  given: string;
+}
+
+type ParsedValue = PreparedValue | NodeRef | DateRef | JournalTitleRef;
 
 const CONVERTED_TYPES: ReadonlySet<string> = new Set(USER_PROPERTY_TYPES);
 
@@ -269,6 +289,47 @@ function parseIsoDate(text: string): { iso: string; day: number } | undefined {
 }
 
 /**
+ * An ISO 8601 date and time: `T` or a space, `HH:MM`, optional seconds and
+ * fraction, then `Z` or an offset (`+01:00`, `+0100`), if any. @internal
+ */
+const ISO_DATE_TIME =
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i;
+
+/**
+ * Reads an ISO 8601 date or date and time as epoch milliseconds.
+ *
+ * @returns The instant, a problem description, or undefined when the text is
+ *   not ISO 8601 at all
+ *
+ * @remarks
+ * Reads render a datetime as `YYYY-MM-DD` when it falls on UTC midnight
+ * (how Logseq stores a deadline set without a time) and as UTC
+ * `YYYY-MM-DDTHH:MMZ` otherwise, so both are read back as UTC: a date alone
+ * is UTC midnight. A time without `Z` or an offset is refused rather than
+ * read in the server's time zone, which the caller cannot see.
+ *
+ * @internal
+ */
+function parseIsoDateTime(text: string): number | string | undefined {
+  if (parseIsoDate(text)) return isoToEpochMs(text);
+
+  const match = ISO_DATE_TIME.exec(text);
+  if (!match) return undefined;
+  const [, isoDay = "", hour = "", minute = "", second = "0", fraction = "", zone] = match;
+  if (!parseIsoDate(isoDay) || Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59) {
+    return `${show(text)} is not a valid date and time`;
+  }
+  if (!zone) {
+    return `${show(text)} has no time zone - add Z (UTC) or an offset such as +01:00`;
+  }
+  const offset = zone.toUpperCase() === "Z" ? "Z" : zone.replace(/^([+-]\d{2}):?(\d{2})$/, "$1:$2");
+  const ms = Date.parse(
+    `${isoDay}T${hour}:${minute}:${second.padStart(2, "0")}${fraction}${offset}`
+  );
+  return Number.isFinite(ms) ? ms : `${show(text)} is not a valid date and time`;
+}
+
+/**
  * Converts one element of a value for a property of a user type.
  *
  * @returns The parsed value, or a problem description
@@ -284,10 +345,13 @@ function parseElement(type: string, element: unknown): ParsedValue | string {
       return ref ? { kind: "node-ref", ref } : `${show(element)} names no page`;
     }
     case "date": {
-      const parsed = typeof element === "string" ? parseIsoDate(element.trim()) : undefined;
-      return parsed
-        ? { kind: "date-ref", ...parsed }
-        : `${show(element)} is not a date - use YYYY-MM-DD`;
+      // `[[Dec 9th, 2026]]` is how reads render a date value.
+      const text = typeof element === "string" ? unwrapNodeRef(element) : "";
+      const parsed = parseIsoDate(text);
+      if (parsed) return { kind: "date-ref", ...parsed };
+      return text && typeof element === "string"
+        ? { kind: "journal-title-ref", title: text, given: element }
+        : `${show(element)} is not a date - use YYYY-MM-DD or a journal page's title`;
     }
     case "checkbox": {
       if (typeof element === "boolean") return { kind: "checkbox", value: element };
@@ -301,11 +365,16 @@ function parseElement(type: string, element: unknown): ParsedValue | string {
     }
     case "datetime": {
       // Logseq validates a datetime with `number?` (epoch milliseconds), so
-      // text such as an ISO date would fail mid-write rather than here.
-      const value = parseNumber(element);
-      return value === undefined
-        ? `${show(element)} is not a datetime - use epoch milliseconds`
-        : { kind: "datetime", value };
+      // an ISO date is converted here; sent as text it would fail mid-write.
+      const number = parseNumber(element);
+      const value =
+        number ?? (typeof element === "string" ? parseIsoDateTime(element.trim()) : undefined);
+      if (typeof value === "number") return { kind: "datetime", value };
+      return (
+        value ??
+        `${show(element)} is not a datetime - use YYYY-MM-DD (UTC midnight), an ISO 8601 date ` +
+          `and time with Z or an offset (YYYY-MM-DDTHH:MMZ), or epoch milliseconds`
+      );
     }
     default: {
       // Text and url. A number has to be sent as text: Logseq would read a
@@ -626,6 +695,55 @@ export async function findJournalPages(
   return journals;
 }
 
+/** A journal page found by title, with its day. @internal */
+interface TitledJournal extends JournalCandidate {
+  day: number;
+}
+
+/**
+ * Looks journal pages up by title (`:block/name`, Logseq's lowercased
+ * title), live and recycled.
+ *
+ * @returns Journals keyed by lowercased title
+ *
+ * @remarks
+ * Reads render a date value as its journal page's title, in whatever date
+ * format the graph uses, so a title is matched against the journals that
+ * exist rather than parsed. A title no journal has names no day.
+ *
+ * @internal
+ */
+async function findJournalPagesByTitle(
+  run: RunQuery,
+  names: ReadonlySet<string>
+): Promise<Map<string, TitledJournal[]>> {
+  const journals = new Map<string, TitledJournal[]>();
+  if (names.size === 0) return journals;
+  const rows = await run(`
+    [:find ?name ?p ?uuid ?title ?day ?deleted
+     :where
+     [?p :block/name ?name]
+     [(contains? #{${stringSet(names)}} ?name)]
+     [?p :block/journal-day ?day]
+     [?p :block/uuid ?uuid]
+     [(get-else $ ?p :block/title "") ?title]
+     [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
+  `);
+  for (const [name, id, uuid, title, day, deleted] of rows) {
+    const journal = {
+      id: Number(id),
+      uuid: String(uuid),
+      title: String(title),
+      day: Number(day),
+      recycled: flag(deleted),
+    };
+    const list = journals.get(String(name));
+    if (list) list.push(journal);
+    else journals.set(String(name), [journal]);
+  }
+  return journals;
+}
+
 /** Identity of a converted value, for dropping repeats. @internal */
 function valueKey(value: PreparedValue): string {
   switch (value.kind) {
@@ -653,8 +771,10 @@ function valueKey(value: PreparedValue): string {
  *
  * @remarks
  * Node values must name existing pages (titles, `[[Title]]`) or pages and
- * blocks (uuids); nothing is created. Dates must be `YYYY-MM-DD`; their
- * journal pages may be missing, in which case they are created on write.
+ * blocks (uuids); nothing is created. Dates are `YYYY-MM-DD`, whose journal
+ * pages may be missing and are then created on write, or the title of an
+ * existing journal page (`[[Dec 9th, 2026]]`, as reads render a date), so a
+ * value read with `get_page` can be written back as it is.
  */
 export async function preparePropertyValues(
   run: RunQuery,
@@ -686,11 +806,19 @@ export async function preparePropertyValues(
       item.values.filter((value): value is DateRef => value.kind === "date-ref").map((v) => v.day)
     )
   );
+  const journalTitles = new Set(
+    parsed.flatMap((item) =>
+      item.values
+        .filter((value): value is JournalTitleRef => value.kind === "journal-title-ref")
+        .map((value) => value.title.toLowerCase())
+    )
+  );
 
-  // Both lookups issue no queries when there is nothing to look up.
-  const [nodes, journals] = await Promise.all([
+  // The lookups issue no queries when there is nothing to look up.
+  const [nodes, journals, titledJournals] = await Promise.all([
     lookUpNodes(run, refs, needTags),
     findJournalPages(run, days),
+    findJournalPagesByTitle(run, journalTitles),
   ]);
 
   const prepared: PreparedProperty[] = [];
@@ -727,6 +855,25 @@ export async function preparePropertyValues(
           result = `the journal page for ${value.iso} is in the recycle bin; restore it first`;
         } else {
           result = { kind: "journal", iso: value.iso, day: value.day };
+        }
+      } else if (value.kind === "journal-title-ref") {
+        const found = titledJournals.get(value.title.toLowerCase()) ?? [];
+        const [journal] = found.filter((candidate) => !candidate.recycled);
+        if (journal) {
+          result = {
+            kind: "journal",
+            iso: journalDayToIso(journal.day) ?? String(journal.day),
+            day: journal.day,
+            id: journal.id,
+            uuid: journal.uuid,
+            title: journal.title,
+          };
+        } else if (found.length > 0) {
+          result = `the journal page ${show(value.title)} is in the recycle bin; restore it first`;
+        } else {
+          result =
+            `${show(value.given)} is not a date - use YYYY-MM-DD or the title of an existing ` +
+            `journal page`;
         }
       } else {
         result = value;

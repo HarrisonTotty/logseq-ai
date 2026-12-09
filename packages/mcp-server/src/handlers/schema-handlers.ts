@@ -201,12 +201,8 @@ export async function handleSchemaTools(
         ...(result.detachedFrom.length > 0
           ? [`Detached it from tags: ${titles(result.detachedFrom)}`]
           : []),
-        result.outcome === "recycled"
-          ? `It is in the recycle bin, so the title "${property.title}" stays reserved until ` +
-            `it is restored or permanently deleted.`
-          : `Logseq erased it rather than moving it to the recycle bin, so the title ` +
-            `"${property.title}" is free again.`,
-        ...result.notes.map((note) => `⚠️ ${note}`),
+        `Logseq erased it rather than moving it to the recycle bin, so it cannot be ` +
+          `restored and the title "${property.title}" is free again.`,
       ]);
     }
 

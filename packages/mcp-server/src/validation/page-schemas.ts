@@ -95,9 +95,10 @@ export const createPageSchema = z.object({
   blocks: z.array(blockNode).optional(),
 });
 
-// delete_page - pageName required
+// delete_page - pageName required; force only matters for a tag
 export const deletePageSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
+  force: z.boolean().optional(),
 });
 
 // rename_page - both titles required
@@ -185,6 +186,10 @@ export const deleteBlockSchema = z.object({
  * @remarks
  * A position given with a page is refused rather than ignored: dropping it
  * would put the block somewhere other than where the caller asked.
+ *
+ * The position checks only apply once exactly one destination is given.
+ * With both, "not both" is the one error: a second one about `position`
+ * would point the caller at the destination they are about to drop.
  */
 export const moveBlockSchema = z
   .object({
@@ -199,11 +204,11 @@ export const moveBlockSchema = z
   .refine((data) => !(data.targetBlockUuid && data.pageName), {
     message: "Provide either targetBlockUuid or pageName, not both",
   })
-  .refine((data) => !data.targetBlockUuid || data.position, {
+  .refine((data) => !data.targetBlockUuid || data.pageName || data.position, {
     message: `position is required with targetBlockUuid (one of ${MOVE_BLOCK_POSITIONS.join(", ")})`,
     path: ["position"],
   })
-  .refine((data) => !(data.pageName && data.position), {
+  .refine((data) => !(data.pageName && data.position && !data.targetBlockUuid), {
     message:
       "position only applies with targetBlockUuid: a move to pageName always goes to the end " +
       "of the page's top level",

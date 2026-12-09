@@ -215,12 +215,15 @@ export async function findRelatedPages(
      [(not= ?title "${escaped}")]]
   `);
 
+  // Pages only: a referenced block (every ((uuid)) gets a real edge) has no
+  // :block/name, and its text is no page title.
   const forwardRows = await ops.query(`
     [:find ?title
      :where
      [?p :block/uuid #uuid "${uuid}"]
      [?b :block/page ?p]
      [?b :block/refs ?r]
+     [?r :block/name _]
      [?r :block/title ?title]
      (not [?b :logseq.property/deleted-at _])
      (not [?r :logseq.property/deleted-at _])

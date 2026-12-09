@@ -673,13 +673,17 @@ export interface FindOrphanPagesResult {
  *
  * @remarks
  * How a value is read depends on the property's type:
- * - `node`: page titles, `[[Title]]`, or page or block uuids - existing ones
- *   only; nothing is created;
- * - `date`: `YYYY-MM-DD`, stored as a link to that day's journal page;
+ * - `node`: page titles, `[[Title]]`, or page or block uuids (`((uuid))`
+ *   too) - existing ones only; nothing is created;
+ * - `date`: `YYYY-MM-DD`, stored as a link to that day's journal page, or the
+ *   title of an existing journal page (`[[Dec 9th, 2026]]`, as reads render
+ *   a date value);
  * - `checkbox`: a boolean, or `"true"` / `"false"`;
  * - `number`: a number, or a number written as text;
- * - `datetime`: epoch milliseconds, as a number or as text (Logseq refuses
- *   anything else, an ISO date included);
+ * - `datetime`: epoch milliseconds, as a number or as text, or an ISO 8601
+ *   date (UTC midnight) or date and time with `Z` or an offset - the forms
+ *   reads render (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MMZ`). Logseq itself only
+ *   takes epoch milliseconds, so the rest are converted;
  * - text and url: a string (a number or boolean is stored as its text).
  *
  * An array gives the values of a many-valued property; a single-valued one
@@ -708,7 +712,10 @@ export interface UpdatePagePropertiesOptions {
  */
 export interface UpdatePagePropertiesResult {
   pageName: string;
-  /** Properties after the update */
+  /**
+   * The page's tags and properties after the update, keyed by title as the
+   * read tools show them, without Logseq's bookkeeping
+   */
   properties: Record<string, string>;
   /** Number of properties whose stored value actually moved */
   changed: number;
@@ -793,8 +800,8 @@ export interface PropertyRef {
 /**
  * Who owns a tag or property, judging by its `:db/ident` namespace: `user`
  * (`:user.class/...`, `:user.property/...`), `built-in` (`:logseq.*`,
- * `:block/...`), `plugin` (`:plugin.class.*`, `:plugin.property.*`; over HTTP
- * that is `_test_plugin`), or `other`.
+ * `:block/...`), `plugin` (`:plugin.class.*`, `:plugin.property.*`, of any
+ * plugin; what API callers create lands in `_test_plugin`), or `other`.
  */
 export type SchemaNamespace = "user" | "built-in" | "plugin" | "other";
 
@@ -858,7 +865,7 @@ export interface PropertyInfo extends SchemaEntityRef {
 export interface ListSchemaOptions {
   /** Include Logseq's built-in ones (default: false) */
   includeBuiltIn?: boolean | undefined;
-  /** Include plugin-namespace ones (default: false) */
+  /** Include plugin-namespace ones, of every plugin (default: false) */
   includePlugin?: boolean | undefined;
 }
 
@@ -963,20 +970,15 @@ export interface DeleteSchemaPropertyOptions {
  * Result of deleting a property.
  */
 export interface DeleteSchemaPropertyResult {
-  /** The property as it was before the delete */
-  property: PropertyInfo;
   /**
-   * What Logseq did with it: `recycled` - it sits in the recycle bin and its
-   * title stays reserved until it is restored or permanently deleted;
-   * `erased` - it is gone and the title is free
+   * The property as it was before the delete. Logseq erases a deleted
+   * property, so it cannot be restored and its title is free at once.
    */
-  outcome: "recycled" | "erased";
+  property: PropertyInfo;
   /** Nodes whose values were removed first (only with `force`) */
   removedValues: number;
   /** Tags that listed the property and no longer do */
   detachedFrom: SchemaEntityRef[];
-  /** Things the caller should know */
-  notes: string[];
 }
 
 /**
@@ -1053,6 +1055,17 @@ export interface NestedPage {
 }
 
 /**
+ * Options for deleting a page.
+ */
+export interface DeletePageOptions {
+  /**
+   * Delete a tag even though nodes still carry it. Logseq erases a tag, so
+   * every node loses it, with no way back. Ignored for other kinds.
+   */
+  force?: boolean | undefined;
+}
+
+/**
  * What deleting a page did, as read back from the graph.
  */
 export interface DeletePageResult {
@@ -1064,10 +1077,11 @@ export interface DeletePageResult {
   kind: PageKind;
   /**
    * `recycled`: moved to the recycle bin, where it keeps its title until it
-   * is restored or purged. `erased`: gone for good, as Logseq does with tags
-   * and properties.
+   * is restored or purged. `erased`: gone for good, as Logseq does with tags.
    */
   outcome: "recycled" | "erased";
+  /** For a tag: how many nodes carried it when it was deleted (with `force`) */
+  untaggedNodes?: number | undefined;
 }
 
 /**

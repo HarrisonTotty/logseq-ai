@@ -311,7 +311,7 @@ the `minRequestIntervalMs` option.
 | `get_page_with_context` | Get page with its properties, backlinks and forward links |
 | `list_pages` | List all pages in the graph |
 | `create_page` | Create a new page (optionally with tags, typed properties and blocks) |
-| `delete_page` | Delete a page (moves it to the recycle bin; tags and properties are erased) and report which happened |
+| `delete_page` | Delete a page (moves it to the recycle bin) or a tag (erased with its taggings; refused while pages or blocks carry it unless `force`) and report which happened; properties are refused - use `delete_property` |
 | `rename_page` | Rename a page, tag or property (by title or uuid); references and values follow automatically |
 | `list_deleted_pages` | List pages in the recycle bin |
 | `restore_page` | Restore a page from the recycle bin |
@@ -322,7 +322,7 @@ the `minRequestIntervalMs` option.
 | `delete_block` | Delete a block |
 | `move_block` | Move a block and its children before/after another block, under it (first or last child), or to the end of a page |
 | `query_logseq` | Run Datalog queries |
-| `update_page_properties` | Set properties on an existing page - node values by page title or uuid, dates as `YYYY-MM-DD`, lists for many-valued properties - and read them back; unknown titles become new user properties |
+| `update_page_properties` | Set properties on an existing page - node values by page title or uuid, dates as `YYYY-MM-DD` or a journal title, lists for many-valued properties - read them back, and reply with the page's properties by title; unknown titles become new user properties |
 
 **Graph Discovery**
 | Tool | Description |
@@ -332,7 +332,7 @@ the `minRequestIntervalMs` option.
 | `find_missing_pages` | Find pages that are referenced (by text link or property value) but still empty |
 | `find_orphan_pages` | Find pages nothing references: no text links, and no other page or block holds them as a property value (node/date properties, alias, page tags, assignee) |
 | `find_pages_by_properties` | Find pages by property values |
-| `find_related_pages` | Find backlinks and forward links |
+| `find_related_pages` | Find pages linking to and from a page (forward links are pages only, not referenced blocks) |
 | `get_block_backlinks` | Find blocks referencing a block |
 
 **Journal Operations**
@@ -357,11 +357,19 @@ the `minRequestIntervalMs` option.
 | `set_task_deadline` | Set task deadline |
 | `set_task_scheduled` | Set task scheduled date |
 
+**Templates**
+| Tool | Description |
+|------|-------------|
+| `list_templates` | List the graph's templates (nodes tagged with Logseq's Template class) |
+| `get_template` | Get one template's body and the `{{placeholders}}` it uses |
+| `create_page_from_template` | Create a page from a template, substituting `{{placeholders}}`; unfilled ones are reported |
+| `create_blocks_from_template` | Add a template's blocks to an existing page: appended, prepended, or under a heading block |
+
 **Tags & Properties (schema)**
 | Tool | Description |
 |------|-------------|
-| `list_tags` | List tags with uuid/ident, parents, attached properties, description and tagged-node count (user tags unless `includeBuiltIn`/`includePlugin`) |
-| `list_properties` | List properties with ident namespace, type, cardinality, allowed tags, description and usage count (user properties unless `includeBuiltIn`/`includePlugin`) |
+| `list_tags` | List tags with uuid/ident, parents, attached properties, description and tagged-node count (user tags unless `includeBuiltIn`/`includePlugin`; the latter lists every plugin's) |
+| `list_properties` | List properties with ident namespace, type, cardinality, allowed tags, description and usage count (user properties unless `includeBuiltIn`/`includePlugin`; the latter lists every plugin's) |
 | `create_tag` | Create a user tag (`:user.class/...`) with parents, attached properties and a description; parents and properties must already exist |
 | `update_tag` | Add or remove a tag's parents and attached properties, or change its description |
 | `create_property` | Create a user property with type, cardinality, allowed tags (node properties) and a description |
@@ -378,12 +386,10 @@ cannot change an existing user property's type or cardinality, so
 `update_property` does it by replacing the property - same title,
 description, allowed tags and tag attachments, but a new ident and uuid - and
 refuses while any node (recycled ones included) holds a value for it.
-Logseq erases a deleted property outright rather than recycling it, so its
-title is free at once and there is no restoring it; `delete_property` still
-reports which happened, and should a property ever land in the recycle bin
-instead, its title stays reserved there. Built-in tags such as Task are not
-rewritten to detach it: Logseq's delete drops their entry, and the result
-says if one was left behind.
+Logseq erases a deleted property outright rather than recycling it (verified
+on 2.0.4), so its title is free at once and there is no restoring it.
+Built-in tags such as Task are not rewritten to detach it: Logseq's delete
+drops their entry along with every other reference to the property.
 
 `add_tags` and `remove_tags` take a page title (an ambiguous one is refused)
 or a page or block uuid, and tags by title, `#Tag`, ident or uuid. All tags
@@ -476,14 +482,24 @@ timeout cannot leave a half-built page behind. If a title cannot be resolved,
 that tree falls back to one insert per block, which resolves references itself
 at the cost of atomicity.
 
-Tags (`#Tag`, `#[[Big Tag]]`) are left as written: Logseq finds a tag by its
-title, and given `#[[<uuid>]]` it would mint a new tag named after the uuid.
+Tags (`#Tag`, `#[[Big Tag]]`) are left as written, by title. In a live test on
+Logseq 2.0.4, a block written with `#[[<tag uuid>]]` (what this library used to
+send; the block was inserted and then re-saved, and which write did it was not
+isolated) ended up tagged only with a new tag titled with that uuid. Logseq's
+parser looks a tag up by its title, so the title form should find the existing
+tag; that has not been confirmed live yet.
 
-Block references are written as `((block-uuid))`. A DB graph links a block's
-text references only from `[[uuid]]` - that is how Logseq's own editor stores a
-reference picked from `((` search - so every write tool (`update_block`
-included) stores `((uuid))` as `[[uuid]]`. The insert then records the edge,
-and later edits keep it (`get_block_backlinks` finds it).
+Block references are written as `((block-uuid))`. Seen live on 2.0.4: inserted
+as is and then re-saved with the same text, a `((uuid))` got no `:block/refs`
+edge in five of six write paths (the sixth, in text that also held a page link
+and a tag, got one), so the referenced block showed no backlink; and saving
+changed text added the edge only sometimes (`See ((A)) x` did, and `See ((A))`
+saved after it dropped it again). In the 2.0.4 source, Logseq's own editor
+stores a reference picked from `((` search as `[[uuid]]` and derives a block's
+text references from `[[uuid]]` alone, so every write tool (`update_block`
+included) now stores `((uuid))` as `[[uuid]]`. That the insert then records the
+edge and later edits keep it is read from the source and not yet confirmed
+live.
 
 Reads go the other way: `get_page` and friends render `[[uuid]]` back as
 `[[Page Title]]` for a page and as `((uuid))` for a block, resolving every
@@ -531,10 +547,12 @@ block's children; read them with `get_page`. Given a value's own uuid (which
 `find_blocks` and `search_logseq` can return), `get_block` shows that value as
 a block with the blocks under it, after a line such as
 `Value of the "Location" property:`. Links to
-pages and other nodes render as `[[Title]]`, and `date`
+pages render as `[[Title]]`, a node value that points at a block as the block's
+first line and its uuid (`Ship the beta ((6b19…))`), and `date`
 properties as links to their journal page (`[[Dec 9th, 2026]]`); deadlines and
 scheduled dates show as `YYYY-MM-DD`, or UTC `YYYY-MM-DDTHH:MMZ` when a time is
-set. A property's page lists its choices (Status's Backlog, Todo, ...) as
+set. Values in these forms can be written back as they read (for a block,
+pass its uuid). A property's page lists its choices (Status's Backlog, Todo, ...) as
 `Choices:`. User and plugin properties are always shown, along with the
 built-ins people edit (tags, alias, status, priority, deadline, scheduled,
 assignee, description, a query block's query, and a tag's parents and
@@ -570,11 +588,14 @@ place is read back and reported.
 `delete_page` never erases a page: Logseq stamps the page `deleted-at`, parks
 it under its hidden Recycle page, and the title cannot be reused while the page
 sits in the bin. Tags and properties are the exception - Logseq erases them
-outright, with no way back (use `delete_property` for a property, which checks
-values and tags first). Logseq's `deletePage` answers success even when it
-deletes nothing, so `delete_page` reads the page back and says which happened
-(recycled or erased), or fails. `list_deleted_pages` shows what is in there,
-`restore_page` brings a page back with Logseq's own restore, which also takes
+outright, with every reference to them, and there is no way back (verified on
+2.0.4). So `delete_page` refuses a property (use `delete_property`, which
+checks values and tags first), and refuses a tag that any page or block still
+carries - recycled ones included - unless `force: true`; with `force` the
+reply says how many lost the tag. Logseq's `deletePage` answers success even
+when it deletes nothing, so `delete_page` reads the page back and says which
+happened (recycled or erased), or fails. `list_deleted_pages` shows what is in
+there, `restore_page` brings a page back with Logseq's own restore, which also takes
 it out from under the Recycle page (verified by re-reading), and `rename_page`
 frees a title without deleting anything. A page restored by an earlier version,
 which only removed the stamp and left the page under Recycle where deletes do
@@ -613,10 +634,10 @@ Values are read by the property's type:
 | Type | Accepts | Stored as |
 |------|---------|-----------|
 | node | page titles, `[[Title]]`, page or block uuids (`((uuid))` too) | links to those existing pages or blocks; none are created |
-| date | `YYYY-MM-DD` | a link to that day's journal page, created if missing |
+| date | `YYYY-MM-DD`, or an existing journal page's title (`Dec 9th, 2026` or `[[Dec 9th, 2026]]`, as reads show it) | a link to that day's journal page, created if missing (for `YYYY-MM-DD`) |
 | checkbox | `true`/`false`, or the strings `"true"`/`"false"` | a boolean |
 | number | a number, or a number written as text | a number |
-| datetime | epoch milliseconds, as a number or as text (not an ISO date) | a number |
+| datetime | epoch milliseconds (as a number or as text), `YYYY-MM-DD` (UTC midnight), or an ISO 8601 date and time with `Z` or an offset (`2026-12-09T15:30Z`, as reads show it); a time without a zone is refused | a number (epoch milliseconds) |
 | text, url | a string (a number or boolean is stored as its text) | text |
 
 A list gives the values of a many-valued property, and the property ends up
@@ -631,7 +652,8 @@ is otherwise refused (pass the uuid). Every value is checked before anything is
 written - on `create_page` and `create_block` before the page or block exists -
 and one error names every value that could not be used. `update_page_properties`
 then reads each property back by ident, comparing node and date values by the
-page they were resolved to.
+page they were resolved to, and replies with the page's properties keyed by
+title, without Logseq's bookkeeping - the form `get_page` shows.
 
 ### logseq-lain
 
@@ -662,7 +684,7 @@ Common tasks are wrapped in a [justfile](justfile). Run `just` to see them all.
 
 ```bash
 just check          # format-check, lint, typecheck, test — everything CI enforces
-just test           # run all test suites (1123 tests)
+just test           # run all test suites (1148 tests)
 just typecheck      # tsc across all three packages
 just lint           # eslint
 just format-check   # prettier, without writing
@@ -681,8 +703,8 @@ surfaces before the test suite runs.
 
 | Package      | Tests | Covers                                                          |
 | ------------ | ----- | --------------------------------------------------------------- |
-| `core`       | 751   | Client transport and request pacing, DB idents, operations, rendering, property references and values, schema, tagging, moves, tasks, templates, errors |
-| `mcp-server` | 372   | Tool registry wiring, Zod validation, handler dispatch and output, environment config |
+| `core`       | 771   | Client transport and request pacing, DB idents, operations, rendering, property references and values, schema, tagging, moves, tasks, templates, errors |
+| `mcp-server` | 377   | Tool registry wiring, Zod validation, handler dispatch and output, environment config |
 
 The `mcp-server` tests run against a stubbed `LogseqOperations` (one handler
 test drives a real one over a stubbed `fetch`), so they need no running

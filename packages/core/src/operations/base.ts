@@ -36,6 +36,7 @@ import type {
   TaskStatus,
   TaskPriority,
   DeletedPage,
+  DeletePageOptions,
   DeletePageResult,
   NestedPage,
   PurgedPage,
@@ -815,12 +816,12 @@ export class LogseqOperations {
    * Deletes a page, tag or property addressed by uuid (`deletePage`).
    *
    * @remarks
-   * A page goes to the recycle bin; a tag or property is hard-retracted
-   * (verified on 2.0.4; see doc/logseq-api-notes.md), though callers still
-   * handle a recycled outcome. The property lookup cache is dropped either way,
-   * so a deleted property's title stops resolving to it, and so is every
-   * cached `[[Title]]` lookup that resolves to the entity: a hard-retracted
-   * uuid would otherwise be written into later references as a dangling
+   * A page goes to the recycle bin; a tag or property is hard-retracted,
+   * with every reference to it (verified on 2.0.4; see
+   * doc/logseq-api-notes.md). The property lookup cache is dropped, so a
+   * deleted property's title stops resolving to it, and so is every cached
+   * `[[Title]]` lookup that resolves to the entity: a hard-retracted uuid
+   * would otherwise be written into later references as a dangling
    * `[[uuid]]`.
    */
   async deleteEntity(uuid: string): Promise<void> {
@@ -1184,7 +1185,43 @@ export class LogseqOperations {
   }
 
   /**
-   * Reads a page's property values keyed by property title.
+   * Reads a page's tags and properties the way the read tools show them.
+   *
+   * @returns Values keyed by property title, Logseq's bookkeeping left out,
+   *   links as `[[Title]]` (a block as `text ((uuid))`); empty if the page
+   *   cannot be read
+   *
+   * @remarks
+   * `getPageProperties` keys its answer by ident (`:user.property/team-x`),
+   * includes bookkeeping such as `created-by-ref`, and flattens every value
+   * to a title, which is what `update_page_properties` used to echo. This
+   * goes through {@link describeProperties}, as `get_page` does: the page
+   * entity, then at most three lookups (property titles, value entities,
+   * references in the values).
+   *
+   * @internal
+   */
+  protected async describePageProperties(pageUuid: string): Promise<Record<string, string>> {
+    const result = await this.client.getPage(pageUuid);
+    if (!result.success || !result.data) return {};
+    const page = result.data;
+
+    const described = await describeProperties((query) => this.query(query), [page]);
+    const properties = described.get(page) ?? [];
+    const refs = await this.lookupRefTitles(
+      collectRefUuids(properties.flatMap((property) => property.values).join("\n"))
+    );
+    return propertiesByTitle(
+      properties.map((property) => ({
+        ...property,
+        values: property.values.map((value) => replaceRefUuids(value, refs.titles, refs.blocks)),
+      }))
+    );
+  }
+
+  /**
+   * Reads a page's property values as `getPageProperties` gives them: keyed
+   * by ident string, values flattened to their titles.
    * @internal
    */
   protected async readPageProperties(pageUuid: string): Promise<Record<string, string>> {
@@ -1452,11 +1489,13 @@ export class LogseqOperations {
   /**
    * Deletes a page.
    *
-   * @param pageName - Title or uuid of a live page, journal, tag or property
+   * @param pageName - Title or uuid of a live page, journal or tag
+   * @param options.force - For a tag: delete it even though nodes carry it
    * @returns What the delete did, read back from the graph
    * @throws {LogseqNotFoundError} If nothing live has the title or uuid
    * @throws {LogseqValidationError} If the page is built in, already in the
-   *   recycle bin, or several live entities share the title
+   *   recycle bin, a property, a tag that nodes still carry (without `force`),
+   *   or several live entities share the title
    * @throws {LogseqApiError} If Logseq reports success but the page is still
    *   live
    *
@@ -1464,8 +1503,14 @@ export class LogseqOperations {
    * Logseq moves the page to the recycle bin rather than erasing it. It stops
    * appearing in queries and search, and can be restored from the Logseq UI or
    * with {@link restorePage}. Its title stays reserved while it is in the bin;
-   * {@link purgePage} erases it for good. Tags and properties are the
-   * exception: Logseq hard-retracts them, so they cannot be restored.
+   * {@link purgePage} erases it for good.
+   *
+   * Tags and properties are not recycled: Logseq hard-retracts them, with
+   * every reference to them (verified on 2.0.4). A property is refused here,
+   * since `deletePage` would skip what `delete_property` checks (values held
+   * for it, tags listing it). A tag is refused while any node carries it,
+   * recycled ones included, unless `force` is set: every one of them would
+   * lose the tag for good.
    *
    * The page is read back by uuid afterwards. `deletePage` answers success
    * whatever happened: its API handler swallows errors, and the page op
@@ -1474,7 +1519,7 @@ export class LogseqOperations {
    * older `restore_page` left behind, and where a delete did nothing at all
    * (seen on Logseq 2.0.4).
    */
-  async deletePage(pageName: string): Promise<DeletePageResult> {
+  async deletePage(pageName: string, options: DeletePageOptions = {}): Promise<DeletePageResult> {
     await this.ensureDbGraph();
 
     const target = await this.findLiveTarget(pageName, "delete");
@@ -1484,14 +1529,43 @@ export class LogseqOperations {
         "pageName"
       );
     }
+    if (target.kind === "property") {
+      throw new LogseqValidationError(
+        `Cannot delete ${describeHolder(target)} here: use delete_property, which refuses ` +
+          `while nodes hold values for it (unless forced) and detaches it from its tags first.`,
+        "pageName"
+      );
+    }
+
+    let untaggedNodes: number | undefined;
+    if (target.kind === "tag") {
+      const tagged = await this.findTaggedNodes(target.uuid);
+      if (tagged.length > 0 && options.force !== true) {
+        const shown = tagged.slice(0, 5).map((node) => `"${truncate(node, 40)}"`);
+        const more =
+          tagged.length > shown.length ? ` and ${tagged.length - shown.length} more` : "";
+        throw new LogseqValidationError(
+          `Cannot delete ${describeHolder(target)}: ${tagged.length} node(s) still carry it ` +
+            `(e.g. ${shown.join(", ")}${more}); nodes in the recycle bin count too. Logseq ` +
+            `erases a deleted tag rather than recycling it, so every one of them would lose ` +
+            `the tag for good. Take it off them with remove_tags, or pass force: true.`,
+          "force"
+        );
+      }
+      untaggedNodes = tagged.length;
+    }
 
     const result = await this.client.deletePage(target.uuid);
     // Whatever the answer, its title must stop resolving to it.
     this.forgetCachedRefPages([target.uuid]);
-    if (target.kind === "property") this.invalidatePropertyCache();
     this.throwOnError(result, `Delete ${target.kind} "${target.title}"`);
 
-    const summary = { name: target.title, uuid: target.uuid, kind: target.kind };
+    const summary = {
+      name: target.title,
+      uuid: target.uuid,
+      kind: target.kind,
+      ...(untaggedNodes ? { untaggedNodes } : {}),
+    };
     const after = await this.findPageByUuid(target.uuid);
     if (!after) return { ...summary, outcome: "erased" };
     if (after.recycled) return { ...summary, outcome: "recycled" };
@@ -1543,6 +1617,29 @@ export class LogseqOperations {
       underRecycle:
         parent?.["name"] === RECYCLE_PAGE_NAME && parent[":logseq.property/built-in?"] === true,
     };
+  }
+
+  /**
+   * Names every node that carries a tag directly, recycled ones included.
+   *
+   * @returns The nodes' titles (a block with no title by its uuid)
+   *
+   * @remarks
+   * Recycled nodes count: deleting the tag erases their tagging too, so a
+   * block restored later would come back without it.
+   *
+   * @internal
+   */
+  private async findTaggedNodes(tagUuid: string): Promise<string[]> {
+    const rows = await this.query(`
+      [:find ?n ?uuid ?title
+       :where
+       [?t :block/uuid #uuid "${assertUuid(tagUuid)}"]
+       [?n :block/tags ?t]
+       [?n :block/uuid ?uuid]
+       [(get-else $ ?n :block/title "") ?title]]
+    `);
+    return rows.map(([, uuid, title]) => String(title || uuid));
   }
 
   /**
@@ -1697,8 +1794,10 @@ export class LogseqOperations {
 
     // Cached title lookups go stale whether or not the call reported success
     // (a timed-out rename can still land): the old title would keep resolving
-    // to this entity, and a renamed property would keep its old title.
-    this.refPageCache.delete(target.title.toLowerCase());
+    // to this entity, and a renamed property would keep its old title. They
+    // are dropped by uuid, as renameEntity does: the cache is keyed by the ref
+    // text written, which for a namespace page is its path, not its title.
+    this.forgetCachedRefPages([target.uuid]);
     this.refPageCache.delete(newName.toLowerCase());
     this.invalidatePropertyCache();
 
@@ -2024,8 +2123,8 @@ export class LogseqOperations {
   }
 
   /**
-   * Permanently erases a page, tag or property that sits in Logseq's recycle
-   * bin, freeing its title for reuse.
+   * Permanently erases a page or journal that sits in Logseq's recycle bin,
+   * freeing its title for reuse.
    *
    * @param pageName - Title or uuid of the recycled page
    * @param options - `includeNestedPages` agrees to erase the pages nested
@@ -2044,7 +2143,8 @@ export class LogseqOperations {
    * `deleteRecycledPagePermanently`, the recycle bin's own Delete button, which
    * retracts the page, its blocks and any pages nested under it. It cannot be
    * undone, so only pages already in the bin are accepted: erasing a live
-   * page takes an explicit {@link deletePage} first.
+   * page takes an explicit {@link deletePage} first. Tags and properties never
+   * reach the bin: Logseq erases them when they are deleted.
    *
    * Pages nested under the recycled one (namespace pages, Library outlines)
    * carry no `deleted-at` of their own, so they still look live here, yet the
@@ -2171,7 +2271,7 @@ export class LogseqOperations {
 
     return {
       pageName,
-      properties: await this.readPageProperties(uuid),
+      properties: await this.describePageProperties(uuid),
       changed,
       unwritten,
     };
@@ -2500,12 +2600,16 @@ export class LogseqOperations {
     }));
     backlinks.sort((a, b) => a.pageName.localeCompare(b.pageName));
 
+    // Only pages (tags and properties included) have a :block/name. Every
+    // ((uuid)) is written as [[uuid]] and gets a real edge, so without it the
+    // referenced blocks would be listed as pages, by their text.
     const forwardRows = await this.query(`
       [:find ?linked-title
        :where
        [?p :block/uuid #uuid "${uuid}"]
        [?b :block/page ?p]
        [?b :block/refs ?linked]
+       [?linked :block/name _]
        [?linked :block/title ?linked-title]
        ${LIVE_BLOCK_CLAUSE}
        [(not= ?linked-title "${escaped}")]]

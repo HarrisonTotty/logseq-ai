@@ -684,7 +684,7 @@ async function assertTitleFree(
       throw new LogseqValidationError(
         `Cannot create tag "${title}": something with that title is in the recycle bin ` +
           `(uuid ${String(uuid)}), and Logseq will not reuse the title while it is there. ` +
-          `Restore it, rename it, or empty the recycle bin first.`,
+          `Restore it (restore_page), rename it, or purge it from the bin (purge_page) first.`,
         "title",
         title
       );
@@ -1221,9 +1221,9 @@ export async function createProperty(
  * Builds a title for a property that is being replaced.
  *
  * @remarks
- * The old property is renamed before the replacement is created, so the
- * title is free for it whether Logseq then recycles the old one (which would
- * keep its title reserved) or erases it.
+ * The old property stays live until the replacement is attached to its tags,
+ * and a live user property keeps its title from a new one, so it is renamed
+ * out of the way before the replacement is created.
  *
  * @internal
  */
@@ -1262,11 +1262,10 @@ interface Reattachment {
  * The new property is added to each tag's list without `reset`, so nothing
  * else on the list is rewritten. That matters for built-in tags such as Task,
  * whose list must not be replaced wholesale; adding the user's own property
- * back is the only write they get. The old entry goes with the delete
- * (hard-retracted, as verified on 2.0.4) or, should Logseq recycle the
- * property instead, stays as a recycled id that listings skip. The caller
- * checks every tag in the
- * returned `reattached` list after reading back.
+ * back is the only write they get. The old entry goes with the delete:
+ * Logseq hard-retracts the property and every reference to it (verified on
+ * 2.0.4). The caller checks every tag in the returned `reattached` list after
+ * reading back.
  *
  * @internal
  */
@@ -1658,10 +1657,10 @@ function describeHolders(holders: readonly ValueHolder[]): string {
 }
 
 /**
- * Tells whether an entity was recycled or erased.
+ * Tells whether an entity was erased.
  *
- * @returns `recycled` if it still exists with a deleted-at stamp, `erased` if
- *   it no longer exists, `live` otherwise
+ * @returns `erased` if it no longer exists, `recycled` if it exists with a
+ *   deleted-at stamp, `live` otherwise
  * @internal
  */
 async function deletionState(
@@ -1697,21 +1696,14 @@ async function deletionState(
  * Logseq accepts for each; then check it is gone.
  *
  * The tags are checked before the delete, so a dropped detach stops the call
- * while the property is still live and the call can simply be repeated. Found
- * after a recycling delete, it could not be repaired: the tag would list a
- * recycled property, which `update_tag` cannot resolve and a repeated delete
- * no longer finds.
+ * while the property is still live and the call can simply be repeated.
  *
  * Built-in tags (Task, say) are not rewritten: taking one entry off a list
  * means writing the whole list with `reset`, and a built-in tag's list holds
  * the properties Logseq itself relies on (a task's status). Their entry goes
- * with the delete, which on 2.0.4 retracts the property and every ref to it;
- * should Logseq recycle the property instead, the entry stays, pointing at
- * the recycled property, and `notes` says so.
- *
- * Whether Logseq recycles or erases the property is reported as `outcome`;
- * 2.0.4 erases it, so its title is free at once. A recycled property would
- * keep its title reserved until it is restored or permanently deleted.
+ * with the delete, which hard-retracts the property and every ref to it
+ * (verified on 2.0.4), so its title is free at once and there is no restoring
+ * it. A property found in the recycle bin afterwards is reported as an error.
  */
 export async function deleteProperty(
   ops: LogseqOperations,
@@ -1823,34 +1815,27 @@ export async function deleteProperty(
     if (after.properties.has(property.id) || state === "live") {
       throw readBackFailure(
         `Delete property "${property.title}"`,
-        [`the property ${property.ident} still exists and is not in the recycle bin`],
+        [`the property ${property.ident} still exists`],
+        method
+      );
+    }
+    if (state === "recycled") {
+      throw new LogseqApiError(
+        `Logseq moved property "${property.title}" (${property.ident}) to the recycle bin ` +
+          `instead of erasing it, which this tool does not expect.`,
         method
       );
     }
 
-    const notes: string[] = [];
     for (const tag of listing) {
-      if (tag.namespace !== "built-in") continue;
-      const now = after.tags.get(tag.id);
-      if (!now) continue;
-      if (now.propertyIds.includes(property.id)) {
-        notes.push(
-          `The built-in tag "${tag.title}" still lists the deleted property. Built-in tags' ` +
-            `property lists are not rewritten here (that could detach Logseq's own ` +
-            `properties); the entry points at the recycled property, which list_tags does ` +
-            `not show.`
-        );
-      } else {
-        detachedFrom.push(refOf(now));
-      }
+      const now = tag.namespace === "built-in" ? after.tags.get(tag.id) : undefined;
+      if (now && !now.propertyIds.includes(property.id)) detachedFrom.push(refOf(now));
     }
 
     return {
       property: toPropertyInfo(graph, property),
-      outcome: state === "erased" ? "erased" : "recycled",
       removedValues: removed,
       detachedFrom: detachedFrom.sort(byTitle),
-      notes,
     };
   } catch (error) {
     annotate(

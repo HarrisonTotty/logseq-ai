@@ -12,6 +12,10 @@
  * - `before: true`: `src` becomes the first child of `target`'s *parent* - the
  *   top of the sibling list, not the slot directly before `target`.
  *
+ * The first two were verified live on Logseq 2.0.4, a page target included,
+ * and the call returns only once the move is applied, so the read-back sees
+ * it; `before` is read from the source and never sent.
+ *
  * It skips a move without an error when either end does not exist, when the
  * target is inside the moved block's subtree, or when the block is already in
  * place. So {@link moveBlock} resolves both ends first, turns each requested

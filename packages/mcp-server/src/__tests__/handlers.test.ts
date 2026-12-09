@@ -298,6 +298,21 @@ describe("Page handlers", () => {
     expect(erased).toContain("Deleted tag: Person");
     expect(erased).toContain("cannot be restored and its title is free again");
     expect(erased).not.toContain("recycle bin -");
+    expect(erased).not.toContain("taken off");
+  });
+
+  it("passes force to core and says how many nodes lost a forced tag", async () => {
+    const ops = makeStubOps();
+    ops.deletePage.mockResolvedValue({
+      name: "Person",
+      uuid: PAGE.uuid,
+      kind: "tag",
+      outcome: "erased",
+      untaggedNodes: 3,
+    });
+    const text = await callText(ops, "delete_page", { pageName: "Person", force: true });
+    expect(ops.deletePage).toHaveBeenCalledWith("Person", { force: true });
+    expect(text).toContain("taken off the 3 node(s) that carried it");
   });
 
   it("points delete_page and list_deleted_pages at purge_page", async () => {
@@ -441,6 +456,7 @@ describe("Page handlers", () => {
       [{ uuid: BLOCK.uuid, targetBlockUuid: TARGET }, "position is required"],
       [{ uuid: BLOCK.uuid, pageName: "X", position: "lastChild" }, "only applies"],
       [{ uuid: BLOCK.uuid, targetBlockUuid: TARGET, position: "after", pageName: "X" }, "not both"],
+      [{ uuid: BLOCK.uuid, targetBlockUuid: TARGET, pageName: "X" }, "not both"],
       [{ uuid: BLOCK.uuid, targetBlockUuid: TARGET, position: "inside" }, "position"],
     ])("rejects %j without calling core", async (args, message) => {
       const ops = makeStubOps();
@@ -1159,7 +1175,7 @@ describe("Schema handlers", () => {
     expect(result.content[0]?.text).toContain("has values on 3 node(s)");
   });
 
-  it("maps delete_property arguments and says the title stays reserved", async () => {
+  it("maps delete_property arguments and says the property is erased", async () => {
     const ops = makeStubOps();
     const text = await callText(ops, "delete_property", { title: " memberOf ", force: true });
 
@@ -1168,7 +1184,8 @@ describe("Schema handlers", () => {
       `🗑️ Deleted property "memberOf" (uuid ${PROPERTY.uuid}, ${PROPERTY.ident})`
     );
     expect(text).toContain("Detached it from tags: Person");
-    expect(text).toContain('the title "memberOf" stays reserved until it is restored');
+    expect(text).toContain('cannot be restored and the title "memberOf" is free again');
+    expect(text).not.toContain("stays reserved");
     expect(text).not.toContain("Removed its values");
   });
 
@@ -1179,21 +1196,18 @@ describe("Schema handlers", () => {
     expect(ops.deleteProperty).toHaveBeenCalledWith({ title: "memberOf" });
   });
 
-  it("reports removed values, an erased property and notes", async () => {
+  it("reports removed values", async () => {
     const ops = makeStubOps();
     ops.deleteProperty.mockResolvedValue({
       property: PROPERTY,
-      outcome: "erased",
       removedValues: 4,
       detachedFrom: [],
-      notes: ['The built-in tag "Task" still lists the deleted property.'],
     });
     const text = await callText(ops, "delete_property", { title: "memberOf", force: true });
 
     expect(text).toContain("Removed its values from 4 node(s).");
-    expect(text).toContain('so the title "memberOf" is free again');
+    expect(text).toContain('the title "memberOf" is free again');
     expect(text).not.toContain("Detached it from tags");
-    expect(text).toContain('⚠️ The built-in tag "Task" still lists');
   });
 
   it("surfaces core's refusal while values remain", async () => {

@@ -353,6 +353,38 @@ describe("describeProperties", () => {
     ]);
   });
 
+  // Writes accept block uuids for node properties; `[[block text]]` would
+  // read as a page link, and written back it would name a page.
+  it("renders a node value that points at a block as its text and ((uuid))", async () => {
+    const BLOCK = "6a678f00-0000-4000-8000-0000000000b1";
+    const EMPTY = "6a678f00-0000-4000-8000-0000000000b2";
+    const holder: PropertyHolder = {
+      title: "Bob",
+      properties: { ":user.property/lead-l1": [{ id: 50 }, { id: 51 }, { id: 52 }, { id: 53 }] },
+    };
+    const { run, queries } = fakeQueries(
+      [[":user.property/lead-l1", "Lead", "node"]],
+      [
+        [{ id: 50, uuid: BLOCK, title: "Ship the beta\nsecond line" }],
+        [{ id: 51, uuid: EMPTY, title: "" }],
+        [{ id: 52, uuid: "u52", title: "Alice", name: "alice" }],
+        // A choice or value block has no name either, but is no block of content.
+        [{ id: 53, uuid: "u53", title: "Kept as text", [FROM]: { id: 9 } }],
+      ]
+    );
+
+    const described = await describeProperties(run, [holder], new Map());
+
+    expect(described.get(holder)?.[0]?.values).toEqual([
+      `((${EMPTY}))`,
+      "[[Alice]]",
+      "[[Kept as text]]",
+      `Ship the beta … ((${BLOCK}))`,
+    ]);
+    const pull = queries.find((q) => q.includes("ground")) ?? "";
+    expect(pull).toContain(":logseq.property/created-from-property");
+  });
+
   it("falls back to the ident's name and the raw value when the lookups fail", async () => {
     const holder: PropertyHolder = {
       title: "x",

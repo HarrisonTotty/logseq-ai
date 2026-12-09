@@ -228,15 +228,15 @@ reports them as an error rather than a checkmark.
 `upsertBlockProperty(uuid, ident, value, opts)` converts a value itself, from
 the property's type. Read from the 2.0.4 source (API `set-block-properties!`,
 outliner `set-block-property!`, `convert-ref-property-value`,
-`batch-set-property!`) unless marked verified:
+`batch-set-property!`) unless marked verified (live on 2.0.4, 2026-12-09):
 
 | Type | What to send | What a wrong value does |
 |------|--------------|-------------------------|
-| `node` | the target's `:db/id`, or a list of them (**verified**) | a title string goes to `find-or-create-property-value` and is stored as a new *text value block*, not a link |
-| `date` | the journal page's `:db/id` (`date` is a ref type like `node`) | as for `node` |
-| `default` (text), `url` | a string; it becomes a value block with the text in `:block/title` | a whole number is read as a `:db/id` (the `(integer? v)` branch) and links whatever entity has it |
-| `number` | a number; the API routes it through `batch-set-property!` with `entity-id? false`, so it is stored in a value block's `:logseq.property/value` | |
-| `checkbox` | a boolean; not a ref type, stored as is | |
+| `node` | the target's `:db/id`, or a list of them, one datom per value (**verified**) | a title string goes to `find-or-create-property-value` and is stored as a new *text value block*, not a link |
+| `date` | the journal page's `:db/id` (`date` is a ref type like `node`); stored as a link to the journal (**verified**) | as for `node` |
+| `default` (text), `url` | a string; it becomes a value block with the text in `:block/title` (**verified**) | a whole number is read as a `:db/id` (the `(integer? v)` branch) and links whatever entity has it |
+| `number` | a number; the API routes it through `batch-set-property!` with `entity-id? false`, so it is stored in a value block's `:logseq.property/value` (**verified**) | |
+| `checkbox` | a boolean; not a ref type, stored as is, and `false` reads back as `false` (**verified**) | |
 | `datetime` | epoch milliseconds as a number; not a ref type, stored as is | anything else, an ISO date string included, fails validation (`:datetime [:fn … number?]` in `built-in-validation-schemas`) |
 
 - A `null` value removes the property (`(nil? value')` in the API's
@@ -266,10 +266,17 @@ outliner `set-block-property!`, `convert-ref-property-value`,
 
 The operations layer (`packages/core/src/operations/property-values.ts`) does
 the conversion before writing: node values are resolved to existing pages by
-title (`:block/name`), `[[Title]]` or uuid, never created; dates are looked up
-by `:block/journal-day` and their journal pages created if missing; checkboxes
-and numbers are parsed; text gets numbers as strings. A node property's allowed
-tags (`:logseq.property/classes`) are enforced here - a page qualifies through a
+title (`:block/name`), `[[Title]]` or uuid, never created; dates given as
+`YYYY-MM-DD` are looked up by `:block/journal-day` and their journal pages
+created if missing, and dates given as a journal page's title
+(`[[Dec 9th, 2026]]`, which is how reads render a date value) are looked up
+by `:block/name` among pages that have a `:block/journal-day`, so a title in
+any date format works but only for a journal that exists; datetimes given as
+ISO 8601 text (`YYYY-MM-DD` as UTC midnight, or a date and time with `Z` or an
+offset - the forms reads render) are converted to epoch milliseconds, and a
+time without a zone is refused; checkboxes and numbers are parsed; text gets
+numbers as strings. A node property's allowed tags
+(`:logseq.property/classes`) are enforced here - a page qualifies through a
 tag that extends an allowed one, at any depth - because nothing in the write
 path checks them. Every value is resolved before the first write, and
 `create_page` / `create_block` / `update_block` do it before the page, block or
@@ -278,11 +285,15 @@ text changes. Types outside the user set (`page`, `class`, ... as used by
 
 ### Reading values back
 
-`getPageProperties` is not a usable read-back **(source)**: it goes through
+`getPageProperties` is not a usable read-back: it goes through
 `into-readable-db-properties`, which is `readable-properties` with
 `{:original-key? true :key-fn str}`, so its keys are ident strings
-(`":user.property/team-Ab3k9QpZ"`) rather than titles, and ref values are
-flattened to their title or value (`property-value-content`).
+(`":user.property/team-Ab3k9QpZ"`, verified live on 2.0.4) rather than
+titles, it includes bookkeeping such as `:logseq.property/created-by-ref`, and
+ref values are flattened to their title or value (`property-value-content`).
+Nor is it what `update_page_properties` replies with any more: the reply
+lists the page's properties through the same renderer as `get_page` (keyed by
+title, bookkeeping left out).
 
 `updatePageProperties` reads written properties back with Datalog instead,
 one query for ref types and one for scalars:
@@ -305,9 +316,10 @@ in `:block/title` and numbers in `:logseq.property/value`
 (`build-property-value-block`). Node and date values are compared by the
 `:db/id` they were resolved to, so two pages sharing a title are not confused,
 and `[[MLOps]]`, `mlops` and the page's uuid all count as the stored "MLOps".
-**Unverified live:** the variable-attribute pattern over HTTP, and whether a
-text value containing `[[links]]` reads back with its links rewritten to
-`[[uuid]]` form (which would report it as unwritten).
+Verified live on 2.0.4: the variable-attribute pattern runs over HTTP (one
+call setting node, date, checkbox, number, url and text properties read all
+six back as changed), and a text value containing `[[links]]`
+(`see [[Some Page]] here`) reads back as sent rather than as unwritten.
 
 Each ident goes into the `#{…}` set once, even when two keys of one call
 name the same property (`Team` and `team`): `datascriptQuery` parses the query
@@ -346,9 +358,9 @@ but not yet exercised over HTTP.
   `Agent`) therefore leaves only `Person` - the tag still inherits from
   `Agent`. Read-backs should accept a requested parent that is an ancestor of
   a stored one.
-- **(source)** `removeTagExtends(tagUuid, parentUuid)` removes one parent;
-  removing the last one sets Root again. A built-in tag's parents can't be
-  changed ("Built-in tag's extends can't be modified").
+- `removeTagExtends(tagUuid, parentUuid)` removes one parent; removing the
+  last one sets Root again (verified). **(source)** A built-in tag's parents
+  can't be changed ("Built-in tag's extends can't be modified").
 
 ### Attached properties, allowed tags and descriptions
 
@@ -366,13 +378,16 @@ with `upsertBlockProperty`:
 - **(source)** An array value is written one element at a time, and each
   element is *added* to a many-valued property - nothing is taken away. A
   fourth argument `{"reset": true}` removes the stored values first, in the
-  same transaction (`reset-property-values`). `removeBlockProperty(uuid, key)`
-  clears a list or a description.
+  same transaction (`reset-property-values`); verified: a tag's list `[A]`
+  written with `reset` as `[B, C]` read back as exactly `[B, C]`.
+  `removeBlockProperty(uuid, key)` clears a description (verified) or a
+  list.
 - The tools write a list that only grows without `reset` (correct whether
   Logseq adds or replaces) and use `reset` only when a list loses entries.
   Stored ids of recycled entities are kept in rewritten lists.
 - A description is a text value, so it lives in a value block:
-  `[?e :logseq.property/description ?d] [?d :block/title ?text]`.
+  `[?e :logseq.property/description ?d] [?d :block/title ?text]` (verified:
+  descriptions set by `create_tag` and `update_property` read back this way).
 
 ### A user property's type and cardinality can't be changed over HTTP
 
@@ -398,8 +413,8 @@ recreate:
 4. add the new id to the `class/properties` of every tag that listed the
    old one, without `reset`, so nothing else on the list is rewritten (a
    built-in tag such as Task may list a user property too);
-5. `deletePage(oldUuid)` - **(source)** `deletePage` accepts a uuid as well
-   as a title.
+5. `deletePage(oldUuid)` - `deletePage` accepts a uuid as well as a title
+   (verified).
 
 The new property has a new ident and uuid. The read-back checks each of those
 tags: it must list the new property and otherwise the same live properties
@@ -415,11 +430,15 @@ drops every ref to it, such as a tag's `class/properties` entry) instead of
 moving it to the recycle bin. After `deletePage` on a tag and on a property,
 no entity was left under either uuid or ident, and the recycle bin held no
 tags or properties, so their titles are free at once. (An earlier check, on
-2026-12-08, had seemed to show them recycled like pages.) **(source)** The
-same transaction retracts every value datom of a property and points child
-tags of a deleted tag back at Root; whether values on other nodes really go
-is not yet verified live. The code still handles a recycling delete, in case
-another Logseq version recycles them.
+2026-12-08, had seemed to show them recycled like pages.) The refs go too:
+when `update_property` replaced a property, the delete of the old one left the
+tag that had listed both with exactly the new one (verified, 2026-12-09).
+**(source)** The same transaction retracts every value datom of a property
+and points child tags of a deleted tag back at Root; neither was isolated
+live, since `delete_property` removes values before the delete. Nothing here
+handles a recycled tag or property any more: `delete_property` reports one as
+an error, and `delete_page` refuses properties outright and tags that nodes
+still carry unless forced (a deleted tag goes with every tagging).
 
 ### Deleting a property
 
@@ -427,17 +446,18 @@ There is one call per namespace that Logseq accepts:
 
 - A **user** property: `deletePage(propertyUuid)`. `removeProperty` refuses it
   ("Plugins can only remove their own properties").
-- A **plugin-namespace** property: `removeProperty(name)`. **(source)** A
-  qualified name such as `plugin.property._test_plugin/rating` is used as the
-  ident as-is (`get-db-ident-from-property-name`); an unqualified one is put
-  in the caller's own namespace, so `delete_property` passes the full ident
-  without the colon. Logseq then only checks that the namespace starts with
+- A **plugin-namespace** property: `removeProperty(name)`. A qualified name
+  such as `plugin.property._test_plugin/rating` is used as the ident as-is
+  (`get-db-ident-from-property-name`; verified: `delete_property` deleted a
+  plugin property this way); an unqualified one is put in the caller's own
+  namespace, so `delete_property` passes the full ident without the colon.
+  **(source)** Logseq then only checks that the namespace starts with
   `plugin.property.`, and deletes through the same page `delete!` as
   `deletePage`. An unknown name returns nothing and raises nothing.
 
 Both end in the outliner page `delete!`, which erases properties (see
-above); `delete_property` still handles a recycling delete as well. After the
-delete, the property must be gone from the live properties, and
+above). After the delete, the property must be gone from the live
+properties, and
 
 ```clojure
 [:find ?deleted
@@ -446,9 +466,9 @@ delete, the property must be gone from the live properties, and
  [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
 ```
 
-tells the two apart: no row means erased (what 2.0.4 does), and a timestamp
-would mean recycled, with the title reserved until the property is restored
-or permanently deleted. The result reports which.
+must find no row, which is what 2.0.4 gives (verified). A row with a
+timestamp would mean Logseq recycled the property instead; `delete_property`
+reports that as an error rather than as success.
 
 Values come first. `delete_property` refuses while any entity, recycled ones
 included, holds a value, unless `force` is set. With `force` it calls
@@ -465,9 +485,7 @@ placeholder:
   `remove-block-property!` does nothing to a ref placeholder. The placeholder
   is therefore not counted.
   The delete deals with it: the source's hard retraction removes every datom
-  that uses the property's ident (`property-pair-tx-data`). If the property is
-  recycled instead, the placeholders stay on their nodes under the recycled
-  ident.
+  that uses the property's ident (`property-pair-tx-data`).
 - It is left out with `[(not= ?v :logseq.property/empty-placeholder)]` (the
   keyword) and
   `(not-join [?v] [?ph :db/ident :logseq.property/empty-placeholder] [(= ?v ?ph)])`
@@ -481,19 +499,16 @@ Tags are dealt with before the delete:
   written without it: with `reset` when entries remain, with
   `removeBlockProperty` when none do. It is read back before the delete. It
   must not list the property and must still list its other live properties.
-  A dropped detach therefore stops the call while the property is still live.
-  Found after a recycling delete, it could not be repaired: the tag would list
-  a recycled property, which `update_tag` cannot resolve and a repeated
-  `delete_property` no longer finds.
+  A dropped detach therefore stops the call while the property is still live,
+  and the call can simply be repeated.
 - Built-in tags (Task, say) are not rewritten. A `reset` write removes the
   whole list before adding the entries back, and a built-in tag's list holds
   Logseq's own properties (Task: status, priority, deadline, scheduled).
   `removeTagProperty` would take off exactly one entry
   (`class-remove-property!`), but it looks the tag up with `<get-case-page`,
-  the lookup `addTagProperty` fails on ("Not a valid tag"). Under hard
-  retraction the entry goes with the property. Under recycling it stays,
-  pointing at the recycled property, which listings skip, and the result says
-  so in `notes`.
+  the lookup `addTagProperty` fails on ("Not a valid tag"). The hard
+  retraction takes the entry with the property, as it takes every other ref
+  to it.
 
 ### Tagging pages and blocks: `addBlockTag` / `removeBlockTag`
 
@@ -524,15 +539,17 @@ Tags are dealt with before the delete:
   with the numeric id `add-block-tag` passes, which may find nothing, in
   which case the check never fires. The integration phase should add a tag
   to one of two same-titled pages that another already carries.
-- **(source)** `removeBlockTag` retracts the one `:block/tags` datom
-  (`batch-delete-property-value!`), after a validation that refuses removing
+- `removeBlockTag` retracts the one `:block/tags` datom and leaves the
+  node's other tags (verified on a block). **(source)** It goes through
+  `batch-delete-property-value!`, after a validation that refuses removing
   tags from built-ins and removing private tags. Removing #Page is refused
   for a top-level page, but from a page nested under another page it turns
   the page into a block. It does not touch the node's text.
-- **(source)** An inline tag is stored in a block's text as `#[[<tag uuid>]]`,
-  and Logseq derives `:block/tags` from the text when the block is saved. A
-  tag removed with `removeBlockTag` whose inline form is still in the text can
-  therefore come back on the next edit; `remove_tags` reports that case.
+- An inline tag is stored in a block's text as `#[[<tag uuid>]]` (verified),
+  and **(source)** Logseq derives `:block/tags` from the text when the block
+  is saved. A tag removed with `removeBlockTag` whose inline form is still in
+  the text can therefore come back on the next edit; `remove_tags` reports
+  that case.
 - **(source)** Two live pages may share a title when they carry different
   tags ("Apple #Company", "Apple #Fruit"), so a page title can be ambiguous;
   `add_tags` / `remove_tags` refuse an ambiguous title and want the uuid.
@@ -646,8 +663,9 @@ So `LogseqOperations` writes every `((uuid))` as `[[uuid]]` (lower-cased)
 before it reaches Logseq: `resolvePageRefs` does it for `createBlock`, the
 per-block path of `createBlocks` and `insertBlockTree`, `prependBlock` and a
 new page's `content` - and through them `append_to_today`, `create_task` and
-template instantiation - and `updateBlock` does it for new text. The insert
-then records the edge, and later saves keep it. No second request is needed.
+template instantiation - and `updateBlock` does it for new text. Per the
+source, the insert then records the edge and later saves keep it, with no
+second request; see below for what is still to be confirmed live.
 Only Logseq's own block-reference form is rewritten: `((` + a uuid + `))`,
 nothing else inside the parentheses.
 
@@ -660,7 +678,15 @@ check `get_block_backlinks` on the target after `create_block "See ((A))"`.
 Reads turn the form back: `[[uuid]]` naming a page renders as `[[Title]]`,
 and one naming a block (no `:block/name`) as `((uuid))`, which round-trips
 through the write tools. Rendering a block's text as `[[Some text]]` would
-read as a page link and, written back, create that page.
+read as a page link and, written back, create that page. For the same reason
+a `node` property value that points at a block (writes accept block uuids)
+renders as the block's first line followed by `((uuid))`, not as `[[text]]`.
+
+The edge also makes a referenced block a `:block/refs` target of the page it
+is mentioned on. Forward links (`get_page_with_context`,
+`find_related_pages`) promise pages, so they only take targets with a
+`:block/name` (pages, journals, tags and properties); a referenced block is
+not listed by its text.
 
 ## Child inserts land *before* existing children
 
@@ -730,9 +756,11 @@ place to move into or out of.
 before writing - existence, the subtree rule, recycled blocks and property
 values - uses only the `{}` and `{children: true}` placements with
 content-block anchors, and reads the destination page's outline back to
-confirm the block's parent and position. Not yet confirmed against a live
-graph: that the HTTP call returns only after the move is applied, so an
-immediate read-back sees it.
+confirm the block's parent and position. Verified live on 2.0.4: `{}` and
+`{children: true}` place the block as described (a page uuid works as the
+target, for an empty page too), descendants moved to another page take its
+`:block/page`, and the HTTP call returns only after the move is applied, so
+an immediate read-back sees it. `{before: true}` was not exercised.
 
 ## There is no `[[Page|label]]` syntax
 
@@ -797,8 +825,11 @@ and only logs errors, and the page op declines quietly for built-ins and
 hidden pages and only clears today's journal. `LogseqOperations.deletePage`
 therefore resolves the title to one live page first (refusing built-ins, a
 recycled page, or a title several live entities share), deletes it by uuid,
-and reads it back: gone means erased (a tag or property), `deleted-at` means
-recycled, anything else is an error.
+and reads it back: gone means erased (a tag), `deleted-at` means recycled,
+anything else is an error. Because Logseq erases tags and properties with
+every reference to them, it refuses a property (`delete_property` checks
+values and tags first) and a tag that any node still carries, recycled nodes
+included, unless `force` is set; the refusal names a few of those nodes.
 
 `LogseqOperations` covers the escape hatches: `listDeletedPages` shows the bin,
 `restorePage` calls Logseq's own restore, `logseq.Editor.restorePage(uuid)`
@@ -827,17 +858,20 @@ one repairs it.
 ### Erasing a recycled page for good
 
 `logseq.Editor.deleteRecycledPagePermanently(idOrTitle)` erases a page that is
-in the recycle bin (read from the 2.0.4 source; **not yet verified live**). It
+in the recycle bin. Verified live on 2.0.4 (2026-12-09): it answers `true`,
+the page is gone from a query issued straight after, its blocks and the pages
+nested under it go with it, and its title can be reused at once. It
 is `logseq.api.editor/delete_recycled_page_permanently` (the HTTP server turns
 `logseq.Editor.fooBar` into `logseq.api.foo_bar`) and runs the outliner op
 `:recycle-delete-permanently`, the same as the recycle bin's Delete button:
 
 - It looks the page up with `<get-block`, so a title can resolve to a live page
   of the same name. Pass the uuid.
-- It does nothing and answers `null` unless the fetched page is recycled
-  (`ldb/recycled?`); otherwise it answers `true` once the op has run. The
-  worker re-checks `deleted-at` on the page itself and silently skips
-  anything else, so read the graph back rather than trusting the answer.
+- **(source)** It does nothing and answers `null` unless the fetched page is
+  recycled (`ldb/recycled?`); otherwise it answers `true` once the op has
+  run. The worker re-checks `deleted-at` on the page itself and silently
+  skips anything else, so read the graph back rather than trusting the
+  answer.
 - `logseq.outliner.recycle/permanently-delete!` retracts the page, every block
   on it, and every page nested under it through `:block/parent` (with their
   blocks), plus the property history, views and reactions that point at them.
@@ -867,10 +901,7 @@ hard-retracts them with `build-page-retract-tx` (verified live on 2.0.4,
 which per the source also retracts every value datom of a property
 (`d/datoms :avet ident`) and resets the `:logseq.property.class/extends` of
 child tags to `:logseq.class/Root`. So `purge_page` only ever finds pages and
-journals in the bin. Should a tag or property sit there after all (another
-Logseq version), `permanently-delete-tx-data` would do none of that cleanup:
-it only retracts the entity, its page blocks and nested pages, which could
-leave value datoms behind under an ident with no schema entity.
+journals in the bin.
 
 Logseq also erases recycled entities by itself: `recycle/gc!` retracts anything
 whose `deleted-at` is older than 30 days, run at most once a day on a
@@ -1052,9 +1083,10 @@ the wrong thing.
 - `:db/ident` → `"ident"`, `:db/id` → `"id"`.
 
 The same rule applies to keyword **values** in `:find` results
-(`normalize-keyword-for-json`, read from the 2.0.4 source): a keyword whose
-namespace is `block`, `db` or `file`, or that has no namespace at all, arrives
-as its bare name; any other keyword keeps the colon and namespace.
+(`normalize-keyword-for-json` in the 2.0.4 source; verified live for property
+types, cardinalities and idents): a keyword whose namespace is `block`, `db`
+or `file`, or that has no namespace at all, arrives as its bare name; any
+other keyword keeps the colon and namespace.
 
 | Stored | Arrives as |
 |---|---|
@@ -1152,8 +1184,12 @@ journals.
 
 `findOrphanPages`, `findMissingPages` and `getGraphStats` in
 `@logseq-ai/core` count these references. `findMissingPages` skips aliases: an
-alias page is meant to stay empty. Everything in this section comes from the
-2.0.4 bundle source; the queries have not yet been run against a live graph.
+alias page is meant to stay empty. The reasoning in this section comes from
+the 2.0.4 bundle source; the queries were run live on 2.0.4 (2026-12-09) and
+gave the expected results for page-level and block-level node values, an
+alias, a self-reference and references from a recycled page, with one datom
+per value of a many-valued property. Page Tags and Assignee were not
+exercised.
 
 ## Text, URL and number values are blocks in the page tree
 

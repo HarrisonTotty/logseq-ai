@@ -356,7 +356,11 @@ describe("LogseqOperations - journals and discovery", () => {
           if (query.includes("?b :block/refs ?p")) {
             return [["Team"], ["Roadmap"], ["Team"]];
           }
-          return [["Kubernetes"], ["Docker"]];
+          // A referenced block has no :block/name; a query that does not
+          // ask for one also returns the block's text.
+          return query.includes("[?r :block/name _]")
+            ? [["Kubernetes"], ["Docker"]]
+            : [["Kubernetes"], ["Docker"], ["See the rollout notes"]];
         },
       });
       global.fetch = fetchImpl as typeof fetch;
