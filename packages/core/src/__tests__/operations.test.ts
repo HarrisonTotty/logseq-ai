@@ -105,6 +105,8 @@ const BATCHED_UUID = "6a678e27-0000-4000-8000-000000000011";
 const INSERTED_UUID = "6a678e27-0000-4000-8000-000000000012";
 const PARENT_UUID = "6a678e27-0000-4000-8000-000000000020";
 const LAST_CHILD_UUID = "6a678e27-0000-4000-8000-000000000021";
+/** The block a `((uuid))` reference in test content points at. */
+const TARGET_UUID = "6a678e27-0000-4000-8000-000000000030";
 
 describe("LogseqOperations", () => {
   let ops: LogseqOperations;
@@ -1073,6 +1075,206 @@ describe("LogseqOperations", () => {
         expect(inserts[0]?.args[0]).toBe(ANCHOR_UUID);
         expect((inserts[0]?.args[2] as { sibling: boolean }).sibling).toBe(false);
       });
+    });
+  });
+
+  // On Logseq 2.0.4 the single-block inserts store `((uuid))` text without a
+  // :block/refs edge, so the referenced block shows no backlink. Re-saving the
+  // block with updateBlock and the same text adds the edge.
+  describe("block references", () => {
+    const BLOCK_REF = `See ((${TARGET_UUID}))`;
+    const MATROID = { id: 2, uuid: MATROID_UUID, name: "matroid", title: "Matroid" };
+
+    const methodsUsed = (calls: Array<{ method: string }>) => calls.map((c) => c.method);
+    const resaves = (calls: Array<{ method: string; args: unknown[] }>) =>
+      calls.filter((c) => c.method === "logseq.Editor.updateBlock").map((c) => c.args);
+
+    it.each([
+      ["appended to a page", { pageName: "Page" }, "logseq.Editor.appendBlockInPage"],
+      ["nested under a parent", { parentBlockUuid: PARENT_UUID }, "logseq.Editor.insertBlock"],
+      [
+        "inserted as a first child",
+        { parentBlockUuid: PARENT_UUID, before: true },
+        "logseq.Editor.insertBlock",
+      ],
+    ])("re-saves a block %s", async (_label, destination, insertMethod) => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [],
+        [insertMethod]: { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlock({ ...destination, content: BLOCK_REF });
+
+      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+      const methods = methodsUsed(calls);
+      expect(methods.indexOf("logseq.Editor.updateBlock")).toBeGreaterThan(
+        methods.indexOf(insertMethod)
+      );
+    });
+
+    it("re-saves the text exactly as inserted, page references resolved", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPage": (args: unknown[]) => (args[0] === "Matroid" ? MATROID : null),
+        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: "x" },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlock({ pageName: "Page", content: `[[Matroid]] per ((${TARGET_UUID}))` });
+
+      const written = `[[${MATROID_UUID}]] per ((${TARGET_UUID}))`;
+      const append = calls.find((c) => c.method === "logseq.Editor.appendBlockInPage");
+      expect(append?.args[1]).toBe(written);
+      expect(resaves(calls)).toEqual([[INSERTED_UUID, written]]);
+    });
+
+    // Replays the verified insert-then-save sequence before anything else
+    // touches the block.
+    it("re-saves before tagging the block", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlock({ pageName: "Page", content: BLOCK_REF, tags: ["Tool"] });
+
+      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+      const methods = methodsUsed(calls);
+      expect(methods).toContain("logseq.Editor.addBlockTag");
+      expect(methods.indexOf("logseq.Editor.updateBlock")).toBeLessThan(
+        methods.indexOf("logseq.Editor.addBlockTag")
+      );
+    });
+
+    // Page references and tags get their edges from the insert itself; only a
+    // block reference needs the second request.
+    it.each([
+      ["plain text", "Nothing to link"],
+      ["a page reference", `See [[${MATROID_UUID}]]`],
+      ["a tag", "Tagged #Tool"],
+      ["parentheses around a non-uuid", "((not a uuid))"],
+    ])("does not re-save %s", async (_label, content) => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: content },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlock({ pageName: "Page", content });
+
+      expect(methodsUsed(calls)).not.toContain("logseq.Editor.updateBlock");
+    });
+
+    it("re-saves each block of a tree that holds one, and only those", async () => {
+      let inserted = 0;
+      const insertedUuid = (n: number) => `6a678e27-0000-4000-8000-00000000010${n}`;
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: PAGE_UUID, title: "Page" }),
+        "logseq.Editor.appendBlockInPage": { id: 5, uuid: ANCHOR_UUID, title: "x" },
+        "logseq.Editor.insertBlock": () => {
+          inserted += 1;
+          return { id: 10 + inserted, uuid: insertedUuid(inserted), title: "x" };
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlocks("Page", [
+        { content: `Intro ((${TARGET_UUID}))` },
+        {
+          content: "Plain",
+          children: [{ content: "Plain child" }, { content: `Child ((${TARGET_UUID}))` }],
+        },
+        { content: `Last ((${TARGET_UUID}))` },
+      ]);
+
+      // Insert order: Plain (1), Plain child (2), Child (3), Last (4). The
+      // first root is the anchor, written through createBlock.
+      expect(methodsUsed(calls)).not.toContain("logseq.Editor.insertBatchBlock");
+      expect(resaves(calls)).toEqual([
+        [ANCHOR_UUID, `Intro ((${TARGET_UUID}))`],
+        [insertedUuid(3), `Child ((${TARGET_UUID}))`],
+        [insertedUuid(4), `Last ((${TARGET_UUID}))`],
+      ]);
+    });
+
+    it("re-saves a tree nested under an existing block", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getBlock": { id: 7, uuid: PARENT_UUID, title: "## Section" },
+        "logseq.DB.datascriptQuery": [],
+        "logseq.Editor.insertBlock": { id: 8, uuid: INSERTED_UUID, title: BLOCK_REF },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlocks({ parentBlockUuid: PARENT_UUID, blocks: [{ content: BLOCK_REF }] });
+
+      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+    });
+
+    it("re-saves a page's initial content", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.createPage": { id: 1, uuid: PAGE_UUID, title: "Notes" },
+        "logseq.Editor.appendBlockInPage": { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createPage({ pageName: "Notes", content: BLOCK_REF });
+
+      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+    });
+
+    it("re-saves a prepended block", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.prependBlockInPage": { id: 7, uuid: INSERTED_UUID, title: BLOCK_REF },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.prependBlock("Page", BLOCK_REF);
+
+      expect(resaves(calls)).toEqual([[INSERTED_UUID, BLOCK_REF]]);
+    });
+
+    it("names the written block when the re-save fails", async () => {
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.appendBlockInPage": () =>
+          json({ id: 7, uuid: INSERTED_UUID, title: BLOCK_REF }),
+        "logseq.Editor.updateBlock": () => handlerError("boom"),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops
+        .createBlock({ pageName: "Page", content: BLOCK_REF })
+        .catch((e: unknown) => e)) as Error;
+
+      expect(error.message).toMatch(/boom/);
+      expect(error.message).toContain(INSERTED_UUID);
+      expect(error.message).toMatch(/no backlink/);
+      expect(error.message).toMatch(/update_block/);
+      expect(error.message).toMatch(/rather than writing it again/);
+      expect(error.message).not.toMatch(/other block/);
+    });
+
+    it("also names the blocks a tree already wrote when a re-save fails", async () => {
+      let inserted = 0;
+      const insertedUuid = (n: number) => `6a678e27-0000-4000-8000-00000000010${n}`;
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.Editor.getPage": () => json({ id: 1, uuid: PAGE_UUID, title: "Page" }),
+        "logseq.Editor.getPageBlocksTree": () => json([]),
+        "logseq.Editor.appendBlockInPage": () => json({ id: 5, uuid: ANCHOR_UUID, title: "First" }),
+        "logseq.Editor.insertBlock": () => {
+          inserted += 1;
+          return json({ id: 10 + inserted, uuid: insertedUuid(inserted), title: "x" });
+        },
+        "logseq.Editor.updateBlock": () => handlerError("boom"),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const error = (await ops
+        .createBlocks("Page", [{ content: "First" }, { content: "Plain" }, { content: BLOCK_REF }])
+        .catch((e: unknown) => e)) as Error;
+
+      expect(error.message).toContain(insertedUuid(2));
+      expect(error.message).toMatch(/1 other block\(s\) from this write are also already there/);
+      expect(error.message).toContain(insertedUuid(1));
     });
   });
 

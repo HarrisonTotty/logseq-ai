@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   collectPageRefTitles,
   collectRefUuids,
+  hasBlockRef,
   hasRefMarkup,
   isUuid,
   replaceRefUuids,
@@ -124,6 +125,29 @@ describe("hasRefMarkup", () => {
     ["a lone hash", "Issue # 42"],
   ])("is false for %s", (_label, content) => {
     expect(hasRefMarkup([{ content }])).toBe(false);
+  });
+});
+
+describe("hasBlockRef", () => {
+  // Only this form gets a :block/refs edge from a re-save, so only this form
+  // is worth the extra request.
+  it.each([
+    ["a block reference", `See ((${MATROID}))`],
+    ["an upper-case uuid", `See ((${MATROID.toUpperCase()}))`],
+    ["a reference mid-sentence", `Per ((${MATROID})), and [[${POLYTOPE}]] too`],
+  ])("is true for %s", (_label, content) => {
+    expect(hasBlockRef(content)).toBe(true);
+  });
+
+  it.each([
+    ["plain text", "Nothing to link here"],
+    ["a page reference by uuid", `See [[${MATROID}]]`],
+    ["a tag", "Tagged #Matroid"],
+    ["double parentheses around a non-uuid", "((not a uuid))"],
+    ["padding inside the parentheses", `(( ${MATROID} ))`],
+    ["single parentheses", `(${MATROID})`],
+  ])("is false for %s", (_label, content) => {
+    expect(hasBlockRef(content)).toBe(false);
   });
 });
 

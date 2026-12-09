@@ -52,6 +52,7 @@ import { escapeQueryString, assertUuid, isUuid, truncate, epochMsToIso } from ".
 import {
   collectPageRefTitles,
   collectRefUuids,
+  hasBlockRef,
   hasRefMarkup,
   replaceRefUuids,
   rewritePageRefs,
@@ -684,6 +685,7 @@ export class LogseqOperations {
         const appended = await this.client.appendBlockInPage(page.uuid, content);
         this.throwOnError(appended, `Add content to page "${options.pageName}"`);
         blocksCreated++;
+        if (appended.data) await this.linkBlockRefs(appended.data, content);
       }
 
       if (!options.blocks || options.blocks.length === 0) {
@@ -1434,6 +1436,12 @@ export class LogseqOperations {
    *
    * @throws {LogseqValidationError} If neither or both of pageName and parentBlockUuid are given
    *
+   * @remarks
+   * `[[Title]]` references are resolved to uuids before the write (see
+   * {@link resolvePageRefs}), and a block holding a `((uuid))` block reference
+   * is saved a second time so the referenced block gets its backlink (see
+   * {@link linkBlockRefs}).
+   *
    * @example
    * ```typescript
    * const block = await ops.createBlock({ pageName: "My Notes", content: "New thought" });
@@ -1475,6 +1483,10 @@ export class LogseqOperations {
     }
 
     const block = result.data;
+
+    // Straight after the insert, before tags and properties: this replays the
+    // insert-then-save sequence verified on Logseq 2.0.4.
+    await this.linkBlockRefs(block, content);
 
     for (const tag of options.tags ?? []) {
       const tagResult = await this.client.addBlockTag(block.uuid, tag);
@@ -1546,6 +1558,7 @@ export class LogseqOperations {
       );
     }
 
+    await this.linkBlockRefs(result.data, resolved);
     return result.data;
   }
 
@@ -1634,8 +1647,9 @@ export class LogseqOperations {
    * help the batch path, and rewriting a corrupted block afterwards cannot
    * repair it: its text already names the fresh uuid. The single-block editor
    * calls parse page references and tags properly, so they get the resolved
-   * tree. (A `((block))` reference gets its `:block/refs` edge from neither
-   * insert path; only re-saving the block with `updateBlock` adds it.)
+   * tree. A `((block))` reference gets its `:block/refs` edge from neither
+   * insert path, so each block holding one is re-saved straight after its
+   * insert (see {@link linkBlockRefs}).
    *
    * @internal
    */
@@ -1688,6 +1702,8 @@ export class LogseqOperations {
       roots.push(block);
       target = block.uuid;
       after = true;
+
+      await this.linkBlockRefs(block, node.content, all);
 
       const children = await this.insertNodes(block.uuid, node.children ?? [], false);
       all.push(...children.all);
@@ -1768,6 +1784,58 @@ export class LogseqOperations {
     }
 
     return null;
+  }
+
+  /**
+   * Re-saves a just-inserted block whose text holds a `((uuid))` block
+   * reference, so Logseq records the reference.
+   *
+   * @param block - The block the insert returned
+   * @param content - The exact text that was inserted
+   * @param written - Every block this call has written so far, this one
+   * included; named in the error so a failure can be repaired in place
+   * @throws {LogseqError} If the re-save fails; the block itself stays written
+   *
+   * @remarks
+   * On Logseq 2.0.4 the single-block inserts - `appendBlockInPage`,
+   * `insertBlock` and `prependBlockInPage`, which all go through the API's
+   * `insert_block` - store `((uuid))` text but no `:block/refs` edge. The
+   * referenced block then shows no backlink, and `get_block_backlinks` and
+   * every `:block/refs` query miss the reference. Saving the block again with
+   * the same text through `updateBlock` adds the edge.
+   *
+   * Every single-block write path calls this right after its insert, so the
+   * workaround lives in one place. Page references and tags already get their
+   * edges from the insert, so text without a block reference costs no extra
+   * request.
+   *
+   * @internal
+   */
+  protected async linkBlockRefs(
+    block: Block,
+    content: string,
+    written: Block[] = [block]
+  ): Promise<void> {
+    if (!hasBlockRef(content)) return;
+
+    const result = await this.client.updateBlock(block.uuid, content);
+    if (result.success) return;
+
+    const error = this.toError(result, `Save the ((block)) reference in block "${block.uuid}"`);
+    error.message +=
+      ` The block was written and is still there (uuid ${block.uuid}), but its ` +
+      `reference may not be recorded, so the referenced block may show no backlink ` +
+      `to it. Re-save it with update_block using the same content rather than ` +
+      `writing it again.`;
+
+    const others = written.filter((b) => b.uuid !== block.uuid);
+    if (others.length > 0) {
+      error.message +=
+        ` ${others.length} other block(s) from this write are also already there ` +
+        `(${others.map((b) => b.uuid).join(", ")}).`;
+    }
+
+    throw error;
   }
 
   /**

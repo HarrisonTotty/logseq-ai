@@ -184,6 +184,21 @@ describe("LogseqOperations - journals and discovery", () => {
       const append = calls.find((c) => c.method === "logseq.Editor.appendBlockInPage");
       expect(append?.args).toEqual(["journal-uuid", "Note"]);
     });
+
+    it("re-saves a note holding a block reference so it gets a backlink", async () => {
+      const content = "Re ((6a678e27-0000-4000-8000-000000000030))";
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": [["Jul 27th, 2026", "journal-uuid"]],
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "journal-uuid", title: "j" }),
+        "logseq.Editor.appendBlockInPage": { id: 9, uuid: "new-block", title: content },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.appendToToday(content);
+
+      const resaves = calls.filter((c) => c.method === "logseq.Editor.updateBlock");
+      expect(resaves.map((c) => c.args)).toEqual([["new-block", content]]);
+    });
   });
 
   describe("getRecentJournals", () => {

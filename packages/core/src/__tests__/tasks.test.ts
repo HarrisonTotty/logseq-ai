@@ -266,6 +266,26 @@ describe("task operations", () => {
       expect(task).toMatchObject({ uuid: "task-uuid", status: "Todo" });
     });
 
+    // The insert stores ((uuid)) text without a :block/refs edge; the re-save
+    // adds it, and runs before the Task tag so it replays the verified sequence.
+    it("re-saves a task holding a block reference before tagging it", async () => {
+      const content = "Follow up on ((6a678e27-0000-4000-8000-000000000030))";
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.appendBlockInPage": { id: 1, uuid: "task-uuid", title: content },
+        "logseq.DB.datascriptQuery": mockIdentResolutionResult,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createTask({ pageName: "Project", content });
+
+      const methods = calls.map((c) => c.method);
+      const resave = calls.find((c) => c.method === "logseq.Editor.updateBlock");
+      expect(resave?.args).toEqual(["task-uuid", content]);
+      expect(methods.indexOf("logseq.Editor.updateBlock")).toBeLessThan(
+        methods.indexOf("logseq.Editor.addBlockTag")
+      );
+    });
+
     it("does not put a TODO prefix in the block text", async () => {
       const { fetchImpl, calls } = stubFetch({
         "logseq.Editor.appendBlockInPage": { id: 1, uuid: "task-uuid", title: "Write docs" },

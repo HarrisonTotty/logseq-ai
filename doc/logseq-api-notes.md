@@ -180,8 +180,8 @@ Markdown, so:
   therefore not a fix.
 - **`#tag` fails the whole call** with `DB write failed with invalid data`.
 - **`((block-uuid))` keeps its text but gets no `:block/refs` edge.** The
-  single-block inserts (`appendBlockInPage`, `insertBlock`) do not add it
-  either; only re-saving the block with `updateBlock` does.
+  single-block inserts do not add it either; only re-saving the block with
+  `updateBlock` does (see [Block references need a second save](#block-references-need-a-second-save)).
 - Markdown links such as `[#label](https://…)`, inline code, and `## headings`
   batch fine.
 
@@ -192,8 +192,45 @@ already names the fresh uuid. Rewrite it from the original content instead.
 contains reference markup (`[[`, `((`, or a `#tag`), it writes the tree one
 block at a time with `insertBlock`, after resolving `[[Title]]` to `[[uuid]]`.
 Trees without references still take the fast batch path. Page references and
-tags written this way get real edges; block references still do not (see
-above), which `createBlocks` does not yet work around.
+tags written this way get real edges; block references get theirs from a
+second save, described next.
+
+## Block references need a second save
+
+`appendBlockInPage`, `prependBlockInPage` and `insertBlock` store a block
+containing `((block-uuid))` with the text intact but **no `:block/refs` edge**
+to the referenced block. The reference renders, but the referenced block shows
+no backlink, and `get_block_backlinks` or any `:block/refs` query misses it.
+`[[page]]` references and `#tags` in the same block do get their edges.
+(Verified on Logseq 2.0.4 for `appendBlockInPage` and `insertBlock`. In the
+bundled source `appendBlockInPage` and `prependBlockInPage` both delegate to
+the API's `insert_block`, so the prepend variant shares the behaviour.)
+
+Saving the block again with the same text adds the edge:
+
+```json
+{ "method": "logseq.Editor.updateBlock", "args": ["<block-uuid>", "See ((<target-uuid>))"] }
+```
+
+`LogseqOperations` does this in one place (`linkBlockRefs`). Every
+single-block write path re-saves a block straight after its insert when its
+text holds a `((uuid))` reference, before any tags or properties are applied:
+`createBlock`, the per-block path of `createBlocks` and `insertBlockTree`,
+`prependBlock`, and a new page's initial `content` - and through them
+`append_to_today`, `create_task` and template instantiation. The re-save sends
+the exact text that was inserted, with `[[Title]]` already resolved to
+`[[uuid]]`. Blocks without a block reference cost no extra request. Only
+Logseq's own block-reference form counts: `((` + a uuid + `))`, nothing else
+inside the parentheses.
+
+If the re-save fails, the error names the block, which is already written.
+Re-save it with `update_block` and the same text rather than creating it again.
+
+In the bundled source, `updateBlock` goes through the editor's
+`save-block-if-changed!`, which skips a save whose text equals the block's
+current title. The live check above still showed the edge being added, but
+this is the first thing to re-test if backlinks go missing after a Logseq
+upgrade.
 
 ## Child inserts land *before* existing children
 

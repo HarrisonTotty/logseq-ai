@@ -425,6 +425,11 @@ timeout cannot leave a half-built page behind. If a title cannot be resolved,
 that tree falls back to one insert per block, which resolves references itself
 at the cost of atomicity.
 
+Block references are written as `((block-uuid))`. Logseq's single-block inserts
+store them without the reference edge, so the referenced block would show no
+backlink; every block holding one is saved a second time right after it is
+created, which adds the edge (`get_block_backlinks` then finds it).
+
 Reads go the other way: `get_page` and friends render `[[uuid]]` back as
 `[[Page Title]]`, resolving every reference on the page in one query. A uuid
 whose page cannot be named is left as-is rather than dropped.
