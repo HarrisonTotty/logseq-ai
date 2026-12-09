@@ -64,6 +64,35 @@ export const TAG_CLASS_IDENT = ":logseq.class/Tag";
 /** `:db/ident` of the Root tag, which a tag extends until it is given a parent. */
 export const ROOT_TAG_IDENT = ":logseq.class/Root";
 
+/**
+ * Built-in tags Logseq hides when it shows a node's tags (its
+ * `internal-tags`): the ones that only say what kind of entity a node is.
+ */
+export const INTERNAL_TAG_IDENTS: readonly string[] = [
+  ":logseq.class/Page",
+  ":logseq.class/Property",
+  ":logseq.class/Tag",
+  ":logseq.class/Root",
+  ":logseq.class/Asset",
+];
+
+/**
+ * Built-in tags that decide what kind of node something is, and that the
+ * tag tools therefore never add or remove.
+ *
+ * @remarks
+ * Logseq's `internal-tags` plus its `private-tags` (Journal, Whiteboard,
+ * Pdf-annotation). Per the 2.0.4 source, Logseq refuses most of them as a
+ * node's tag ("Can't set tag with built-in #Journal"), and treats adding or
+ * removing #Page as turning a block into a page or a page into a block.
+ */
+export const STRUCTURAL_TAG_IDENTS: readonly string[] = [
+  ...INTERNAL_TAG_IDENTS,
+  ":logseq.class/Journal",
+  ":logseq.class/Whiteboard",
+  ":logseq.class/Pdf-annotation",
+];
+
 /** A tag's parent tags (many-valued). */
 export const TAG_EXTENDS_PROPERTY_IDENT = ":logseq.property.class/extends";
 

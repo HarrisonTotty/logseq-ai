@@ -71,6 +71,15 @@ import {
 // =============================================================================
 
 /**
+ * A live tag without its schema, as loaded by {@link loadTagRefs}.
+ * @internal
+ */
+export interface TagRef extends SchemaEntityRef {
+  id: number;
+  namespace: SchemaNamespace;
+}
+
+/**
  * A live tag as loaded by {@link loadSchemaGraph}.
  *
  * @remarks
@@ -79,9 +88,7 @@ import {
  *
  * @internal
  */
-export interface TagEntity extends SchemaEntityRef {
-  id: number;
-  namespace: SchemaNamespace;
+export interface TagEntity extends TagRef {
   parentIds: number[];
   propertyIds: number[];
   description?: string | undefined;
@@ -141,6 +148,49 @@ const TAG_PROPERTIES = TAG_PROPERTIES_PROPERTY_IDENT;
 const ALLOWED_TAGS = PROPERTY_CLASSES_PROPERTY_IDENT;
 const DESCRIPTION = DESCRIPTION_PROPERTY_IDENT;
 
+/** Every live tag, as `[id uuid ident title]` rows. @internal */
+const TAGS_QUERY = `
+  [:find ?t ?uuid ?ident ?title
+   :where
+   [?t :block/tags ?c]
+   [?c :db/ident ${TAG_CLASS_IDENT}]
+   [?t :db/ident ?ident-kw]
+   [(str ?ident-kw) ?ident]
+   [?t :block/uuid ?uuid]
+   [?t :block/title ?title]
+   ${notRecycled("?t")}]
+`;
+
+/** Reads a {@link TAGS_QUERY} row. @internal */
+function tagRefFromRow([id, uuid, ident, title]: unknown[]): TagRef {
+  return {
+    id: Number(id),
+    uuid: String(uuid),
+    ident: String(ident),
+    title: String(title),
+    namespace: tagNamespace(String(ident)),
+  };
+}
+
+/**
+ * Loads every live tag, without parents, properties or descriptions.
+ *
+ * @remarks
+ * One query, for callers that only need to resolve tags and name them;
+ * {@link loadSchemaGraph} loads the full schema in six.
+ *
+ * @internal
+ */
+export async function loadTagRefs(ops: LogseqOperations): Promise<{ tags: Map<number, TagRef> }> {
+  const rows = await ops.query(TAGS_QUERY);
+  const tags = new Map<number, TagRef>();
+  for (const row of rows) {
+    const tag = tagRefFromRow(row);
+    tags.set(tag.id, tag);
+  }
+  return { tags };
+}
+
 /**
  * Loads every live tag and property together with its schema.
  *
@@ -155,17 +205,7 @@ const DESCRIPTION = DESCRIPTION_PROPERTY_IDENT;
 export async function loadSchemaGraph(ops: LogseqOperations): Promise<SchemaGraph> {
   const [tagRows, propertyRows, extendsRows, tagPropertyRows, allowedRows, descriptionRows] =
     await Promise.all([
-      ops.query(`
-        [:find ?t ?uuid ?ident ?title
-         :where
-         [?t :block/tags ?c]
-         [?c :db/ident ${TAG_CLASS_IDENT}]
-         [?t :db/ident ?ident-kw]
-         [(str ?ident-kw) ?ident]
-         [?t :block/uuid ?uuid]
-         [?t :block/title ?title]
-         ${notRecycled("?t")}]
-      `),
+      ops.query(TAGS_QUERY),
       ops.query(`
         [:find ?p ?uuid ?ident ?title ?type ?cardinality
          :where
@@ -211,15 +251,12 @@ export async function loadSchemaGraph(ops: LogseqOperations): Promise<SchemaGrap
   const allowed = edges(allowedRows);
 
   const tags = new Map<number, TagEntity>();
-  for (const [id, uuid, ident, title] of tagRows) {
+  for (const row of tagRows) {
+    const ref = tagRefFromRow(row);
     const tag: TagEntity = {
-      id: Number(id),
-      uuid: String(uuid),
-      ident: String(ident),
-      title: String(title),
-      namespace: tagNamespace(String(ident)),
-      parentIds: parents.get(Number(id)) ?? [],
-      propertyIds: tagProperties.get(Number(id)) ?? [],
+      ...ref,
+      parentIds: parents.get(ref.id) ?? [],
+      propertyIds: tagProperties.get(ref.id) ?? [],
     };
     const description = descriptions.get(tag.id);
     if (description !== undefined) tag.description = description;
@@ -314,7 +351,11 @@ function resolveIn<T extends SchemaEntityRef>(
  * @throws {LogseqValidationError} If the title is ambiguous
  * @internal
  */
-export function resolveTag(graph: SchemaGraph, ref: string, field = "tag"): TagEntity {
+export function resolveTag<T extends TagRef>(
+  graph: { tags: ReadonlyMap<number, T> },
+  ref: string,
+  field = "tag"
+): T {
   return resolveIn(graph.tags.values(), ref, "tag", tagNamespace, field);
 }
 
@@ -726,7 +767,7 @@ function ancestorsOf(graph: SchemaGraph, tagId: number): Set<number> {
  * Raises the error for a write that reported success but did not read back.
  * @internal
  */
-function readBackFailure(what: string, problems: string[], method: string): LogseqApiError {
+export function readBackFailure(what: string, problems: string[], method: string): LogseqApiError {
   return new LogseqApiError(
     `${what} reported success, but reading it back shows ${problems.join("; ")}.`,
     method
@@ -831,7 +872,7 @@ function propertyProblems(
  * whole call.
  * @internal
  */
-function annotate(error: unknown, done: string[], advice: string): never {
+export function annotate(error: unknown, done: string[], advice: string): never {
   if (error instanceof Error && done.length > 0) {
     error.message += ` Already done before this failed: ${done.join("; ")}. ${advice}`;
   }

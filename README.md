@@ -353,6 +353,8 @@ the fix is to repair the page rather than write it again.
 | `create_property` | Create a user property with type, cardinality, allowed tags (node properties) and a description |
 | `update_property` | Change a property's description or allowed tags (`set`, or `add`/`remove`); change its type or cardinality only while no node holds a value |
 | `delete_property` | Delete a user or plugin-namespace property, detaching it from its tags first; refused for built-ins, and while any node holds a value unless `force` removes the values first |
+| `add_tags` | Add existing tags to a page (by title or uuid) or block (by uuid); unknown tags are refused, never created |
+| `remove_tags` | Remove tags from a page or block; tags it doesn't have are skipped, and an inline `#Tag` left in a block's text is reported |
 
 Tags and properties are resolved by title (case-insensitive), ident or uuid;
 an ambiguous title is refused, and when a user and a plugin-namespace entity
@@ -366,6 +368,15 @@ refuses while any node (recycled ones included) holds a value for it.
 bin or erased it; while it sits in the bin, its title stays reserved. Built-in
 tags such as Task are not rewritten to detach it: Logseq's delete drops their
 entry, and the result says if one was left behind.
+
+`add_tags` and `remove_tags` take a page title (an ambiguous one is refused)
+or a page or block uuid, and tags by title, `#Tag`, ident or uuid. All tags
+are resolved before anything is written, so one unknown tag fails the whole
+call. The built-in tags that decide what a node is (Page, Journal, Tag,
+Property, ...) are never added or removed; other built-ins such as Task are
+fine. Removing a tag does not edit a block's text: if the text still holds
+the tag inline, Logseq may restore it the next time the block is saved, and
+the result says so.
 
 #### Example: Creating Structured Content
 

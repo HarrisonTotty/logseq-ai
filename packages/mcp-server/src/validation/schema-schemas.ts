@@ -114,3 +114,14 @@ export const deletePropertySchema = z.object({
   title: z.string().trim().min(1, "Property title, ident or uuid is required"),
   force: z.boolean().optional(),
 });
+
+/**
+ * add_tags / remove_tags - a target and at least one tag.
+ *
+ * @remarks
+ * The target is a page title or a page or block uuid; core tells them apart.
+ */
+export const nodeTagsSchema = z.object({
+  target: z.string().trim().min(1, "A page title or a page or block uuid is required"),
+  tags: z.array(ref).min(1, "Pass at least one tag"),
+});

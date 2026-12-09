@@ -8,7 +8,15 @@
 
 import { vi } from "vitest";
 import type { Mock } from "vitest";
-import type { LogseqOperations, Page, Block, Task, TagInfo, PropertyInfo } from "@logseq-ai/core";
+import type {
+  LogseqOperations,
+  Page,
+  Block,
+  Task,
+  TagInfo,
+  PropertyInfo,
+  NodeTagsResult,
+} from "@logseq-ai/core";
 
 export const PAGE: Page = {
   id: 1,
@@ -53,6 +61,15 @@ export const TAG: TagInfo = {
     },
   ],
   description: "People I work with",
+};
+
+/** What add_tags returns for tagging {@link PAGE} with {@link TAG}. */
+export const NODE_TAGS: NodeTagsResult = {
+  node: { uuid: PAGE.uuid, title: PAGE.title, kind: "page" },
+  changed: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
+  unchanged: [],
+  tags: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
+  notes: [],
 };
 
 export const PROPERTY: PropertyInfo = {
@@ -192,6 +209,8 @@ export function makeStubOps(): StubOps {
       detachedFrom: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
       notes: [],
     }),
+    addTags: vi.fn().mockResolvedValue(NODE_TAGS),
+    removeTags: vi.fn().mockResolvedValue({ ...NODE_TAGS, tags: [] }),
   };
 
   return stub as unknown as StubOps;

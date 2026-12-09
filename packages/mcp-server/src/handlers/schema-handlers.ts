@@ -3,7 +3,13 @@
  * @module
  */
 
-import type { LogseqOperations, PropertyInfo, SchemaEntityRef, TagInfo } from "@logseq-ai/core";
+import type {
+  LogseqOperations,
+  NodeTagsResult,
+  PropertyInfo,
+  SchemaEntityRef,
+  TagInfo,
+} from "@logseq-ai/core";
 import type { ToolResult } from "../types.js";
 import { validate } from "../validation/index.js";
 import {
@@ -14,6 +20,7 @@ import {
   createPropertySchema,
   updatePropertySchema,
   deletePropertySchema,
+  nodeTagsSchema,
 } from "../validation/schema-schemas.js";
 
 /** Joins entity titles for display. */
@@ -69,6 +76,25 @@ function emptyHint(
 const text = (lines: string[]): ToolResult => ({
   content: [{ type: "text", text: lines.join("\n") }],
 });
+
+/** Renders the outcome of add_tags or remove_tags. */
+export function renderNodeTags(result: NodeTagsResult, mode: "add" | "remove"): string[] {
+  const { node } = result;
+  const label =
+    node.kind === "page" ? `page "${node.title}" (uuid ${node.uuid})` : `block ${node.uuid}`;
+  const adding = mode === "add";
+  return [
+    result.changed.length > 0
+      ? `✅ ${adding ? "Added" : "Removed"} ${titles(result.changed)} ` +
+        `${adding ? "to" : "from"} ${label}`
+      : `ℹ️ Nothing changed on ${label}`,
+    ...(result.unchanged.length > 0
+      ? [`${adding ? "Already tagged" : "Not tagged with"}: ${titles(result.unchanged)}`]
+      : []),
+    `Tags now: ${result.tags.length > 0 ? titles(result.tags) : "(none)"}`,
+    ...result.notes.map((note) => `⚠️ ${note}`),
+  ];
+}
 
 export async function handleSchemaTools(
   ops: LogseqOperations,
@@ -182,6 +208,16 @@ export async function handleSchemaTools(
             `"${property.title}" is free again.`,
         ...result.notes.map((note) => `⚠️ ${note}`),
       ]);
+    }
+
+    case "add_tags": {
+      const { target, tags } = validate(nodeTagsSchema, args);
+      return text(renderNodeTags(await ops.addTags({ target, tags }), "add"));
+    }
+
+    case "remove_tags": {
+      const { target, tags } = validate(nodeTagsSchema, args);
+      return text(renderNodeTags(await ops.removeTags({ target, tags }), "remove"));
     }
 
     default:

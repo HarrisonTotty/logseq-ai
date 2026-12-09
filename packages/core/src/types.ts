@@ -819,6 +819,54 @@ export interface DeleteSchemaPropertyResult {
 }
 
 /**
+ * Options for adding tags to, or removing them from, a page or block.
+ */
+export interface NodeTagsOptions {
+  /**
+   * The page, by title (case-insensitive) or uuid, or the block, by uuid.
+   * `[[Title]]` and `((uuid))` are accepted too.
+   */
+  target: string;
+  /**
+   * Tags by title (case-insensitive), ident or uuid; a leading `#` is
+   * ignored. They must already exist.
+   */
+  tags: string[];
+}
+
+/**
+ * The page or block whose tags were changed.
+ */
+export interface TaggedNode {
+  /** Stable identifier */
+  uuid: string;
+  /** Page title, or block text as stored (references as `[[uuid]]`) */
+  title: string;
+  kind: "page" | "block";
+}
+
+/**
+ * Result of adding or removing tags.
+ */
+export interface NodeTagsResult {
+  node: TaggedNode;
+  /** Tags this call added (`add_tags`) or removed (`remove_tags`) */
+  changed: SchemaEntityRef[];
+  /**
+   * Requested tags that needed nothing: already on the node when adding, not
+   * on it when removing
+   */
+  unchanged: SchemaEntityRef[];
+  /**
+   * The node's tags as read back, sorted by title, without the built-in ones
+   * Logseq hides (Page, Tag, Property, Root, Asset)
+   */
+  tags: SchemaEntityRef[];
+  /** Things the caller should know */
+  notes: string[];
+}
+
+/**
  * A page sitting in Logseq's recycle bin.
  */
 export interface DeletedPage {

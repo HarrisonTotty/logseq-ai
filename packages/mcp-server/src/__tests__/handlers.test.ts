@@ -14,7 +14,7 @@ import {
   LogseqValidationError,
 } from "@logseq-ai/core";
 import { handleToolCall } from "../handlers/index.js";
-import { makeStubOps, PAGE, BLOCK, TASK, TAG, PROPERTY } from "./stub-ops.js";
+import { makeStubOps, PAGE, BLOCK, TASK, TAG, PROPERTY, NODE_TAGS } from "./stub-ops.js";
 import type { StubOps } from "./stub-ops.js";
 
 /** Runs a tool and returns its single text payload. */
@@ -908,6 +908,86 @@ describe("Schema handlers", () => {
     expect(missing.isError).toBe(true);
     expect(badForce.isError).toBe(true);
     expect(ops.deleteProperty).not.toHaveBeenCalled();
+  });
+
+  it("maps add_tags arguments and reports the tags added", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "add_tags", {
+      target: " Meeting Notes ",
+      tags: [" Person "],
+    });
+
+    expect(ops.addTags).toHaveBeenCalledWith({ target: "Meeting Notes", tags: ["Person"] });
+    expect(text).toBe(
+      `✅ Added Person to page "Meeting Notes" (uuid ${PAGE.uuid})\nTags now: Person`
+    );
+  });
+
+  it("names a block by uuid and lists tags it already had", async () => {
+    const ops = makeStubOps();
+    ops.addTags.mockResolvedValue({
+      ...NODE_TAGS,
+      node: { uuid: BLOCK.uuid, title: "a block", kind: "block" },
+      changed: [],
+      unchanged: [{ uuid: TAG.uuid, ident: TAG.ident, title: "Person" }],
+      notes: ["Nothing needed to change: the block already has every tag asked for."],
+    });
+    const text = await callText(ops, "add_tags", { target: BLOCK.uuid, tags: ["Person"] });
+
+    expect(text).toContain(`ℹ️ Nothing changed on block ${BLOCK.uuid}`);
+    expect(text).toContain("Already tagged: Person");
+    expect(text).toContain("⚠️ Nothing needed to change");
+  });
+
+  it("maps remove_tags and reports removed, missing and inline tags", async () => {
+    const ops = makeStubOps();
+    ops.removeTags.mockResolvedValue({
+      node: { uuid: BLOCK.uuid, title: "a block", kind: "block" },
+      changed: [{ uuid: TAG.uuid, ident: TAG.ident, title: "Person" }],
+      unchanged: [{ uuid: "u", ident: ":user.class/Team-x", title: "Team" }],
+      tags: [],
+      notes: ["The block's text still contains the inline tag #Person."],
+    });
+    const text = await callText(ops, "remove_tags", {
+      target: BLOCK.uuid,
+      tags: ["Person", "Team"],
+    });
+
+    expect(ops.removeTags).toHaveBeenCalledWith({ target: BLOCK.uuid, tags: ["Person", "Team"] });
+    expect(text).toContain(`✅ Removed Person from block ${BLOCK.uuid}`);
+    expect(text).toContain("Not tagged with: Team");
+    expect(text).toContain("Tags now: (none)");
+    expect(text).toContain("⚠️ The block's text still contains the inline tag #Person.");
+  });
+
+  it.each(["add_tags", "remove_tags"])(
+    "refuses %s without a target or with no tags",
+    async (name) => {
+      const ops = makeStubOps();
+      const results = await Promise.all([
+        handleToolCall(ops, name, { tags: ["Person"] }),
+        handleToolCall(ops, name, { target: "  ", tags: ["Person"] }),
+        handleToolCall(ops, name, { target: "Meeting Notes", tags: [] }),
+        handleToolCall(ops, name, { target: "Meeting Notes", tags: "Person" }),
+        handleToolCall(ops, name, { target: "Meeting Notes", tags: [""] }),
+      ]);
+
+      expect(results.every((result) => result.isError)).toBe(true);
+      expect(ops.addTags).not.toHaveBeenCalled();
+      expect(ops.removeTags).not.toHaveBeenCalled();
+    }
+  );
+
+  it("surfaces core's refusal of an unknown tag", async () => {
+    const ops = makeStubOps();
+    ops.addTags.mockRejectedValue(new LogseqNotFoundError("tag", '"Persn"'));
+    const result = await handleToolCall(ops, "add_tags", {
+      target: "Meeting Notes",
+      tags: ["Persn"],
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('tag not found: "Persn"');
   });
 });
 

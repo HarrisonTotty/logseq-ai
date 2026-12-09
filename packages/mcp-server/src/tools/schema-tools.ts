@@ -5,8 +5,8 @@
  * In a DB graph tags (classes) and properties are entities with a schema of
  * their own: a tag has parent tags and attached properties, a property has a
  * type, a cardinality and - for node properties - the tags its values must
- * carry. These tools read and edit that schema; they never create tags or
- * properties implicitly.
+ * carry. These tools read and edit that schema, and put tags on pages and
+ * blocks or take them off; they never create tags or properties implicitly.
  *
  * @module
  */
@@ -56,6 +56,21 @@ const cardinality = {
   enum: ["one", "many"],
   description: "Whether a node holds one value or many. checkbox and datetime can only be 'one'.",
 };
+
+const nodeTarget = {
+  type: "string" as const,
+  description:
+    "The page, by title (case-insensitive) or uuid, or the block, by uuid. '[[Title]]' and " +
+    "'((uuid))' are accepted too. An ambiguous page title is refused; pass the uuid then.",
+};
+
+const nodeTags = (what: string) => ({
+  type: "array" as const,
+  items: { type: "string" as const },
+  description:
+    `${what}, by title (case-insensitive), ident or uuid; a leading '#' is ignored. They ` +
+    `must already exist - unknown tags are refused, never created (use create_tag).`,
+});
 
 export const schemaTools: Tool[] = [
   {
@@ -197,6 +212,34 @@ export const schemaTools: Tool[] = [
         },
       },
       required: ["title"],
+    },
+  },
+  {
+    name: "add_tags",
+    description:
+      "Add existing tags (classes) to a page or block, e.g. tag a page #Person. Tags must " +
+      "already exist: an unknown tag fails the whole call and nothing is created - create it " +
+      "first with create_tag. Tags the node already has are left alone. Logseq's built-in " +
+      "structural tags (Page, Journal, Tag, Property, ...) can't be added. The node's tags " +
+      "are read back and verified.",
+    inputSchema: {
+      type: "object",
+      properties: { target: nodeTarget, tags: nodeTags("Tags to add") },
+      required: ["target", "tags"],
+    },
+  },
+  {
+    name: "remove_tags",
+    description:
+      "Remove tags from a page or block. Tags the node doesn't have are skipped and reported; " +
+      "unknown tags are refused. Logseq's built-in structural tags (Page, Journal, Tag, " +
+      "Property, ...) can't be removed. Only the tag goes: if a block's text still contains " +
+      "it inline (#Tag), the result says so, because Logseq may add the tag back when that " +
+      "text is next saved. The node's tags are read back and verified.",
+    inputSchema: {
+      type: "object",
+      properties: { target: nodeTarget, tags: nodeTags("Tags to remove") },
+      required: ["target", "tags"],
     },
   },
 ];

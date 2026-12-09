@@ -204,8 +204,8 @@ checkmark.
 ## Tag and property schema
 
 Behaviour the schema tools (`list_tags`, `create_tag`, `update_tag`,
-`list_properties`, `create_property`, `update_property`, `delete_property`)
-rely on. Verified
+`list_properties`, `create_property`, `update_property`, `delete_property`,
+`add_tags`, `remove_tags`) rely on. Verified
 live on 2.0.4 unless marked **(source)**: read from the 2.0.4 app bundle
 but not yet exercised over HTTP.
 
@@ -380,6 +380,37 @@ Tags are dealt with before the delete:
   retraction the entry goes with the property. Under recycling it stays,
   pointing at the recycled property, which listings skip, and the result says
   so in `notes`.
+
+### Tagging pages and blocks: `addBlockTag` / `removeBlockTag`
+
+- `addBlockTag(nodeUuid, tagUuid)` and `removeBlockTag(nodeUuid, tagUuid)`
+  work on pages and blocks alike. `add_tags` / `remove_tags` resolve both
+  sides first and pass uuids. **(source)** The tag may also be an ident or a
+  title, but a bare title is first read as an ident in the caller's plugin
+  namespace.
+- **(source)** `addBlockTag` does nothing, and reports nothing, when the node
+  does not exist (`(when (and tag block) ...)`); a tag that is not a class
+  fails with "Not a tag". The write itself is
+  `set-block-property! node :block/tags tagId`, whose validation refuses
+  tagging a built-in entity ("Can't add tag on built-in ...") and Logseq's
+  private tags (Tag, Property, Asset, Journal, Whiteboard, Pdf-annotation:
+  "Can't set tag with built-in #..."); adding #Page turns a block into a page.
+  Those refusals are raised as UI notifications, which need not reach an HTTP
+  caller, so the tools refuse such targets and tags themselves (the built-in
+  check is `:logseq.property/built-in?`) and read `:block/tags` back:
+  `[:find ?t :where [?n :block/uuid #uuid "<uuid>"] [?n :block/tags ?t]]`.
+- **(source)** `removeBlockTag` retracts the one `:block/tags` datom
+  (`batch-delete-property-value!`), after a validation that refuses removing
+  tags from built-ins and removing private tags. Removing #Page is refused
+  for a top-level page, but from a page nested under another page it turns
+  the page into a block. It does not touch the node's text.
+- **(source)** An inline tag is stored in a block's text as `#[[<tag uuid>]]`,
+  and Logseq derives `:block/tags` from the text when the block is saved. A
+  tag removed with `removeBlockTag` whose inline form is still in the text can
+  therefore come back on the next edit; `remove_tags` reports that case.
+- **(source)** Two live pages may share a title when they carry different
+  tags ("Apple #Company", "Apple #Fruit"), so a page title can be ambiguous;
+  `add_tags` / `remove_tags` refuse an ambiguous title and want the uuid.
 
 ### Counting
 

@@ -43,6 +43,7 @@ import {
   createPropertySchema,
   updatePropertySchema,
   deletePropertySchema,
+  nodeTagsSchema,
 } from "../validation/schema-schemas.js";
 
 describe("Validation Utilities", () => {
@@ -756,6 +757,20 @@ describe("Schema Schemas", () => {
     expect(() => deletePropertySchema.parse({ title: "memberOf", force: "true" })).toThrow();
     expect(deletePropertySchema.parse({ title: " memberOf " })).toEqual({ title: "memberOf" });
     expect(deletePropertySchema.parse({ title: "memberOf", force: true }).force).toBe(true);
+  });
+
+  it("requires a target and at least one non-empty tag for add/remove tags", () => {
+    expect(() => nodeTagsSchema.parse({ tags: ["Person"] })).toThrow();
+    expect(() => nodeTagsSchema.parse({ target: " ", tags: ["Person"] })).toThrow();
+    expect(() => nodeTagsSchema.parse({ target: "John Doe", tags: [] })).toThrow(
+      /at least one tag/
+    );
+    expect(() => nodeTagsSchema.parse({ target: "John Doe", tags: [" "] })).toThrow();
+    expect(() => nodeTagsSchema.parse({ target: "John Doe", tags: "Person" })).toThrow();
+    expect(nodeTagsSchema.parse({ target: " John Doe ", tags: [" #Person "] })).toEqual({
+      target: "John Doe",
+      tags: ["#Person"],
+    });
   });
 });
 

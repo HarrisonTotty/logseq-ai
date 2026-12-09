@@ -8,6 +8,7 @@
  * - Link discovery (findRelatedPages, getBlockBacklinks)
  * - Templates (listTemplates, createPageFromTemplate, ...)
  * - Schema (listTags, createTag, listProperties, createProperty, deleteProperty, ...)
+ * - Tagging pages and blocks (addTags, removeTags)
  *
  * @module
  */
@@ -46,6 +47,8 @@ import type {
   UpdateSchemaPropertyResult,
   DeleteSchemaPropertyOptions,
   DeleteSchemaPropertyResult,
+  NodeTagsOptions,
+  NodeTagsResult,
 } from "../types.js";
 
 import { LogseqOperations as BaseOperations } from "./base.js";
@@ -89,6 +92,8 @@ import {
   updateProperty as _updateProperty,
   deleteProperty as _deleteProperty,
 } from "./schema.js";
+
+import { addTags as _addTags, removeTags as _removeTags } from "./node-tags.js";
 
 export {
   formatJournalTitle,
@@ -353,5 +358,25 @@ export class LogseqOperations extends BaseOperations {
    */
   async deleteProperty(options: DeleteSchemaPropertyOptions): Promise<DeleteSchemaPropertyResult> {
     return _deleteProperty(this, options);
+  }
+
+  // ===========================================================================
+  // Tagging pages and blocks
+  // ===========================================================================
+
+  /**
+   * Adds existing tags to a page (by title or uuid) or block (by uuid).
+   * Unknown tags are refused, never created; the node's tags are read back.
+   */
+  async addTags(options: NodeTagsOptions): Promise<NodeTagsResult> {
+    return _addTags(this, options);
+  }
+
+  /**
+   * Removes tags from a page (by title or uuid) or block (by uuid). Tags the
+   * node does not have are skipped; the node's tags are read back.
+   */
+  async removeTags(options: NodeTagsOptions): Promise<NodeTagsResult> {
+    return _removeTags(this, options);
   }
 }

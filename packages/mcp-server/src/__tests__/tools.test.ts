@@ -165,7 +165,25 @@ describe("Schema tools", () => {
       "create_property",
       "update_property",
       "delete_property",
+      "add_tags",
+      "remove_tags",
     ]);
+  });
+
+  it.each(["add_tags", "remove_tags"])(
+    "requires a target and tags for %s and says tags are never created",
+    (name) => {
+      const schema = schemaOf(name);
+      expect(schema.required).toEqual(["target", "tags"]);
+      expect(schema.properties?.tags?.type).toBe("array");
+      expect(schema.properties?.tags?.description).toMatch(/never created \(use create_tag\)/);
+      expect(schema.properties?.target?.description).toMatch(/by uuid/);
+    }
+  );
+
+  it("warns in remove_tags that an inline tag can come back", () => {
+    const description = tools.find((t) => t.name === "remove_tags")?.description;
+    expect(description).toMatch(/may add the tag back/);
   });
 
   it.each(["create_property", "update_property"])(
