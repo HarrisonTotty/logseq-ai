@@ -244,7 +244,7 @@ describe("moveBlock", () => {
 
     originalFetch = global.fetch;
     global.fetch = graph.fetchImpl as typeof fetch;
-    ops = new LogseqOperations(new LogseqClient({ retryBaseDelayMs: 0 }), {
+    ops = new LogseqOperations(new LogseqClient({ retryBaseDelayMs: 0, minRequestIntervalMs: 0 }), {
       readBackGraceMs: 0,
     });
   });
