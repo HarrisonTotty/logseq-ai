@@ -13,6 +13,7 @@ export {
 } from "./operations/index.js";
 export { propertyNamespace } from "./operations/properties.js";
 export type { PropertyNamespace } from "./operations/properties.js";
+export { tagNamespace } from "./operations/schema.js";
 
 // DB graph vocabulary
 export {
@@ -32,6 +33,12 @@ export {
   DEADLINE_PROPERTY_IDENT,
   SCHEDULED_PROPERTY_IDENT,
   PROPERTY_CLASS_IDENT,
+  TAG_CLASS_IDENT,
+  ROOT_TAG_IDENT,
+  TAG_EXTENDS_PROPERTY_IDENT,
+  TAG_PROPERTIES_PROPERTY_IDENT,
+  PROPERTY_CLASSES_PROPERTY_IDENT,
+  DESCRIPTION_PROPERTY_IDENT,
   USER_PROPERTY_TYPES,
   MANY_CARDINALITY_PROPERTY_TYPES,
   normalizeStatus,
@@ -108,6 +115,18 @@ export type {
   PropertyCardinality,
   CreatePropertyOptions,
   PropertyRef,
+  // Tag and property schema tools
+  SchemaNamespace,
+  SchemaEntityRef,
+  TagInfo,
+  PropertyInfo,
+  ListSchemaOptions,
+  CreateTagOptions,
+  UpdateTagOptions,
+  CreateSchemaPropertyOptions,
+  AllowedTagsChange,
+  UpdateSchemaPropertyOptions,
+  UpdateSchemaPropertyResult,
   PageWithContext,
   BacklinkReference,
   DeletedPage,

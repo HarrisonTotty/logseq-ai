@@ -625,6 +625,166 @@ export interface PropertyRef {
   cardinality: PropertyCardinality;
 }
 
+// =============================================================================
+// Schema: tags and properties
+// =============================================================================
+
+/**
+ * Who owns a tag or property, judging by its `:db/ident` namespace: `user`
+ * (`:user.class/...`, `:user.property/...`), `built-in` (`:logseq.*`,
+ * `:block/...`), `plugin` (`:plugin.class.*`, `:plugin.property.*`; over HTTP
+ * that is `_test_plugin`), or `other`.
+ */
+export type SchemaNamespace = "user" | "built-in" | "plugin" | "other";
+
+/**
+ * A tag or property as it appears in another schema entity's lists.
+ */
+export interface SchemaEntityRef {
+  /** Stable identifier */
+  uuid: string;
+  /** `:db/ident` with the leading colon */
+  ident: string;
+  /** Display title */
+  title: string;
+}
+
+/**
+ * A tag (class) and its schema.
+ */
+export interface TagInfo extends SchemaEntityRef {
+  /** Numeric entity id. Not stable across sessions - prefer {@link uuid}. */
+  id: number;
+  namespace: SchemaNamespace;
+  /**
+   * Direct parents (`:logseq.property.class/extends`). A tag with no parent of
+   * its own extends the built-in Root tag.
+   */
+  parents: SchemaEntityRef[];
+  /** Properties attached to the tag (`:logseq.property.class/properties`) */
+  properties: SchemaEntityRef[];
+  description?: string | undefined;
+  /** Live nodes carrying the tag directly; only filled in by listings */
+  taggedCount?: number | undefined;
+}
+
+/**
+ * A property and its schema.
+ */
+export interface PropertyInfo extends SchemaEntityRef {
+  /** Numeric entity id. Not stable across sessions - prefer {@link uuid}. */
+  id: number;
+  namespace: SchemaNamespace;
+  /** Value type as Logseq names it; `default` is text */
+  type: string;
+  cardinality: PropertyCardinality;
+  /**
+   * Tags a value must carry (`:logseq.property/classes`). Only meaningful for
+   * `node` properties.
+   */
+  allowedTags: SchemaEntityRef[];
+  description?: string | undefined;
+  /**
+   * Live nodes holding a value; only filled in by listings, and left out for
+   * `:block/*` attributes, which nearly every node has
+   */
+  usageCount?: number | undefined;
+}
+
+/**
+ * Filters for listing tags or properties. User ones are always included.
+ */
+export interface ListSchemaOptions {
+  /** Include Logseq's built-in ones (default: false) */
+  includeBuiltIn?: boolean | undefined;
+  /** Include plugin-namespace ones (default: false) */
+  includePlugin?: boolean | undefined;
+}
+
+/**
+ * Options for creating a tag.
+ */
+export interface CreateTagOptions {
+  /** Tag title */
+  title: string;
+  /** Parent tags, by title or uuid */
+  parents?: string[] | undefined;
+  /** Existing properties to attach, by title, ident or uuid */
+  properties?: string[] | undefined;
+  /** Description shown on the tag page */
+  description?: string | undefined;
+}
+
+/**
+ * Changes to an existing tag. At least one field besides `title` must be set.
+ */
+export interface UpdateTagOptions {
+  /** The tag to change, by title or uuid */
+  title: string;
+  addParents?: string[] | undefined;
+  removeParents?: string[] | undefined;
+  addProperties?: string[] | undefined;
+  removeProperties?: string[] | undefined;
+  /** New description; an empty string clears it */
+  description?: string | undefined;
+}
+
+/**
+ * Options for creating a property with its full schema.
+ */
+export interface CreateSchemaPropertyOptions {
+  /** Property title */
+  title: string;
+  /** Value type; `text` is accepted as another name for `default` */
+  type: PropertyType | "text";
+  /** One value or many (default: `one`) */
+  cardinality?: PropertyCardinality | undefined;
+  /** Tags a value must carry, by title or uuid (node properties only) */
+  allowedTags?: string[] | undefined;
+  description?: string | undefined;
+}
+
+/**
+ * A change to a node property's allowed tags: either `set` the whole list,
+ * or `add` and/or `remove` tags.
+ */
+export interface AllowedTagsChange {
+  set?: string[] | undefined;
+  add?: string[] | undefined;
+  remove?: string[] | undefined;
+}
+
+/**
+ * Changes to an existing property. At least one field besides `title` must be
+ * set.
+ */
+export interface UpdateSchemaPropertyOptions {
+  /** The property to change, by title, ident or uuid */
+  title: string;
+  /** New description; an empty string clears it */
+  description?: string | undefined;
+  allowedTags?: AllowedTagsChange | undefined;
+  /** New cardinality; only possible while the property has no values */
+  cardinality?: PropertyCardinality | undefined;
+  /** New type; only possible while the property has no values */
+  type?: PropertyType | "text" | undefined;
+}
+
+/**
+ * Result of updating a property.
+ */
+export interface UpdateSchemaPropertyResult {
+  /** The property after the update */
+  property: PropertyInfo;
+  /**
+   * Set when a type or cardinality change replaced the property: the old
+   * property, renamed and moved to the recycle bin
+   */
+  replaced?: SchemaEntityRef | undefined;
+  /** Things the caller should know, e.g. allowed tags dropped with a type change */
+  notes: string[];
+}
+
 /**
  * A page sitting in Logseq's recycle bin.
  */

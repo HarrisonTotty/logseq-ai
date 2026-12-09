@@ -7,12 +7,13 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { TASK_STATUSES, TASK_PRIORITIES } from "@logseq-ai/core";
+import { TASK_STATUSES, TASK_PRIORITIES, USER_PROPERTY_TYPES } from "@logseq-ai/core";
 import { tools } from "../tools/index.js";
 import { pageTools } from "../tools/page-tools.js";
 import { taskTools } from "../tools/task-tools.js";
 import { journalTools } from "../tools/journal-tools.js";
 import { templateTools } from "../tools/template-tools.js";
+import { schemaTools } from "../tools/schema-tools.js";
 import { handleToolCall } from "../handlers/index.js";
 import { makeStubOps } from "./stub-ops.js";
 
@@ -32,7 +33,11 @@ const schemaOf = (name: string): InputSchema => {
 describe("Tool registry", () => {
   it("aggregates every domain's tools", () => {
     expect(tools).toHaveLength(
-      pageTools.length + taskTools.length + journalTools.length + templateTools.length
+      pageTools.length +
+        taskTools.length +
+        journalTools.length +
+        templateTools.length +
+        schemaTools.length
     );
   });
 
@@ -147,5 +152,39 @@ describe("Task vocabulary in schemas", () => {
     // A 1.x-trained client would write "TODO buy milk"; in a DB graph that
     // prefix is literal text, so the description has to say so.
     expect(tools.find((t) => t.name === "create_task")?.description).toContain("TODO");
+  });
+});
+
+describe("Schema tools", () => {
+  it("offers the tag and property tools", () => {
+    expect(schemaTools.map((t) => t.name)).toEqual([
+      "list_tags",
+      "list_properties",
+      "create_tag",
+      "update_tag",
+      "create_property",
+      "update_property",
+    ]);
+  });
+
+  it.each(["create_property", "update_property"])(
+    "exposes core's property types, plus text, in %s",
+    (name) => {
+      expect(schemaOf(name).properties?.type?.enum).toEqual([...USER_PROPERTY_TYPES, "text"]);
+    }
+  );
+
+  it("requires a type to create a property", () => {
+    expect(schemaOf("create_property").required).toEqual(["title", "type"]);
+  });
+
+  it("says create_tag does not create parents or properties", () => {
+    expect(tools.find((t) => t.name === "create_tag")?.description).toMatch(/must already exist/);
+  });
+
+  it("warns that a type change replaces the property and needs it to be unused", () => {
+    const description = tools.find((t) => t.name === "update_property")?.description;
+    expect(description).toMatch(/replaces the property/);
+    expect(description).toMatch(/refused while any node holds a value/);
   });
 });

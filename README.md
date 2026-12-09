@@ -231,7 +231,7 @@ Shared library for Logseq API interactions. Used by both the MCP server and plug
 MCP server that exposes Logseq operations as tools for AI clients.
 
 **Features:**
-- 43 tools for comprehensive Logseq interaction
+- 49 tools for comprehensive Logseq interaction
 - Input validation with clear error messages (powered by Zod)
 - Proper error handling for Logseq API errors
 
@@ -342,6 +342,25 @@ the fix is to repair the page rather than write it again.
 | `set_task_priority` | Set task priority (Low/Medium/High/Urgent) |
 | `set_task_deadline` | Set task deadline |
 | `set_task_scheduled` | Set task scheduled date |
+
+**Tags & Properties (schema)**
+| Tool | Description |
+|------|-------------|
+| `list_tags` | List tags with uuid/ident, parents, attached properties, description and tagged-node count (user tags unless `includeBuiltIn`/`includePlugin`) |
+| `list_properties` | List properties with ident namespace, type, cardinality, allowed tags, description and usage count (user properties unless `includeBuiltIn`/`includePlugin`) |
+| `create_tag` | Create a user tag (`:user.class/...`) with parents, attached properties and a description; parents and properties must already exist |
+| `update_tag` | Add or remove a tag's parents and attached properties, or change its description |
+| `create_property` | Create a user property with type, cardinality, allowed tags (node properties) and a description |
+| `update_property` | Change a property's description or allowed tags (`set`, or `add`/`remove`); change its type or cardinality only while no node holds a value |
+
+Tags and properties are resolved by title (case-insensitive), ident or uuid;
+an ambiguous title is refused, and when a user and a plugin-namespace entity
+share a title the user one is used. Nothing is created implicitly, built-in
+tags and properties are read-only, and every write is read back. Logseq's API
+cannot change an existing user property's type or cardinality, so
+`update_property` does it by replacing the property - same title,
+description, allowed tags and tag attachments, but a new ident and uuid - and
+refuses while any node (recycled ones included) holds a value for it.
 
 #### Example: Creating Structured Content
 

@@ -36,6 +36,13 @@ import {
 } from "../validation/journal-schemas.js";
 import { createPageFromTemplateSchema } from "../validation/template-schemas.js";
 import { checkBlockContent } from "../validation/block-content.js";
+import {
+  listTagsSchema,
+  createTagSchema,
+  updateTagSchema,
+  createPropertySchema,
+  updatePropertySchema,
+} from "../validation/schema-schemas.js";
 
 describe("Validation Utilities", () => {
   describe("validate", () => {
@@ -681,6 +688,65 @@ describe("Journal Schemas", () => {
     it("requires pageName", () => {
       expect(() => findRelatedPagesSchema.parse({})).toThrow();
     });
+  });
+});
+
+describe("Schema Schemas", () => {
+  it("accepts empty listing filters", () => {
+    expect(listTagsSchema.parse({})).toEqual({});
+  });
+
+  it("requires a tag title and trims it", () => {
+    expect(() => createTagSchema.parse({})).toThrow();
+    expect(() => createTagSchema.parse({ title: "  " })).toThrow();
+    expect(createTagSchema.parse({ title: " Person " }).title).toBe("Person");
+  });
+
+  it("refuses empty entries in tag and property lists", () => {
+    expect(() => createTagSchema.parse({ title: "Person", parents: [""] })).toThrow();
+  });
+
+  it("requires update_tag to change something", () => {
+    expect(() => updateTagSchema.parse({ title: "Person" })).toThrow(/Nothing to change/);
+    expect(() => updateTagSchema.parse({ title: "Person", addParents: [] })).toThrow(
+      /Nothing to change/
+    );
+    expect(updateTagSchema.parse({ title: "Person", description: "" }).description).toBe("");
+  });
+
+  it("requires a known type for create_property and accepts text", () => {
+    expect(() => createPropertySchema.parse({ title: "Rating" })).toThrow();
+    expect(() => createPropertySchema.parse({ title: "Rating", type: "stars" })).toThrow();
+    expect(createPropertySchema.parse({ title: "Nickname", type: "text" }).type).toBe("text");
+  });
+
+  it("refuses allowed tags for a non-node property", () => {
+    expect(() =>
+      createPropertySchema.parse({ title: "Nickname", type: "default", allowedTags: ["Team"] })
+    ).toThrow(/only apply to node properties/);
+    expect(
+      createPropertySchema.parse({ title: "memberOf", type: "node", allowedTags: ["Team"] })
+        .allowedTags
+    ).toEqual(["Team"]);
+  });
+
+  it("requires update_property to change something", () => {
+    expect(() => updatePropertySchema.parse({ title: "memberOf" })).toThrow(/Nothing to change/);
+    expect(updatePropertySchema.parse({ title: "memberOf", cardinality: "many" }).cardinality).toBe(
+      "many"
+    );
+  });
+
+  it("takes either set or add/remove for allowed tags", () => {
+    expect(() =>
+      updatePropertySchema.parse({ title: "memberOf", allowedTags: { set: ["A"], add: ["B"] } })
+    ).toThrow(/either set, or add/);
+    expect(() => updatePropertySchema.parse({ title: "memberOf", allowedTags: {} })).toThrow(
+      /Pass set, add or remove/
+    );
+    expect(
+      updatePropertySchema.parse({ title: "memberOf", allowedTags: { set: [] } }).allowedTags
+    ).toEqual({ set: [] });
   });
 });
 

@@ -49,13 +49,7 @@ import {
   LogseqNotFoundError,
   LogseqValidationError,
 } from "../errors.js";
-import {
-  IdentResolver,
-  TASK_CLASS_IDENT,
-  PROPERTY_CLASS_IDENT,
-  USER_PROPERTY_TYPES,
-  MANY_CARDINALITY_PROPERTY_TYPES,
-} from "../db-idents.js";
+import { IdentResolver, TASK_CLASS_IDENT, PROPERTY_CLASS_IDENT } from "../db-idents.js";
 import {
   escapeQueryString,
   assertUuid,
@@ -64,7 +58,13 @@ import {
   epochMsToIso,
   notRecycled,
 } from "./helpers.js";
-import { PropertyIndex, keywordName, looksLikeIdent, propertyNamespace } from "./properties.js";
+import {
+  PropertyIndex,
+  checkPropertySchema,
+  keywordName,
+  looksLikeIdent,
+  propertyNamespace,
+} from "./properties.js";
 import {
   collectPageRefTitles,
   collectRefUuids,
@@ -411,29 +411,8 @@ export class LogseqOperations {
     }
 
     const type = options.type ?? "default";
-    if (!(USER_PROPERTY_TYPES as readonly string[]).includes(type)) {
-      throw new LogseqValidationError(
-        `Unsupported property type "${type}". Use one of: ${USER_PROPERTY_TYPES.join(", ")}.`,
-        "type",
-        type
-      );
-    }
-
     const cardinality = options.cardinality ?? "one";
-    if (cardinality !== "one" && cardinality !== "many") {
-      throw new LogseqValidationError(
-        `Unsupported cardinality "${String(cardinality)}". Use "one" or "many".`,
-        "cardinality",
-        cardinality
-      );
-    }
-    if (cardinality === "many" && !MANY_CARDINALITY_PROPERTY_TYPES.includes(type)) {
-      throw new LogseqValidationError(
-        `A ${type} property can only hold one value.`,
-        "cardinality",
-        cardinality
-      );
-    }
+    checkPropertySchema(type, cardinality);
 
     const existing = await this.findUserPropertiesByTitle(name);
     const [clash] = existing;
@@ -576,9 +555,25 @@ export class LogseqOperations {
    * @param uuid - Target entity
    * @param ident - Property `:db/ident`, with or without the leading colon
    * @param value - Value to store; ref-valued properties need a numeric id
+   * @param options.reset - For a many-valued property, replace the stored
+   *   values with `value` instead of adding to them
+   *
+   * @remarks
+   * Logseq writes an array value one element at a time, and each write adds to
+   * a many-valued property, so without `reset` nothing is ever removed.
    */
-  async setBlockProperty(uuid: string, ident: string, value: unknown): Promise<void> {
-    const result = await this.client.upsertBlockProperty(uuid, ident.replace(/^:/, ""), value);
+  async setBlockProperty(
+    uuid: string,
+    ident: string,
+    value: unknown,
+    options?: { reset?: boolean }
+  ): Promise<void> {
+    const result = await this.client.upsertBlockProperty(
+      uuid,
+      ident.replace(/^:/, ""),
+      value,
+      options
+    );
     this.throwOnError(result, `Set property "${ident}"`);
   }
 
@@ -607,6 +602,81 @@ export class LogseqOperations {
   async removeTag(uuid: string, tag: string): Promise<void> {
     const result = await this.client.removeBlockTag(uuid, tag);
     this.throwOnError(result, `Remove tag "${tag}"`);
+  }
+
+  /**
+   * Creates a tag (class) in the user namespace.
+   *
+   * @param title - Tag title
+   * @returns The entity Logseq hands back. Logseq returns an existing page with
+   *   this title instead of creating one, so callers must check the title is
+   *   free first and that the result is a tag.
+   *
+   * @remarks
+   * `createPage` with `class: true` mints a `:user.class/<Title>-<suffix>`
+   * ident; `createTag` would mint `:plugin.class._test_plugin/<Title>`.
+   */
+  async createTagPage(title: string): Promise<Page> {
+    await this.ensureDbGraph();
+
+    const result = await this.client.createPage(title, {}, { class: true, redirect: false });
+    if (!result.success) {
+      throw await this.toVerifiedError(result, `Create tag "${title}"`, () =>
+        this.describePage(title)
+      );
+    }
+    if (!result.data) {
+      throw new LogseqApiError(
+        `Create tag "${title}" failed: Logseq returned no page`,
+        "logseq.Editor.createPage"
+      );
+    }
+    return result.data;
+  }
+
+  /**
+   * Adds a parent tag (`:logseq.property.class/extends`).
+   *
+   * @remarks
+   * Logseq drops any existing parent that is an ancestor of the new one, so
+   * the default Root parent gives way to the first real parent.
+   */
+  async addTagParent(tagUuid: string, parentUuid: string): Promise<void> {
+    const result = await this.client.addTagExtends(tagUuid, parentUuid);
+    this.throwOnError(result, `Add parent tag ${parentUuid} to ${tagUuid}`);
+  }
+
+  /**
+   * Removes a parent tag. A tag losing its last parent extends Root again.
+   */
+  async removeTagParent(tagUuid: string, parentUuid: string): Promise<void> {
+    const result = await this.client.removeTagExtends(tagUuid, parentUuid);
+    this.throwOnError(result, `Remove parent tag ${parentUuid} from ${tagUuid}`);
+  }
+
+  /**
+   * Renames a page, tag or property addressed by uuid, without preflight.
+   *
+   * @remarks
+   * Schema edits use this on entities they have already resolved; for content
+   * pages prefer {@link renamePage}, which checks both titles first.
+   */
+  async renameEntity(uuid: string, newTitle: string): Promise<void> {
+    const result = await this.client.renamePage(assertUuid(uuid), newTitle);
+    this.throwOnError(result, `Rename ${uuid} to "${newTitle}"`);
+  }
+
+  /**
+   * Deletes a page, tag or property addressed by uuid (`deletePage`).
+   *
+   * @remarks
+   * A page goes to the recycle bin. For tags and properties the live check and
+   * the 2.0.4 source disagree (recycle bin vs. hard retraction); see
+   * doc/logseq-api-notes.md.
+   */
+  async deleteEntity(uuid: string): Promise<void> {
+    const result = await this.client.deletePage(assertUuid(uuid));
+    this.throwOnError(result, `Delete ${uuid}`);
   }
 
   // ===========================================================================

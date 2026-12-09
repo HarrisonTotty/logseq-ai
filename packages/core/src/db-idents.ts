@@ -58,6 +58,24 @@ export const TEMPLATE_APPLIED_TO_PROPERTY_IDENT = ":logseq.property/template-app
 /** `:db/ident` of the built-in Property class. Every property entity carries it. */
 export const PROPERTY_CLASS_IDENT = ":logseq.class/Property";
 
+/** `:db/ident` of the built-in Tag class. Every tag (class) entity carries it. */
+export const TAG_CLASS_IDENT = ":logseq.class/Tag";
+
+/** `:db/ident` of the Root tag, which a tag extends until it is given a parent. */
+export const ROOT_TAG_IDENT = ":logseq.class/Root";
+
+/** A tag's parent tags (many-valued). */
+export const TAG_EXTENDS_PROPERTY_IDENT = ":logseq.property.class/extends";
+
+/** The properties attached to a tag (many-valued, numeric property ids). */
+export const TAG_PROPERTIES_PROPERTY_IDENT = ":logseq.property.class/properties";
+
+/** The tags a node property's values must carry (many-valued, numeric tag ids). */
+export const PROPERTY_CLASSES_PROPERTY_IDENT = ":logseq.property/classes";
+
+/** Description of a node, tag or property; a text value. */
+export const DESCRIPTION_PROPERTY_IDENT = ":logseq.property/description";
+
 /**
  * Value types a user property can be created with, as Logseq names them.
  *

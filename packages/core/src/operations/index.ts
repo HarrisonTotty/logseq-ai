@@ -7,6 +7,7 @@
  * - Journals (getToday, appendToToday, getRecentJournals)
  * - Link discovery (findRelatedPages, getBlockBacklinks)
  * - Templates (listTemplates, createPageFromTemplate, ...)
+ * - Schema (listTags, createTag, listProperties, createProperty, ...)
  *
  * @module
  */
@@ -35,6 +36,14 @@ import type {
   CreatePageFromTemplateResult,
   CreateBlocksFromTemplateOptions,
   CreateBlocksFromTemplateResult,
+  TagInfo,
+  PropertyInfo,
+  ListSchemaOptions,
+  CreateTagOptions,
+  UpdateTagOptions,
+  CreateSchemaPropertyOptions,
+  UpdateSchemaPropertyOptions,
+  UpdateSchemaPropertyResult,
 } from "../types.js";
 
 import { LogseqOperations as BaseOperations } from "./base.js";
@@ -68,6 +77,15 @@ import {
   createPageFromTemplate as _createPageFromTemplate,
   createBlocksFromTemplate as _createBlocksFromTemplate,
 } from "./templates.js";
+
+import {
+  listTags as _listTags,
+  listProperties as _listProperties,
+  createTag as _createTag,
+  updateTag as _updateTag,
+  createProperty as _createProperty,
+  updateProperty as _updateProperty,
+} from "./schema.js";
 
 export {
   formatJournalTitle,
@@ -271,5 +289,57 @@ export class LogseqOperations extends BaseOperations {
     options: CreateBlocksFromTemplateOptions
   ): Promise<CreateBlocksFromTemplateResult> {
     return _createBlocksFromTemplate(this, options);
+  }
+
+  // ===========================================================================
+  // Schema: tags and properties
+  // ===========================================================================
+
+  /**
+   * Lists tags with their parents, attached properties, description and
+   * tagged-node count. Built-in and plugin-namespace tags only on request.
+   */
+  async listTags(options?: ListSchemaOptions): Promise<TagInfo[]> {
+    return _listTags(this, options);
+  }
+
+  /**
+   * Lists properties with their type, cardinality, allowed tags, description
+   * and usage count. Built-in and plugin-namespace ones only on request.
+   */
+  async listProperties(options?: ListSchemaOptions): Promise<PropertyInfo[]> {
+    return _listProperties(this, options);
+  }
+
+  /**
+   * Creates a user tag with optional parents, attached properties and
+   * description.
+   */
+  async createTag(options: CreateTagOptions): Promise<TagInfo> {
+    return _createTag(this, options);
+  }
+
+  /**
+   * Adds or removes a tag's parents and attached properties, or changes its
+   * description.
+   */
+  async updateTag(options: UpdateTagOptions): Promise<TagInfo> {
+    return _updateTag(this, options);
+  }
+
+  /**
+   * Creates a user property with its type, cardinality, allowed tags and
+   * description.
+   */
+  async createProperty(options: CreateSchemaPropertyOptions): Promise<PropertyInfo> {
+    return _createProperty(this, options);
+  }
+
+  /**
+   * Changes a property's description or allowed tags, or - while it has no
+   * values - its type or cardinality.
+   */
+  async updateProperty(options: UpdateSchemaPropertyOptions): Promise<UpdateSchemaPropertyResult> {
+    return _updateProperty(this, options);
   }
 }

@@ -14,7 +14,7 @@ import {
   LogseqValidationError,
 } from "@logseq-ai/core";
 import { handleToolCall } from "../handlers/index.js";
-import { makeStubOps, PAGE, BLOCK, TASK } from "./stub-ops.js";
+import { makeStubOps, PAGE, BLOCK, TASK, TAG, PROPERTY } from "./stub-ops.js";
 import type { StubOps } from "./stub-ops.js";
 
 /** Runs a tool and returns its single text payload. */
@@ -677,6 +677,176 @@ describe("Template handlers", () => {
     });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("heading is required");
+  });
+});
+
+describe("Schema handlers", () => {
+  it("lists tags with uuid, ident, parents, properties, description and count", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "list_tags", {});
+
+    expect(ops.listTags).toHaveBeenCalledWith({
+      includeBuiltIn: undefined,
+      includePlugin: undefined,
+    });
+    expect(text).toContain("🏷️ 1 tags:");
+    expect(text).toContain("**Person** — 3 tagged");
+    expect(text).toContain(`uuid: ${TAG.uuid}, ident: ${TAG.ident} (user)`);
+    expect(text).toContain("extends: Agent");
+    expect(text).toContain("properties: memberOf");
+    expect(text).toContain("description: People I work with");
+  });
+
+  it("passes the listing filters through", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "list_tags", { includeBuiltIn: true, includePlugin: true });
+    await callText(ops, "list_properties", { includeBuiltIn: true });
+
+    expect(ops.listTags).toHaveBeenCalledWith({ includeBuiltIn: true, includePlugin: true });
+    expect(ops.listProperties).toHaveBeenCalledWith({
+      includeBuiltIn: true,
+      includePlugin: undefined,
+    });
+  });
+
+  it("says which filters hid things when a listing is empty", async () => {
+    const ops = makeStubOps();
+    ops.listTags.mockResolvedValue([]);
+    ops.listProperties.mockResolvedValue([]);
+
+    expect(await callText(ops, "list_tags", {})).toBe(
+      "No tags found. Built-in and plugin ones are hidden; pass includeBuiltIn or includePlugin."
+    );
+    expect(
+      await callText(ops, "list_properties", { includeBuiltIn: true, includePlugin: true })
+    ).toBe("No properties found.");
+  });
+
+  it("lists properties with type, cardinality, usage and allowed tags", async () => {
+    const ops = makeStubOps();
+    ops.listProperties.mockResolvedValue([
+      { ...PROPERTY, usageCount: 2 },
+      { ...PROPERTY, title: "Nickname", type: "default", cardinality: "one", allowedTags: [] },
+    ]);
+    const text = await callText(ops, "list_properties", {});
+
+    expect(text).toContain("🔧 2 properties:");
+    expect(text).toContain("**memberOf** — node, many — used by 2");
+    expect(text).toContain("allowed tags: Team");
+    // Logseq stores text as "default"; the UI and the tools call it text.
+    expect(text).toContain("**Nickname** — text, one");
+  });
+
+  it("maps create_tag arguments", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "create_tag", {
+      title: " Person ",
+      parents: ["Agent"],
+      properties: ["memberOf"],
+      description: "People I work with",
+    });
+
+    expect(ops.createTag).toHaveBeenCalledWith({
+      title: "Person",
+      parents: ["Agent"],
+      properties: ["memberOf"],
+      description: "People I work with",
+    });
+    expect(text).toContain('✅ Created tag "Person"');
+    expect(text).toContain(TAG.uuid);
+  });
+
+  it("maps update_tag arguments, passing an empty description through to clear it", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "update_tag", {
+      title: "Person",
+      addParents: ["Human"],
+      removeParents: ["Agent"],
+      removeProperties: ["memberOf"],
+      description: "",
+    });
+
+    expect(ops.updateTag).toHaveBeenCalledWith({
+      title: "Person",
+      addParents: ["Human"],
+      removeParents: ["Agent"],
+      removeProperties: ["memberOf"],
+      description: "",
+    });
+  });
+
+  it("refuses an update_tag with nothing to change", async () => {
+    const ops = makeStubOps();
+    const result = await handleToolCall(ops, "update_tag", { title: "Person" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("Nothing to change");
+    expect(ops.updateTag).not.toHaveBeenCalled();
+  });
+
+  it("maps create_property arguments", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "create_property", {
+      title: "memberOf",
+      type: "node",
+      cardinality: "many",
+      allowedTags: ["Team"],
+    });
+
+    expect(ops.createProperty).toHaveBeenCalledWith({
+      title: "memberOf",
+      type: "node",
+      cardinality: "many",
+      allowedTags: ["Team"],
+    });
+    expect(text).toContain('✅ Created property "memberOf"');
+    expect(text).toContain("allowed tags: Team");
+  });
+
+  it("maps update_property arguments", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "update_property", {
+      title: "memberOf",
+      allowedTags: { add: ["Group"], remove: ["Team"] },
+      type: "text",
+    });
+
+    expect(ops.updateProperty).toHaveBeenCalledWith({
+      title: "memberOf",
+      allowedTags: { add: ["Group"], remove: ["Team"] },
+      type: "text",
+    });
+  });
+
+  it("reports a replaced property and its notes", async () => {
+    const ops = makeStubOps();
+    ops.updateProperty.mockResolvedValue({
+      property: { ...PROPERTY, cardinality: "one" },
+      replaced: {
+        uuid: "88888888-8888-4888-8888-888888888888",
+        ident: ":user.property/memberof-Old00000",
+        title: "memberOf (replaced 2026-12-09 14-49-24-123)",
+      },
+      notes: ['Dropped the allowed tags "Team": only node properties have them.'],
+    });
+    const text = await callText(ops, "update_property", { title: "memberOf", cardinality: "one" });
+
+    expect(text).toContain('✅ Updated property "memberOf"');
+    expect(text).toContain(
+      'was renamed "memberOf (replaced 2026-12-09 14-49-24-123)" and deleted. Use the new uuid'
+    );
+    expect(text).toContain("⚠️ Dropped the allowed tags");
+  });
+
+  it("surfaces core's refusal of a type change", async () => {
+    const ops = makeStubOps();
+    ops.updateProperty.mockRejectedValue(
+      new LogseqValidationError('Property "memberOf" has values on 3 node(s)')
+    );
+    const result = await handleToolCall(ops, "update_property", { title: "memberOf", type: "url" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("has values on 3 node(s)");
   });
 });
 

@@ -201,6 +201,111 @@ The only reliable check is to read the property back after writing.
 `unwritten`; `update_page_properties` reports them as an error rather than a
 checkmark.
 
+## Tag and property schema
+
+Behaviour the schema tools (`list_tags`, `create_tag`, `update_tag`,
+`list_properties`, `create_property`, `update_property`) rely on. Verified
+live on 2.0.4 unless marked **(source)**: read from the 2.0.4 app bundle
+but not yet exercised over HTTP.
+
+### Creating a tag
+
+- `createPage(title, {}, {"class": true, "redirect": false})` creates a tag
+  with a `:user.class/<Title>-<suffix>` ident. `createTag(title)` creates
+  `:plugin.class._test_plugin/<Title>` instead, so it is not used.
+- **(source)** `createPage` looks the title up first and returns whatever
+  already holds it, unchanged: a content page stays a content page, and no
+  tag is made. Check the title is free (live *and* recycled) before calling.
+
+### Parents: `addTagExtends` / `removeTagExtends`
+
+- `addTagExtends(tagUuid, parentUuid)` replaces the default parent, Root.
+- **(source)** It *adds* a parent; Root goes because Logseq normalizes
+  `:logseq.property.class/extends` by retracting any existing parent that is
+  an ancestor of the new one. Adding `Agent` and then `Person` (which extends
+  `Agent`) therefore leaves only `Person` - the tag still inherits from
+  `Agent`. Read-backs should accept a requested parent that is an ancestor of
+  a stored one.
+- **(source)** `removeTagExtends(tagUuid, parentUuid)` removes one parent;
+  removing the last one sets Root again. A built-in tag's parents can't be
+  changed ("Built-in tag's extends can't be modified").
+
+### Attached properties, allowed tags and descriptions
+
+These are ordinary property values on the tag or property entity, written
+with `upsertBlockProperty`:
+
+| What | Entity | Key | Value |
+|---|---|---|---|
+| Properties attached to a tag | tag | `logseq.property.class/properties` | `[propertyDbId, ...]` |
+| Allowed tags of a node property | property | `logseq.property/classes` | `[tagDbId, ...]` |
+| Description | tag or property | `logseq.property/description` | `"text"` |
+
+- `addTagProperty(tag, property)` fails with "Not a valid tag" (it looks the
+  tag up with `<get-case-page`); use the `class/properties` write instead.
+- **(source)** An array value is written one element at a time, and each
+  element is *added* to a many-valued property - nothing is taken away. A
+  fourth argument `{"reset": true}` removes the stored values first, in the
+  same transaction (`reset-property-values`). `removeBlockProperty(uuid, key)`
+  clears a list or a description.
+- The tools write a list that only grows without `reset` (correct whether
+  Logseq adds or replaces) and use `reset` only when a list loses entries.
+  Stored ids of recycled entities are kept in rewritten lists.
+- A description is a text value, so it lives in a value block:
+  `[?e :logseq.property/description ?d] [?d :block/title ?text]`.
+
+### A user property's type and cardinality can't be changed over HTTP
+
+- `upsertProperty` on a user property fails with "Plugins can only upsert its
+  own properties".
+- `upsertBlockProperty(uuid, "logseq.property/type", ...)` fails: the value
+  must be a keyword, which JSON cannot carry.
+- **(source)** `:db/cardinality` is a datascript attribute, not a property
+  entity, so `upsertBlockProperty` cannot write it either.
+- Logseq itself refuses a type change once anything holds a value
+  ("This property's type can't be changed because it has existing data").
+
+`update_property` therefore changes type or cardinality by **replacing** the
+property, and only while nothing holds a value for it (recycled nodes
+included) and it has no closed values (choices), which the API cannot
+recreate:
+
+1. rename the old property out of the way:
+   `renamePage(oldUuid, "<title> (replaced <timestamp>)")`, and read it back;
+2. create the replacement under the original title with `upsertNodes`;
+3. copy the description and (for node properties) the allowed tags;
+4. rewrite every tag's `class/properties` with the new id in place of the
+   old one (`reset: true`);
+5. `deletePage(oldUuid)` - **(source)** `deletePage` accepts a uuid as well
+   as a title.
+
+The new property has a new ident and uuid. Values are checked with
+`[:find (count-distinct ?e) :where [?e :user.property/<name>-<suffix> _]]`.
+
+**(source, conflicts with the live check)** The 2.0.4 outliner's page
+`delete!` says "properties and tags will be hard retracted": it retracts the
+entity and every value datom of a property, and points child tags of a
+deleted tag back at Root, instead of moving them to the recycle bin. Checked
+live (2026-12-08), `deletePage` on a tag or a property stamped
+`:logseq.property/deleted-at` and kept the title reserved, like a page (see
+[Deleted content lives in a recycle bin](#deleted-content-lives-in-a-recycle-bin)).
+Renaming before deleting frees the title either way; which one happens still
+needs a live test.
+
+### Counting
+
+- Tagged nodes, for every listed tag in one query:
+  `[:find ?t (count-distinct ?n) :where [?n :block/tags ?t] [(contains? #{<ids>} ?t)] ...]`.
+- Property usage, for every listed property in one query: an `or-join` with
+  one branch per property,
+  `(and [?e :user.property/x _] [(ground ":user.property/x") ?ident])`. A
+  constant attribute keeps each lookup on the attribute index; a variable one
+  (`[?e ?a _]`) would scan every datom. `:block/*` attributes are not counted
+  (nearly every node has them).
+- Idents are inlined as keywords. Logseq builds them from
+  `[0-9a-zA-Z*+!_'?<>=-]` plus a random suffix; an ident with an apostrophe
+  (not an EDN symbol character) is not inlined, so its usage is left unknown.
+
 ## `insertBatchBlock` does not resolve page references
 
 This is the one to watch for, because the damage is invisible in the UI.

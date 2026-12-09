@@ -4,6 +4,7 @@
  */
 
 import { LogseqValidationError } from "../errors.js";
+import { MANY_CARDINALITY_PROPERTY_TYPES, USER_PROPERTY_TYPES } from "../db-idents.js";
 
 /**
  * Who owns a property, judging by its `:db/ident` namespace.
@@ -91,6 +92,73 @@ export interface PropertyIndexEntry {
 }
 
 /**
+ * Narrows entities sharing a title to the ones a title lookup should pick.
+ *
+ * @param candidates - Entities whose title matches case-insensitively
+ * @param wanted - The title as the caller wrote it, trimmed
+ * @param namespaceOf - Classifies an entity's ident
+ * @returns The best-ranked candidates: one when the choice is clear, several
+ *   when the lookup is ambiguous, none when there were no candidates
+ *
+ * @remarks
+ * Shared by property and tag lookups so both follow one rule: a user entity
+ * beats a built-in one, which beats a plugin-namespace one (see
+ * {@link NAMESPACE_RANK}), and a tie within one namespace is broken only by an
+ * exact-case match.
+ */
+export function preferByNamespace<T extends { ident: string; title: string }>(
+  candidates: readonly T[],
+  wanted: string,
+  namespaceOf: (ident: string) => PropertyNamespace
+): T[] {
+  if (candidates.length === 0) return [];
+
+  const rank = (entry: T): number => NAMESPACE_RANK[namespaceOf(entry.ident)];
+  const best = Math.min(...candidates.map(rank));
+  const top = candidates.filter((entry) => rank(entry) === best);
+  if (top.length < 2) return top;
+
+  const exact = top.filter((entry) => entry.title.trim() === wanted);
+  return exact.length > 0 ? exact : top;
+}
+
+/**
+ * Checks a property schema against what Logseq can store.
+ *
+ * @param type - Value type, as Logseq names it (`default` is text)
+ * @param cardinality - `one` or `many`
+ * @throws {LogseqValidationError} If the type is unknown, the cardinality is
+ *   neither `one` nor `many`, or the type cannot hold several values
+ *
+ * @remarks
+ * Logseq silently ignores an unknown `property-type` and makes a text
+ * property, so the type has to be checked before the call rather than after.
+ */
+export function checkPropertySchema(type: string, cardinality: string): void {
+  if (!(USER_PROPERTY_TYPES as readonly string[]).includes(type)) {
+    throw new LogseqValidationError(
+      `Unsupported property type "${type}". Use one of: ${USER_PROPERTY_TYPES.join(", ")}.`,
+      "type",
+      type
+    );
+  }
+  if (cardinality !== "one" && cardinality !== "many") {
+    throw new LogseqValidationError(
+      `Unsupported cardinality "${cardinality}". Use "one" or "many".`,
+      "cardinality",
+      cardinality
+    );
+  }
+  if (cardinality === "many" && !MANY_CARDINALITY_PROPERTY_TYPES.includes(type)) {
+    throw new LogseqValidationError(
+      `A ${type} property can only hold one value.`,
+      "cardinality",
+      cardinality
+    );
+  }
+}
+
+/**
  * Resolves property titles and idents to idents.
  *
  * @remarks
@@ -129,18 +197,12 @@ export class PropertyIndex {
     const ident = this.byIdent.get(wanted.replace(/^:/, "").toLowerCase());
     if (ident) return ident;
 
-    const candidates = this.byTitle.get(wanted.toLowerCase());
-    if (!candidates || candidates.length === 0) return undefined;
-
-    const rank = (entry: PropertyIndexEntry): number =>
-      NAMESPACE_RANK[propertyNamespace(entry.ident)];
-    const best = Math.min(...candidates.map(rank));
-    let top = candidates.filter((entry) => rank(entry) === best);
-
-    if (top.length > 1) {
-      const exact = top.filter((entry) => entry.title.trim() === wanted);
-      if (exact.length > 0) top = exact;
-    }
+    const top = preferByNamespace(
+      this.byTitle.get(wanted.toLowerCase()) ?? [],
+      wanted,
+      propertyNamespace
+    );
+    if (top.length === 0) return undefined;
 
     const [only] = top;
     if (top.length === 1 && only) return only.ident;

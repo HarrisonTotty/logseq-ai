@@ -614,11 +614,12 @@ export class LogseqClient {
    * @param options.redirect - Navigate to the page in the Logseq UI
    * @param options.createFirstBlock - Create an initial empty block
    * @param options.journal - Create as a journal page
+   * @param options.class - Create as a tag (class) in the user namespace
    */
   async createPage(
     pageName: string,
     properties?: Record<string, unknown>,
-    options?: { redirect?: boolean; createFirstBlock?: boolean; journal?: boolean }
+    options?: { redirect?: boolean; createFirstBlock?: boolean; journal?: boolean; class?: boolean }
   ): Promise<ApiResponse<Page | null>> {
     const result = await this.call<Record<string, unknown> | null>("logseq.Editor.createPage", [
       pageName,
@@ -818,6 +819,29 @@ export class LogseqClient {
   }
 
   /**
+   * Adds a parent to a tag (`:logseq.property.class/extends`).
+   *
+   * @param tagUuid - The tag to change
+   * @param parentUuid - The tag it should extend
+   *
+   * @remarks
+   * Adds rather than replaces, except that Logseq drops any existing parent
+   * that is an ancestor of the new one - which is how the default Root parent
+   * disappears.
+   */
+  async addTagExtends(tagUuid: string, parentUuid: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.addTagExtends", [tagUuid, parentUuid]);
+  }
+
+  /**
+   * Removes a parent from a tag. Removing the last parent leaves the tag
+   * extending Root.
+   */
+  async removeTagExtends(tagUuid: string, parentUuid: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.removeTagExtends", [tagUuid, parentUuid]);
+  }
+
+  /**
    * Lists all tags (classes) in the graph.
    */
   async listTags(expand = false): Promise<ApiResponse<Array<{ title: string; uuid: string }>>> {
@@ -859,19 +883,27 @@ export class LogseqClient {
    * @param key - Property `:db/ident` (e.g. `"logseq.property/status"`). A
    *   namespaced key is used verbatim; a bare name becomes a plugin property.
    * @param value - The value to store
+   * @param options.reset - For a many-valued property, remove the stored
+   *   values before writing `value`
    *
    * @remarks
    * **Ref-valued properties must be passed the target's numeric `:db/id`.**
    * Status and priority are ref-valued closed-value properties: passing the
    * ident string or uuid silently does nothing. Resolve ids with
    * {@link IdentResolver}.
+   *
+   * An array is written one element at a time, and each element is added to
+   * a many-valued property; only `reset` takes values away.
    */
   async upsertBlockProperty(
     blockUuid: string,
     key: string,
-    value: unknown
+    value: unknown,
+    options?: { reset?: boolean }
   ): Promise<ApiResponse<void>> {
-    return this.call<void>("logseq.Editor.upsertBlockProperty", [blockUuid, key, value]);
+    const args: unknown[] = [blockUuid, key, value];
+    if (options) args.push(options);
+    return this.call<void>("logseq.Editor.upsertBlockProperty", args);
   }
 
   /**
