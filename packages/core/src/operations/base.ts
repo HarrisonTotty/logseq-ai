@@ -36,6 +36,7 @@ import type {
   TaskStatus,
   TaskPriority,
   DeletedPage,
+  NestedPage,
   PurgedPage,
   PageKind,
   RenamedPage,
@@ -1220,6 +1221,51 @@ export class LogseqOperations {
   }
 
   /**
+   * Finds every page nested under a page through `:block/parent`, at any
+   * depth.
+   *
+   * @returns The nested pages, breadth-first; empty when there are none
+   *
+   * @remarks
+   * Namespace pages ("Projects/Alpha" is split into "Alpha" with "Projects" as
+   * its `:block/parent`) and pages outlined in the Library nest this way.
+   * Deleting a page stamps `deleted-at` on that page alone, so the pages under
+   * it look live to every lookup here, yet Logseq's permanent delete
+   * (`page-tree-ids`) erases them with it. Costs one query per level of
+   * nesting; a page with nothing under it costs one.
+   *
+   * @internal
+   */
+  private async findNestedPages(uuid: string): Promise<PageHolder[]> {
+    const nested: PageHolder[] = [];
+    const seen = new Set([uuid]);
+    let level = [uuid];
+
+    while (level.length > 0) {
+      const parents = level.map((u) => `[?p :block/uuid #uuid "${assertUuid(u)}"]`);
+      const rows = await this.query(`
+        [:find (pull ?c ${PAGE_HOLDER_PULL})
+         :where
+         ${parents.length === 1 ? parents[0] : `(or ${parents.join(" ")})`}
+         [?c :block/parent ?p]
+         [?c :block/name _]]
+      `);
+
+      level = [];
+      for (const row of rows) {
+        const child = toPageHolder(row[0] as Record<string, unknown>);
+        // A parent cycle would otherwise loop forever.
+        if (seen.has(child.uuid)) continue;
+        seen.add(child.uuid);
+        nested.push(child);
+        level.push(child.uuid);
+      }
+    }
+
+    return nested;
+  }
+
+  /**
    * Reports whether any entity still carries this uuid.
    * @internal
    */
@@ -1233,14 +1279,40 @@ export class LogseqOperations {
   }
 
   /**
+   * Reports whether a timed-out purge landed, for post-failure read-backs.
+   *
+   * @remarks
+   * A page still present is re-checked once after {@link readBackGraceMs};
+   * see {@link describeBlockOnPage} for why an early look is never reported
+   * as proof that the write failed.
+   *
+   * @internal
+   */
+  private async describePurge(uuid: string): Promise<string> {
+    let exists = await this.entityExists(uuid);
+    if (exists && this.readBackGraceMs > 0) {
+      await sleep(this.readBackGraceMs);
+      exists = await this.entityExists(uuid);
+    }
+    return exists
+      ? `It is still in the recycle bin for now, but the timed-out purge may still be ` +
+          `queued inside Logseq and can commit minutes later. Check the recycle bin ` +
+          `before retrying.`
+      : `It is gone from the graph, so the purge did land.`;
+  }
+
+  /**
    * Permanently erases a page, tag or property that sits in Logseq's recycle
    * bin, freeing its title for reuse.
    *
    * @param pageName - Title or uuid of the recycled page
+   * @param options - `includeNestedPages` agrees to erase the pages nested
+   *   under it as well
    * @returns What was erased
    * @throws {LogseqNotFoundError} If nothing has the title or uuid
-   * @throws {LogseqValidationError} If the page is not in the recycle bin, or
-   *   several recycled entities share the title
+   * @throws {LogseqValidationError} If the page is not in the recycle bin,
+   *   several recycled entities share the title, or pages are nested under it
+   *   and `includeNestedPages` is not set
    * @throws {LogseqApiError} If the page is still in the graph afterwards
    *
    * @remarks
@@ -1252,28 +1324,47 @@ export class LogseqOperations {
    * undone, so only pages already in the bin are accepted: erasing a live
    * page takes an explicit {@link deletePage} first.
    *
+   * Pages nested under the recycled one (namespace pages, Library outlines)
+   * carry no `deleted-at` of their own, so they still look live here, yet the
+   * purge erases them too. They are named and the purge refused unless the
+   * caller opts in, and then they are reported back.
+   *
    * The page is passed by uuid so that a live page sharing the title can never
    * be hit. Afterwards the uuid is looked up again, because Logseq reports
-   * success for writes it quietly drops.
+   * success for writes it quietly drops. The nested pages go in the same
+   * transaction, so the page itself being gone shows they went too.
    */
-  async purgePage(pageName: string): Promise<PurgedPage> {
+  async purgePage(
+    pageName: string,
+    options: { includeNestedPages?: boolean } = {}
+  ): Promise<PurgedPage> {
     await this.ensureDbGraph();
 
     const target = await this.findPurgeTarget(pageName);
+    const nested = await this.findNestedPages(target.uuid);
+    if (nested.length > 0 && options.includeNestedPages !== true) {
+      throw new LogseqValidationError(
+        `Cannot purge ${describeHolder(target)}: ${nested.length} page(s) are nested ` +
+          `under it, and Logseq would erase them with it - ` +
+          `${nested.map(describeHolder).join(", ")}. They are not in the recycle bin ` +
+          `themselves, so they still show up as live pages. Restore it to keep them, or ` +
+          `pass includeNestedPages: true to erase them as well.`,
+        "includeNestedPages"
+      );
+    }
+
     const result = await this.client.deleteRecycledPagePermanently(target.uuid);
 
     // A purge that timed out can still land, and a purged title must not keep
     // resolving to the erased entity.
-    this.refPageCache.delete(target.title.toLowerCase());
+    for (const page of [target, ...nested]) {
+      this.refPageCache.delete(page.title.toLowerCase());
+    }
     this.invalidatePropertyCache();
 
     const operation = `Purge ${target.kind} "${target.title}" (uuid ${target.uuid})`;
     if (!result.success) {
-      throw await this.toVerifiedError(result, operation, async () =>
-        (await this.entityExists(target.uuid))
-          ? `It is still in the recycle bin.`
-          : `It is gone from the graph, so the purge did land.`
-      );
+      throw await this.toVerifiedError(result, operation, () => this.describePurge(target.uuid));
     }
 
     if (await this.entityExists(target.uuid)) {
@@ -1291,6 +1382,7 @@ export class LogseqOperations {
       uuid: target.uuid,
       kind: target.kind,
       deletedAt: epochMsToIso(target.deletedAt),
+      nestedPages: nested.map(({ title, uuid, kind }): NestedPage => ({ name: title, uuid, kind })),
     };
   }
 

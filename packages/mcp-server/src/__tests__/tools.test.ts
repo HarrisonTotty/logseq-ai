@@ -159,4 +159,15 @@ describe("purge_page schema", () => {
     expect(description).toContain("CANNOT be undone");
     expect(description).toContain("delete_page first");
   });
+
+  // Nested pages are erased too although nothing marks them deleted, so the
+  // agent has to be told, and erasing them has to be an explicit choice.
+  it("offers an optional includeNestedPages opt-in and explains it", () => {
+    const schema = schemaOf("purge_page");
+    expect(schema.properties?.includeNestedPages?.type).toBe("boolean");
+    expect(schema.required).not.toContain("includeNestedPages");
+    const description = tools.find((t) => t.name === "purge_page")?.description ?? "";
+    expect(description).toContain("includeNestedPages");
+    expect(description).toContain("nested under it");
+  });
 });

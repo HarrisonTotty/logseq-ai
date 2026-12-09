@@ -618,11 +618,29 @@ export interface DeletedPage {
 }
 
 /**
+ * A page that sits under another page through `:block/parent`, such as
+ * "Alpha" under "Projects" for the namespace page "Projects/Alpha".
+ */
+export interface NestedPage {
+  /** Display title of the page */
+  name: string;
+  /** Stable page identifier */
+  uuid: string;
+  /** Which kind of page entity it is */
+  kind: PageKind;
+}
+
+/**
  * A page erased from Logseq's recycle bin for good.
  */
 export interface PurgedPage extends DeletedPage {
   /** Which kind of page entity was erased */
   kind: PageKind;
+  /**
+   * Pages that were nested under it, at any depth, and were erased with it
+   * (breadth-first). Empty unless the purge opted in to erasing them.
+   */
+  nestedPages: NestedPage[];
 }
 
 /**

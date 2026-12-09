@@ -101,6 +101,7 @@ export type {
   PageWithContext,
   BacklinkReference,
   DeletedPage,
+  NestedPage,
   PurgedPage,
   PageKind,
   RenamedPage,

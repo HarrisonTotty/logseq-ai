@@ -67,6 +67,7 @@ export function makeStubOps(): StubOps {
       uuid: PAGE.uuid,
       kind: "page",
       deletedAt: "2026-07-01",
+      nestedPages: [],
     }),
     getBlock: vi.fn().mockResolvedValue(BLOCK),
     renderBlocks: vi.fn().mockResolvedValue(`- a block ((${BLOCK.uuid}))`),

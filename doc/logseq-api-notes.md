@@ -296,14 +296,47 @@ is `logseq.api.editor/delete_recycled_page_permanently` (the HTTP server turns
   References to the page were already turned into plain text when it was
   deleted.
 
+**Nested pages are erased although nothing marks them deleted.** Namespace
+pages (`page-with-parent-and-order` makes "Projects" the `:block/parent` of
+"Alpha" for "Projects/Alpha") and pages outlined in the Library hang off
+another page through `:block/parent`. `recycle-page-tx-data` stamps
+`deleted-at` and re-parents only the deleted page itself; the pages under it
+keep it as their parent and get no stamp. Logseq's own `ldb/recycled?` and
+`ldb/hidden?` walk the parent chain, so the UI hides them (and `deletePage` on
+one fails with "Built-in page cannot be deleted" while its parent is in the
+bin). Every lookup in this library checks the entity's own `deleted-at`, so
+they still count as live here. The permanent delete collects them with
+`page-tree-ids` -> `page-descendants`, which follows `:block/_raw-parent`
+filtered by `ldb/page?` and never checks `recycled?`, and retracts them all.
+`purgePage` therefore walks `:block/parent` breadth-first (one query per level)
+before purging, refuses and names what it finds, and erases them only when the
+caller passes `includeNestedPages: true`, returning them in `nestedPages`.
+
+**Unverified for tags and properties.** The 2.0.4 source contradicts the live
+observation that `deletePage` recycles tags and properties: `outliner.page/delete!`
+hard-retracts them with `build-page-retract-tx`, which also retracts every
+value datom of a property (`d/datoms :avet ident`) and resets the
+`:logseq.property.class/extends` of child tags to `:logseq.class/Root`. If a
+tag or property does sit in the bin, `permanently-delete-tx-data` does none of
+that cleanup: it only retracts the entity, its page blocks and nested pages. A
+purged property could then leave value datoms behind under an ident with no
+schema entity, and child tags could lose their parent instead of falling back
+to Root. Live integration testing still has to purge a recycled property that
+has values and a recycled tag that has child tags, then look for leftover
+datoms. If any remain, `purgePage` should refuse tags and properties or clean
+them up first.
+
 Logseq also erases recycled entities by itself: `recycle/gc!` retracts anything
 whose `deleted-at` is older than 30 days, run at most once a day on a
 transaction.
 
 `LogseqOperations.purgePage` resolves a title to the one recycled holder (a
 live page sharing the title is skipped, several recycled holders are refused
-as ambiguous), refuses anything not in the bin, passes the uuid, then checks
-that no entity carries the uuid any more.
+as ambiguous), refuses anything not in the bin, refuses nested pages unless
+told to include them, passes the uuid, then checks that no entity carries the
+uuid any more. After a timeout it looks again once after the read-back grace
+period before reporting the page as still there, and even then says the purge
+may still be queued.
 
 ## Renaming pages, tags and properties
 

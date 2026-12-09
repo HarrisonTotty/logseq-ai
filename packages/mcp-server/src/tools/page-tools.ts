@@ -286,11 +286,14 @@ export const pageTools: Tool[] = [
     description:
       "Permanently erase a page, tag or property that is already in Logseq's recycle " +
       "bin, so its title can be reused at once (otherwise Logseq keeps it reserved " +
-      "until it erases the bin's contents itself after 30 days). Removes the page, its " +
-      "blocks and any pages nested under it. This CANNOT be undone - restore_page will " +
-      "no longer find it. Only pages already in the bin are accepted: delete a live page " +
-      "with delete_page first. Requires confirm: true. If several recycled entities " +
-      "share the title, pass the uuid shown by list_deleted_pages.",
+      "until it erases the bin's contents itself after 30 days). Removes the page and its " +
+      "blocks. This CANNOT be undone - restore_page will no longer find it. Only pages " +
+      "already in the bin are accepted: delete a live page with delete_page first. " +
+      "Requires confirm: true. If several recycled entities share the title, pass the uuid " +
+      "shown by list_deleted_pages. Pages nested under it (namespace pages such as " +
+      '"Projects/Alpha" under "Projects", pages outlined under it in the Library) are ' +
+      "erased with it even though they are not in the bin and still show up as live; the " +
+      "call refuses and names them unless includeNestedPages is true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -303,6 +306,12 @@ export const pageTools: Tool[] = [
           enum: [true],
           description:
             "Must be true: confirms the page is to be erased permanently, with no way back",
+        },
+        includeNestedPages: {
+          type: "boolean",
+          description:
+            "Also erase the pages nested under it, which are not in the recycle bin " +
+            "themselves (default false: refuse and name them)",
         },
       },
       required: ["pageName", "confirm"],

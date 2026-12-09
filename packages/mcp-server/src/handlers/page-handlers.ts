@@ -291,18 +291,24 @@ export async function handlePageTools(
     }
 
     case "purge_page": {
-      const { pageName } = validate(purgePageSchema, args);
-      const purged = await ops.purgePage(pageName);
+      const { pageName, includeNestedPages } = validate(purgePageSchema, args);
+      const purged = await ops.purgePage(pageName, {
+        includeNestedPages: includeNestedPages ?? false,
+      });
+      const lines = [
+        `Permanently erased ${purged.kind} "${purged.name}" (uuid ${purged.uuid}) ` +
+          `from the recycle bin, with its blocks. The title "${purged.name}" can be ` +
+          `reused now.`,
+      ];
+      if (purged.nestedPages.length > 0) {
+        lines.push(
+          ``,
+          `Also erased ${purged.nestedPages.length} page(s) nested under it, with their blocks:`,
+          ...purged.nestedPages.map((p) => `• ${p.kind} "${p.name}" (uuid ${p.uuid})`)
+        );
+      }
       return {
-        content: [
-          {
-            type: "text",
-            text:
-              `Permanently erased ${purged.kind} "${purged.name}" (uuid ${purged.uuid}) ` +
-              `from the recycle bin, with its blocks. The title "${purged.name}" can be ` +
-              `reused now.`,
-          },
-        ],
+        content: [{ type: "text", text: lines.join("\n") }],
       };
     }
 

@@ -340,6 +340,15 @@ describe("Page Schemas", () => {
       expect(() => purgePageSchema.parse({ pageName: "", confirm: true })).toThrow();
     });
 
+    it("takes includeNestedPages as a strict boolean", () => {
+      expect(
+        purgePageSchema.parse({ pageName: "Projects", confirm: true, includeNestedPages: true })
+      ).toEqual({ pageName: "Projects", confirm: true, includeNestedPages: true });
+      expect(() =>
+        purgePageSchema.parse({ pageName: "Projects", confirm: true, includeNestedPages: "true" })
+      ).toThrow();
+    });
+
     // Anything short of a literal true - missing, false, or a truthy string -
     // must stop an irreversible erase before it reaches Logseq.
     it.each([[{}], [{ confirm: false }], [{ confirm: "true" }], [{ confirm: 1 }]])(
