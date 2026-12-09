@@ -123,6 +123,9 @@ const cardinalityKeyword = (cardinality: "one" | "many"): string =>
  *
  * @param options.intercept - Return a Response to answer a call with it, or
  *   `"drop"` to report success without applying the write
+ * @param options.deleteMode - What `deletePage` does to a tag or property:
+ *   `"recycle"` (default) stamps it deleted, as the live check saw;
+ *   `"retract"` erases it and every ref to it, as the 2.0.4 source says
  */
 function fakeSchema(
   initial: {
@@ -133,6 +136,7 @@ function fakeSchema(
   } = {},
   options: {
     intercept?: (method: string, args: unknown[]) => Response | "drop" | undefined;
+    deleteMode?: "recycle" | "retract";
   } = {}
 ) {
   const tags = [rootTag(), taskTag(), ...(initial.tags ?? [])];
@@ -339,7 +343,27 @@ function fakeSchema(
 
       case "logseq.Editor.deletePage": {
         const entity = entityByUuid(args[0]);
-        if (entity) entity.deleted = true;
+        if (!entity) return answer(null);
+        if (options.deleteMode !== "retract") {
+          entity.deleted = true;
+          return answer(null);
+        }
+        // :db/retractEntity also retracts every datom that refers to it.
+        const gone = entity.id;
+        for (const list of [tags, properties] as Array<Array<{ id: number }>>) {
+          const index = list.findIndex((e) => e.id === gone);
+          if (index >= 0) list.splice(index, 1);
+        }
+        for (const tag of tags) {
+          tag.propertyIds = tag.propertyIds.filter((id) => id !== gone);
+          if (tag.parentIds.includes(gone)) {
+            const rest = tag.parentIds.filter((id) => id !== gone);
+            tag.parentIds = rest.length > 0 ? rest : [ROOT];
+          }
+        }
+        for (const property of properties) {
+          property.allowedTagIds = property.allowedTagIds.filter((id) => id !== gone);
+        }
         return answer(null);
       }
 
@@ -653,7 +677,9 @@ describe("LogseqOperations schema tools", () => {
       ["a blank title", "  ", /must not be empty/],
       ["a uuid title", uuidFor(5), /uuid/],
       ["a namespace path", "Work/Person", /must not contain "\/"/],
-      ["a tag reference", "#Person", /must not start with/],
+      ["a tag reference", "#Person", /must not contain "#" or "\[\["/],
+      ["a tagged title", "Person #agent", /must not contain "#" or "\[\["/],
+      ["a page reference", "My [[Person]]", /must not contain "#" or "\[\["/],
     ])("refuses %s", async (_label, title, message) => {
       const fake = use(fakeSchema());
 
@@ -710,6 +736,26 @@ describe("LogseqOperations schema tools", () => {
       expect(message).toContain(`created the tag "Person" (uuid ${uuidFor(900)})`);
       expect(message).toMatch(/update_tag rather than creating it again/);
       expect(fake.tags.filter((t) => t.title === "Person")).toHaveLength(1);
+    });
+
+    it("reports a tag that reads back under another title", async () => {
+      const fake: ReturnType<typeof fakeSchema> = use(
+        fakeSchema(
+          {},
+          {
+            intercept: (method) => {
+              if (method !== "logseq.Editor.createPage") return undefined;
+              fake.tags.push(userTag("Persona", 950));
+              return new Response(
+                JSON.stringify({ id: 950, uuid: uuidFor(950), title: "Persona" }),
+                { status: 200 }
+              );
+            },
+          }
+        )
+      );
+
+      await expect(ops.createTag({ title: "Person" })).rejects.toThrow(/it is titled "Persona"/);
     });
 
     it("reports a create that returned an existing page instead of a tag", async () => {
@@ -1145,8 +1191,8 @@ describe("LogseqOperations schema tools", () => {
         expect(fake.called("upsertBlockProperty").map((c) => c.args)).toEqual([
           [created?.uuid, "logseq.property/description", "Teams"],
           [created?.uuid, "logseq.property/classes", [10]],
-          // Person listed the old property; it lists the new one in its place.
-          [uuidFor(12), "logseq.property.class/properties", [900], { reset: true }],
+          // Person listed the old property; the new one is added, without reset.
+          [uuidFor(12), "logseq.property.class/properties", [900]],
         ]);
         expect(fake.called("deletePage")[0]?.args).toEqual([uuidFor(50)]);
 
@@ -1164,6 +1210,132 @@ describe("LogseqOperations schema tools", () => {
           title: tombstone,
         });
         expect(result.notes.join(" ")).toMatch(/new ident \(:user\.property\/memberof-Zq8x2LmN\)/);
+        expect(fake.tags.find((t) => t.id === 12)?.propertyIds).toEqual([50, 900]);
+      });
+
+      it("keeps a tag's other properties when the delete erases the old one", async () => {
+        const base = graph();
+        const fake = use(
+          fakeSchema(
+            {
+              ...base,
+              tags: [userTag("Person", 12, { propertyIds: [50, 51] })],
+              properties: [...base.properties, userProp("Role", 51)],
+            },
+            { deleteMode: "retract" }
+          )
+        );
+
+        const result = await ops.updateProperty({ title: "memberOf", cardinality: "many" });
+
+        expect(result.property.id).toBe(900);
+        const ids = fake.tags.find((t) => t.id === 12)?.propertyIds ?? [];
+        expect([...ids].sort((a, b) => a - b)).toEqual([51, 900]);
+      });
+
+      it("rejects, naming the tag, when the re-attach is dropped and the delete erases the old one", async () => {
+        // Hard retraction takes the old id off every list, so a tag that got
+        // neither property must still be caught.
+        const base = graph();
+        const fake = use(
+          fakeSchema(
+            {
+              ...base,
+              tags: [userTag("Person", 12, { propertyIds: [50, 51] })],
+              properties: [...base.properties, userProp("Role", 51)],
+            },
+            {
+              deleteMode: "retract",
+              intercept: (method, args) =>
+                method === "logseq.Editor.upsertBlockProperty" &&
+                args[1] === "logseq.property.class/properties"
+                  ? "drop"
+                  : undefined,
+            }
+          )
+        );
+
+        const error = await ops
+          .updateProperty({ title: "memberOf", cardinality: "many" })
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(LogseqApiError);
+        expect((error as Error).message).toMatch(
+          /on tag "Person", the properties "memberOf" are not attached/
+        );
+        expect(fake.tags.find((t) => t.id === 12)?.propertyIds).toEqual([51]);
+      });
+
+      it("rejects, naming the tag, when the re-attach loses the tag's other properties", async () => {
+        const base = graph();
+        use(
+          fakeSchema(
+            {
+              ...base,
+              tags: [userTag("Person", 12, { propertyIds: [50, 51] })],
+              properties: [...base.properties, userProp("Role", 51)],
+            },
+            {
+              // A write that replaced the list instead of adding to it.
+              intercept: (method, args) => {
+                if (
+                  method === "logseq.Editor.upsertBlockProperty" &&
+                  args[1] === "logseq.property.class/properties"
+                ) {
+                  args.push({ reset: true });
+                }
+                return undefined;
+              },
+            }
+          )
+        );
+
+        await expect(
+          ops.updateProperty({ title: "memberOf", cardinality: "many" })
+        ).rejects.toThrow(/on tag "Person", the properties "Role" are not attached/);
+      });
+
+      it("only adds to a built-in tag's property list", async () => {
+        const base = graph();
+        const fake = use(
+          fakeSchema({
+            ...base,
+            properties: [...base.properties, builtinProp(":logseq.property/status", "Status", 60)],
+          })
+        );
+        const task = fake.tags.find((t) => t.ident === ":logseq.class/Task");
+        if (!task) throw new Error("fake has no Task tag");
+        task.propertyIds = [60, 50];
+
+        await ops.updateProperty({ title: "memberOf", cardinality: "many" });
+
+        const write = fake.called("upsertBlockProperty").find((c) => c.args[0] === task.uuid);
+        expect(write?.args).toEqual([task.uuid, "logseq.property.class/properties", [900]]);
+        expect(task.propertyIds).toEqual([60, 50, 900]);
+      });
+
+      it("refuses before renaming when another user property differs only in case", async () => {
+        const base = graph();
+        const fake = use(
+          fakeSchema({
+            ...base,
+            properties: [
+              ...base.properties,
+              { ...userProp("MemberOf", 51), ident: ":user.property/memberof-Yy7w3KpQ" },
+            ],
+          })
+        );
+
+        const error = await ops
+          .updateProperty({ title: "memberOf", cardinality: "many" })
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(LogseqValidationError);
+        expect((error as Error).message).toMatch(
+          /the user property "MemberOf" \(:user\.property\/memberof-Yy7w3KpQ.*same title apart from case/
+        );
+        expect(fake.called("renamePage")).toHaveLength(0);
+        expect(fake.called("upsertNodes")).toHaveLength(0);
       });
 
       it("drops allowed tags when a node property becomes text, and says so", async () => {

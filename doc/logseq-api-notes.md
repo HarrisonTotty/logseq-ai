@@ -216,6 +216,11 @@ but not yet exercised over HTTP.
 - **(source)** `createPage` looks the title up first and returns whatever
   already holds it, unchanged: a content page stays a content page, and no
   tag is made. Check the title is free (live *and* recycled) before calling.
+- **(source)** `createPage` parses the title: a title containing `" #"` is
+  read as a tagged page (`"Foo #bar"` makes `Foo` tagged `#bar`),
+  `[[Foo]]` loses its brackets, and any other `#` is refused ("Page name
+  can't include \"#\""). `create_tag` refuses `#` and `[[` anywhere in a
+  title and compares the title it reads back with the one requested.
 
 ### Parents: `addTagExtends` / `removeTagExtends`
 
@@ -262,8 +267,9 @@ with `upsertBlockProperty`:
   must be a keyword, which JSON cannot carry.
 - **(source)** `:db/cardinality` is a datascript attribute, not a property
   entity, so `upsertBlockProperty` cannot write it either.
-- Logseq itself refuses a type change once anything holds a value
-  ("This property's type can't be changed because it has existing data").
+- **(source)** Logseq itself refuses a type change once anything holds a
+  value: `upsert-property!` throws "This property's type can't be changed
+  because it has existing data" when any datom uses the property's ident.
 
 `update_property` therefore changes type or cardinality by **replacing** the
 property, and only while nothing holds a value for it (recycled nodes
@@ -274,20 +280,27 @@ recreate:
    `renamePage(oldUuid, "<title> (replaced <timestamp>)")`, and read it back;
 2. create the replacement under the original title with `upsertNodes`;
 3. copy the description and (for node properties) the allowed tags;
-4. rewrite every tag's `class/properties` with the new id in place of the
-   old one (`reset: true`);
+4. add the new id to the `class/properties` of every tag that listed the
+   old one, without `reset`, so nothing else on the list is rewritten (a
+   built-in tag such as Task may list a user property too);
 5. `deletePage(oldUuid)` - **(source)** `deletePage` accepts a uuid as well
    as a title.
 
-The new property has a new ident and uuid. Values are checked with
+The new property has a new ident and uuid. The read-back checks each of those
+tags: it must list the new property and otherwise the same live properties
+as before. Checking for the old id is not enough: per the source below, the
+delete removes the old id from every list, so a dropped re-attach would leave
+a tag with neither property. Values are checked with
 `[:find (count-distinct ?e) :where [?e :user.property/<name>-<suffix> _]]`.
 
 **(source, conflicts with the live check)** The 2.0.4 outliner's page
 `delete!` says "properties and tags will be hard retracted": it retracts the
-entity and every value datom of a property, and points child tags of a
-deleted tag back at Root, instead of moving them to the recycle bin. Checked
-live (2026-12-08), `deletePage` on a tag or a property stamped
-`:logseq.property/deleted-at` and kept the title reserved, like a page (see
+entity (`:db/retractEntity`, which also drops every ref to it, such as a
+tag's `class/properties` entry) and every value datom of a property, and
+points child tags of a deleted tag back at Root, instead of moving them to
+the recycle bin. Checked live (2026-12-08), `deletePage` on a tag or a
+property stamped `:logseq.property/deleted-at` and kept the title reserved,
+like a page (see
 [Deleted content lives in a recycle bin](#deleted-content-lives-in-a-recycle-bin)).
 Renaming before deleting frees the title either way; which one happens still
 needs a live test.

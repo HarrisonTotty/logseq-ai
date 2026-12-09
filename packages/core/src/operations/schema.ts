@@ -597,9 +597,12 @@ function checkTagTitle(title: string): string {
       title
     );
   }
-  if (name.startsWith("#") || name.startsWith("[[")) {
+  // createPage reads "Foo #bar" as a page "Foo" tagged #bar, strips the
+  // brackets off "[[Foo]]", and refuses any other "#" ("Page name can't
+  // include '#'"), so none of these would make the tag asked for.
+  if (name.includes("#") || name.includes("[[")) {
     throw new LogseqValidationError(
-      `Tag title "${name}" must not start with "#" or "[[".`,
+      `Tag title "${name}" must not contain "#" or "[[".`,
       "title",
       title
     );
@@ -906,6 +909,7 @@ export async function createTag(
       properties: properties.map((property) => property.id),
       description: description ?? "",
     });
+    if (tag.title !== title) problems.unshift(`it is titled ${JSON.stringify(tag.title)}`);
     if (problems.length > 0) {
       throw readBackFailure(`Create tag "${title}"`, problems, "logseq.Editor.upsertBlockProperty");
     }
@@ -927,8 +931,9 @@ export async function createTag(
  *   back as requested
  *
  * @remarks
- * Removals run before additions, so replacing a tag's only parent never
- * leaves it extending Root in between. Built-in tags are refused: Logseq
+ * Removals run before additions. Removing a tag's only parent makes it
+ * extend Root again for a moment; the addition that follows drops Root,
+ * because Root is an ancestor of every tag. Built-in tags are refused: Logseq
  * refuses their parents, and rewriting their property list could detach the
  * properties Logseq itself relies on (a Task's status, say).
  */
@@ -1186,6 +1191,16 @@ function tombstoneTitle(title: string): string {
 }
 
 /**
+ * A tag that listed a replaced property, with the property ids it should end
+ * up listing: its old list with the replacement in place of the old property.
+ * @internal
+ */
+interface Reattachment {
+  tag: TagEntity;
+  expected: number[];
+}
+
+/**
  * Replaces a user property with one of a different type or cardinality.
  *
  * @remarks
@@ -1193,10 +1208,18 @@ function tombstoneTitle(title: string): string {
  * "Plugins can only upsert its own properties"), so the property is swapped
  * out: the old one is renamed away, a new one is created under the original
  * title, the description and allowed tags are carried over, every tag that
- * listed the old property lists the new one in its place, and the old one is
+ * listed the old property gets the new one as well, and the old one is
  * deleted. That is only safe while nothing holds a value for it - values
  * belong to the old property's ident and would be lost - and while it has no
  * closed values (choices), which cannot be recreated through the API.
+ *
+ * The new property is added to each tag's list without `reset`, so nothing
+ * else on the list is rewritten. That matters for built-in tags such as Task,
+ * whose list must not be replaced wholesale; adding the user's own property
+ * back is the only write they get. The old entry goes with the delete
+ * (hard-retracted, per the 2.0.4 source) or stays as a recycled id that
+ * listings skip (as the live check saw). The caller checks every tag in the
+ * returned `reattached` list after reading back.
  *
  * @internal
  */
@@ -1206,11 +1229,29 @@ async function replaceProperty(
   old: PropertyEntity,
   schema: { type: string; cardinality: PropertyCardinality },
   carry: { description: string | undefined; allowedTagIds: number[] }
-): Promise<{ created: PropertyRef; tombstone: string }> {
+): Promise<{ created: PropertyRef; tombstone: string; reattached: Reattachment[] }> {
   if (old.namespace !== "user") {
     throw new LogseqValidationError(
       `Only user properties can change type or cardinality here; "${old.title}" is ` +
         `${old.ident}. Create a user property with create_property instead.`,
+      "title",
+      old.title
+    );
+  }
+  // createUserProperty refuses a title any live user property holds,
+  // case-insensitively. Check it now: after the rename it is too late.
+  const lowered = old.title.trim().toLowerCase();
+  const namesake = [...graph.properties.values()].find(
+    (property) =>
+      property.id !== old.id &&
+      property.namespace === "user" &&
+      property.title.trim().toLowerCase() === lowered
+  );
+  if (namesake) {
+    throw new LogseqValidationError(
+      `Property "${old.title}" can't be replaced: the user property "${namesake.title}" ` +
+        `(${namesake.ident}, uuid ${namesake.uuid}) has the same title apart from case, ` +
+        `and Logseq would not create the replacement next to it. Rename one of them first.`,
       "title",
       old.title
     );
@@ -1270,15 +1311,19 @@ async function replaceProperty(
       await ops.setBlockProperty(created.uuid, ALLOWED_TAGS, carry.allowedTagIds);
       done.push("set its allowed tags");
     }
+    const reattached: Reattachment[] = [];
     for (const tag of graph.tags.values()) {
       if (!tag.propertyIds.includes(old.id)) continue;
-      const swapped = tag.propertyIds.map((id) => (id === old.id ? created.id : id));
-      await ops.setBlockProperty(tag.uuid, TAG_PROPERTIES, swapped, { reset: true });
-      done.push(`attached it to tag "${tag.title}" in place of the old one`);
+      await ops.setBlockProperty(tag.uuid, TAG_PROPERTIES, [created.id]);
+      reattached.push({
+        tag,
+        expected: tag.propertyIds.map((id) => (id === old.id ? created.id : id)),
+      });
+      done.push(`attached it to tag "${tag.title}"`);
     }
 
     await ops.deleteEntity(old.uuid);
-    return { created, tombstone };
+    return { created, tombstone, reattached };
   } catch (error) {
     annotate(
       error,
@@ -1398,7 +1443,7 @@ export async function updateProperty(
   const done: string[] = [];
   try {
     if (schemaChange) {
-      const { created, tombstone } = await replaceProperty(
+      const { created, tombstone, reattached } = await replaceProperty(
         ops,
         graph,
         property,
@@ -1431,14 +1476,20 @@ export async function updateProperty(
       if (after.properties.has(property.id)) {
         problems.push(`the old property ${property.ident} is still live`);
       }
-      const stillListing = [...after.tags.values()].filter(
-        (tag) => tag.propertyIds.includes(property.id) && !tag.propertyIds.includes(created.id)
-      );
-      if (stillListing.length > 0) {
-        problems.push(
-          `the tags ${stillListing.map((tag) => `"${tag.title}"`).join(", ")} still list the ` +
-            `old property`
-        );
+      // Each tag must list the replacement and otherwise what it listed before.
+      // The old property's id is no help here: the delete may have removed it
+      // from every list, whether or not the re-attach landed.
+      for (const { tag, expected } of reattached) {
+        const now = after.tags.get(tag.id);
+        if (!now) {
+          problems.push(`the tag "${tag.title}" is gone`);
+          continue;
+        }
+        const issues = tagProblems(after, now, {
+          parents: { present: [], absent: [] },
+          properties: expected,
+        });
+        problems.push(...issues.map((issue) => `on tag "${tag.title}", ${issue}`));
       }
       if (problems.length > 0) {
         throw readBackFailure(

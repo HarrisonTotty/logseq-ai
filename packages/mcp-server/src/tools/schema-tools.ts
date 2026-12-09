@@ -90,7 +90,10 @@ export const schemaTools: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        title: { type: "string", description: "Title of the new tag, e.g. 'Person'" },
+        title: {
+          type: "string",
+          description: "Title of the new tag, e.g. 'Person'. Must not contain '/', '#' or '[['.",
+        },
         parents: tagList("Tags the new tag extends (inherits properties from)"),
         properties: propertyList("Properties to attach to the tag"),
         description,

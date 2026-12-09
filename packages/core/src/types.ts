@@ -778,7 +778,7 @@ export interface UpdateSchemaPropertyResult {
   property: PropertyInfo;
   /**
    * Set when a type or cardinality change replaced the property: the old
-   * property, renamed and moved to the recycle bin
+   * property, renamed and deleted
    */
   replaced?: SchemaEntityRef | undefined;
   /** Things the caller should know, e.g. allowed tags dropped with a type change */
