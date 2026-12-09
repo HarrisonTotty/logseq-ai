@@ -651,7 +651,7 @@ Common tasks are wrapped in a [justfile](justfile). Run `just` to see them all.
 
 ```bash
 just check          # format-check, lint, typecheck, test — everything CI enforces
-just test           # run all test suites (489 tests)
+just test           # run all test suites (1105 tests)
 just typecheck      # tsc across all three packages
 just lint           # eslint
 just format-check   # prettier, without writing
@@ -670,11 +670,12 @@ surfaces before the test suite runs.
 
 | Package      | Tests | Covers                                                          |
 | ------------ | ----- | --------------------------------------------------------------- |
-| `core`       | 256   | Client transport, DB idents, operations, tasks, templates, errors |
-| `mcp-server` | 233   | Tool registry wiring, Zod validation, handler dispatch and output |
+| `core`       | 734   | Client transport and request pacing, DB idents, operations, rendering, property references and values, schema, tagging, moves, tasks, templates, errors |
+| `mcp-server` | 371   | Tool registry wiring, Zod validation, handler dispatch and output, environment config |
 
-The `mcp-server` tests run against a stubbed `LogseqOperations`, so they need
-no running Logseq. The tool-registry tests assert that every advertised tool
+The `mcp-server` tests run against a stubbed `LogseqOperations` (one handler
+test drives a real one over a stubbed `fetch`), so they need no running
+Logseq. The tool-registry tests assert that every advertised tool
 resolves to a handler — a tool without one is otherwise invisible until a
 client calls it and gets `Unknown tool`.
 
