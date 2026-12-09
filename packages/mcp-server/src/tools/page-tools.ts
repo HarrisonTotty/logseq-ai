@@ -31,14 +31,40 @@ const tagsSchema = {
     "Tags are how DB graphs classify nodes - they replace the file-graph 'type:: #person' convention.",
 };
 
+/**
+ * JSON schema of one property value. Core reads it by the property's type
+ * (`PropertyValueInput`); an array holds the values of a many-valued property.
+ */
+const propertyValueSchema = {
+  anyOf: [
+    { type: "string" as const },
+    { type: "number" as const },
+    { type: "boolean" as const },
+    { type: "array" as const, items: { type: "string" as const } },
+  ],
+};
+
+/** How property values are read, shared by every tool that writes them. */
+const PROPERTY_VALUE_RULES =
+  "Each value follows its property's type: a node property takes page titles, " +
+  "'[[Title]]' or uuids of EXISTING pages or blocks (pages are never created; if the " +
+  "property has allowed tags, each page must carry one of them or a tag that extends " +
+  "one); a date property takes 'YYYY-MM-DD' (linked to that day's journal page); a " +
+  "checkbox takes true/false; a number takes a number. Give several values of a " +
+  "many-valued property as an array - a string is never split on commas. Each property " +
+  "given is set to exactly the value(s) given; an empty string clears it. A value that " +
+  "cannot be used fails the whole call before anything is written.";
+
 /** Shared schema for a property map. */
 const propertiesSchema = {
   type: "object" as const,
   description:
-    "Property values keyed by property title or :db/ident. Example: { Team: 'Platform' }. " +
+    "Property values keyed by property title or :db/ident. Example: { Team: 'Platform', " +
+    "memberOf: ['MLOps', 'SRE'], Started: '2026-01-05', Active: true, Level: 3 }. " +
     "In DB graphs properties are structured fields, not 'key:: value' text. " +
+    `${PROPERTY_VALUE_RULES} ` +
     "An unknown title creates a new text property in the user namespace, so check spelling.",
-  additionalProperties: { type: "string" as const },
+  additionalProperties: propertyValueSchema,
 };
 
 export const pageTools: Tool[] = [
@@ -453,10 +479,11 @@ export const pageTools: Tool[] = [
     name: "update_page_properties",
     description:
       "Set property values on an existing page. Properties in DB graphs are structured " +
-      "fields on the page entity, not 'key:: value' text in the first block, so values are " +
-      "merged into what the page already has. Pass an empty string to clear one. " +
+      "fields on the page entity, not 'key:: value' text in the first block; properties " +
+      "not named keep their values. Pass an empty string to clear one. " +
       "A property that doesn't exist yet is created as a text property in the user " +
-      "namespace; when a user property and a plugin one share a title, the user one is used.",
+      "namespace; when a user property and a plugin one share a title, the user one is used. " +
+      "Every value is read back afterwards, and any that did not store as sent is reported.",
     inputSchema: {
       type: "object",
       properties: {
@@ -467,8 +494,10 @@ export const pageTools: Tool[] = [
         properties: {
           type: "object",
           description:
-            "Properties to set, keyed by property title. Example: { Team: 'Platform', 'Job title': 'Senior Engineer' }",
-          additionalProperties: { type: "string" },
+            "Properties to set, keyed by property title or :db/ident. Example: " +
+            "{ 'Job title': 'Senior Engineer', memberOf: ['MLOps', 'SRE'], Started: '2026-01-05' }. " +
+            PROPERTY_VALUE_RULES,
+          additionalProperties: propertyValueSchema,
         },
       },
       required: ["pageName", "properties"],

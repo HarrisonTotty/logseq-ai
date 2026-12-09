@@ -115,6 +115,27 @@ describe("Property creation in descriptions", () => {
     }
   );
 
+  it.each(["create_page", "create_block", "update_block", "update_page_properties"])(
+    "lets %s take typed values and explains how they are read",
+    (name) => {
+      const schema = schemaOf(name).properties?.properties as {
+        description?: string;
+        additionalProperties?: { anyOf?: Array<{ type?: string; items?: { type?: string } }> };
+      };
+      expect(schema.additionalProperties?.anyOf).toEqual([
+        { type: "string" },
+        { type: "number" },
+        { type: "boolean" },
+        { type: "array", items: { type: "string" } },
+      ]);
+      expect(schema.description).toMatch(/page titles, '\[\[Title\]\]' or uuids of EXISTING/);
+      expect(schema.description).toContain("never created");
+      expect(schema.description).toContain("allowed tags");
+      expect(schema.description).toContain("YYYY-MM-DD");
+      expect(schema.description).toMatch(/never split on commas/);
+    }
+  );
+
   it("says update_page_properties creates user properties and prefers them", () => {
     const description = tools.find((t) => t.name === "update_page_properties")?.description;
     expect(description).toContain("user namespace");

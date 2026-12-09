@@ -298,17 +298,17 @@ the fix is to repair the page rather than write it again.
 | `get_pages` | Get multiple pages in a batch (more efficient) |
 | `get_page_with_context` | Get page with backlinks and forward links |
 | `list_pages` | List all pages in the graph |
-| `create_page` | Create a new page (optionally with blocks) |
+| `create_page` | Create a new page (optionally with tags, typed properties and blocks) |
 | `delete_page` | Delete a page (moves it to the recycle bin) |
 | `rename_page` | Rename a page; references follow automatically |
 | `list_deleted_pages` | List pages in the recycle bin |
 | `restore_page` | Restore a page from the recycle bin |
-| `create_block` | Create a single block |
+| `create_block` | Create a single block (optionally with tags and typed properties) |
 | `create_blocks` | Create multiple blocks with hierarchy, on a page or under a block |
-| `update_block` | Update a block's content |
+| `update_block` | Update a block's content and/or typed properties |
 | `delete_block` | Delete a block |
 | `query_logseq` | Run Datalog queries |
-| `update_page_properties` | Update properties on an existing page; unknown titles become new user properties |
+| `update_page_properties` | Set properties on an existing page - node values by page title or uuid, dates as `YYYY-MM-DD`, lists for many-valued properties - and read them back; unknown titles become new user properties |
 
 **Graph Discovery**
 | Tool | Description |
@@ -492,6 +492,28 @@ added in the Logseq UI - never under the API's plugin namespace. Titles match
 case-insensitively; when a user property and a plugin-namespace one share a
 title, the user property is written, and a title shared by two user
 properties is refused rather than guessed (pass the `:db/ident` instead).
+
+Values are read by the property's type:
+
+| Type | Accepts | Stored as |
+|------|---------|-----------|
+| node | page titles, `[[Title]]`, page or block uuids (`((uuid))` too) | links to those existing pages or blocks; none are created |
+| date | `YYYY-MM-DD` | a link to that day's journal page, created if missing |
+| checkbox | `true`/`false`, or the strings `"true"`/`"false"` | a boolean |
+| number | a number, or a number written as text | a number |
+| text, url | a string (a number or boolean is stored as its text) | text |
+
+A list gives the values of a many-valued property, and the property ends up
+holding exactly those; a single-valued property refuses more than one. A
+string is never split, so titles with commas are safe. An empty string clears
+a property. When a node property has allowed tags, each page must carry one
+of them or a tag that extends one; a title shared by several pages is narrowed
+by those tags, then by preferring a content page over a tag or property, and
+is otherwise refused (pass the uuid). Every value is checked before anything is
+written - on `create_page` and `create_block` before the page or block exists -
+and one error names every value that could not be used. `update_page_properties`
+then reads each property back by ident, comparing node and date values by the
+page they were resolved to.
 
 ### logseq-lain
 

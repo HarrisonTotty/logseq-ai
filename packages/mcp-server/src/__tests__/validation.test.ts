@@ -484,6 +484,49 @@ describe("Page Schemas", () => {
       });
       expect(result.properties.type).toBe("#person");
     });
+
+    it("accepts numbers, booleans and lists of strings, unchanged", () => {
+      // Core reads each value by its property's type; a list is the values of
+      // a many-valued property, so a string is never split on commas.
+      const properties = {
+        memberOf: ["MLOps", "Smith, John"],
+        Level: 3,
+        Active: false,
+        Started: "2026-12-09",
+        Clear: [],
+      };
+      const result = updatePagePropertiesSchema.parse({ pageName: "Test", properties });
+      expect(result.properties).toEqual(properties);
+    });
+
+    it.each([
+      ["an object", { title: "MLOps" }],
+      ["a nested list", [["MLOps"]]],
+      ["a list of numbers", [1, 2]],
+      ["null", null],
+    ])("rejects %s as a value", (_label, value) => {
+      expect(() =>
+        updatePagePropertiesSchema.parse({ pageName: "Test", properties: { memberOf: value } })
+      ).toThrow();
+    });
+  });
+
+  describe("property values on block and page writes", () => {
+    const properties = { memberOf: ["MLOps", "SRE"], Level: 3, Active: true, Team: "Platform" };
+
+    it("accepts typed values in create_page, create_block and update_block", () => {
+      expect(createPageSchema.parse({ pageName: "P", properties }).properties).toEqual(properties);
+      expect(
+        createBlockSchema.parse({ content: "c", pageName: "P", properties }).properties
+      ).toEqual(properties);
+      expect(updateBlockSchema.parse({ uuid: "u", properties }).properties).toEqual(properties);
+    });
+
+    it("rejects an object value", () => {
+      expect(() =>
+        createBlockSchema.parse({ content: "c", pageName: "P", properties: { a: { b: 1 } } })
+      ).toThrow();
+    });
   });
 });
 

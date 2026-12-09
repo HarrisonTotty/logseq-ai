@@ -334,6 +334,47 @@ describe("Page handlers", () => {
     expect(result.content[0]?.text).not.toMatch(/Logseq UI|own namespace/);
   });
 
+  it("passes typed property values through to core unchanged", async () => {
+    // Converting values is core's job: it knows each property's type.
+    const ops = makeStubOps();
+    const properties = { memberOf: ["MLOps", "SRE"], Level: 3, Active: false, Team: "" };
+    await callText(ops, "update_page_properties", { pageName: "Ada", properties });
+    expect(ops.updatePageProperties).toHaveBeenCalledWith({ pageName: "Ada", properties });
+
+    await callText(ops, "update_block", { uuid: UUID, properties });
+    expect(ops.updateBlock).toHaveBeenCalledWith({ uuid: UUID, properties });
+
+    await callText(ops, "create_block", { content: "hi", pageName: "Ada", properties });
+    expect(ops.createBlock).toHaveBeenCalledWith({ content: "hi", pageName: "Ada", properties });
+  });
+
+  it("reports unusable property values as an error", async () => {
+    const ops = makeStubOps();
+    ops.updatePageProperties.mockRejectedValue(
+      new LogseqValidationError(
+        "Nothing was written - these property values could not be used: memberOf: no page " +
+          'titled "Nope" - create it first (values never create pages).',
+        "properties"
+      )
+    );
+    const result = await handleToolCall(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { memberOf: "Nope" },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('memberOf: no page titled "Nope"');
+  });
+
+  it("rejects an object as a property value before calling core", async () => {
+    const ops = makeStubOps();
+    const result = await handleToolCall(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { memberOf: { title: "MLOps" } },
+    });
+    expect(result.isError).toBe(true);
+    expect(ops.updatePageProperties).not.toHaveBeenCalled();
+  });
+
   it("reports an ambiguous property title instead of writing", async () => {
     const ops = makeStubOps();
     ops.updatePageProperties.mockRejectedValue(
