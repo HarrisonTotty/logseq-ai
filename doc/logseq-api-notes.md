@@ -361,6 +361,86 @@ the wrong thing.
 - Pulled refs become objects: `{"ident": ":logseq.property/status.doing"}`.
 - `:db/ident` → `"ident"`, `:db/id` → `"id"`.
 
+## Property values are references too
+
+A `node` or `date` property value is a ref datom from the entity holding the
+property straight to the target, e.g. `[alice :user.property/memberOf-… team]`
+(many-cardinality properties hold one datom per value). A `date` value points
+at the journal page for that day. Graph analysis that only follows
+`:block/refs` from *blocks* misses these (from Logseq's
+`logseq.outliner.pipeline/block-refs`, read from the 2.0.4 bundle):
+
+- Logseq does copy property values that are pages or tagged blocks into the
+  holder's `:block/refs` (except for private built-ins), but for a
+  **page-level** property the holder is the page, which has no `:block/page`.
+  A query shaped `[?b :block/refs ?p] [?b :block/page ?other]` never sees it.
+- **Alias values are removed** from `:block/refs` ("to avoid recursive display
+  bugs"), so an alias is never a ref edge.
+
+`:block/refs` is derived data either way; the property values are the source
+of truth.
+
+Read the values instead. A property's type is `:logseq.property/type`
+(`:node`, `:date`, `:default`, `:url`, `:number`, `:checkbox`, `:datetime`,
+`:asset`); only `:node` and `:date` values are links to pages (`:default`,
+`:url` and `:number` values are value entities owned by the holder). Built-in
+properties carry `:logseq.property/built-in? true`; many built-ins are
+`node`-typed bookkeeping (recycle-bin origin, linked-reference filters, view
+owners, reactions), so follow only the user-facing ones:
+
+| Built-in                     | Title     | Values            |
+| ---------------------------- | --------- | ----------------- |
+| `:block/alias`               | Alias     | Pages (many)      |
+| `:logseq.property/page-tags` | Page Tags | Pages (many)      |
+| `:logseq.property/assignee`  | Assignee  | Pages (many)      |
+
+Note the alias ident is `:block/alias`, not `:logseq.property/alias`.
+
+Datascript only narrows a pattern to an index when its attribute is a
+constant (or a variable bound to exactly one value), so
+`[?holder ?a ?p]` with several property idents bound to `?a` scans every datom
+in the graph. Look the idents up first, then inline one constant-attribute
+pattern per property:
+
+```clojure
+;; 1. Ref-typed user and plugin properties
+[:find ?ident
+ :where
+ [?prop :logseq.property/type ?type]
+ [(contains? #{:node :date} ?type)]
+ [?prop :db/ident ?ident]
+ (not [?prop :logseq.property/built-in? true])
+ (not [?prop :logseq.property/deleted-at _])]
+
+;; 2. Who references what. The referencing page is the holder itself for a
+;;    page-level property, or the holder's page for a block-level one.
+[:find ?target-uuid ?source-title
+ :where
+ (or [?holder :user.property/memberOf-… ?p]
+     [?holder :block/alias ?p])
+ [?p :block/uuid ?target-uuid]
+ [(get-else $ ?holder :block/page ?holder) ?source]
+ (not [?holder :logseq.property/deleted-at _])
+ (not [?source :logseq.property/deleted-at _])
+ [?source :block/title ?source-title]]
+```
+
+Inlined idents must be valid EDN keywords. Logseq builds them from titles by
+keeping only `[0-9a-zA-Z*+!_'?<>=-]` and prefixing a leading digit with `NUM-`
+(the EDN reader rejects a keyword name starting with a digit), so its own
+idents always qualify; check anyway before inlining.
+
+Journal pages are tagged `:logseq.class/Journal` but, unlike other pages, not
+`:logseq.class/Page` (`outliner.page/build-page-tx` skips the type tag when
+`:block/journal-day` is set), so the "user content pages" filter above never
+matches a journal: a `date` value only matters to queries that also look at
+journals.
+
+`findOrphanPages`, `findMissingPages` and `getGraphStats` in
+`@logseq-ai/core` count these references. `findMissingPages` skips aliases: an
+alias page is meant to stay empty. Everything in this section comes from the
+2.0.4 bundle source; the queries have not yet been run against a live graph.
+
 ## Batch writes: `upsertNodes`
 
 `logseq.Editor.upsertNodes(operations, opts)` creates pages, blocks, tags and

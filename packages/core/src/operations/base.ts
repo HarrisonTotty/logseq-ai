@@ -56,6 +56,15 @@ import {
   replaceRefUuids,
   rewritePageRefs,
 } from "./refs.js";
+import {
+  ALIAS_PROPERTY_IDENT,
+  BUILT_IN_PAGE_REF_PROPERTIES,
+  REF_PROPERTY_IDENTS_QUERY,
+  parsePropertyReferences,
+  parseRefPropertyIdents,
+  propertyReferencesQuery,
+  type PropertyReference,
+} from "./property-refs.js";
 
 /**
  * Where-clauses shared by page queries.
@@ -1183,12 +1192,53 @@ export class LogseqOperations {
   // ===========================================================================
 
   /**
+   * Loads the idents of the properties whose values link to pages.
+   *
+   * @returns User and plugin properties typed `node` or `date`, followed by
+   *   {@link BUILT_IN_PAGE_REF_PROPERTIES}
+   *
+   * @remarks
+   * Not cached: properties are created and retyped often enough that a stale
+   * list would quietly misreport orphans, and the query is cheap.
+   *
+   * @internal
+   */
+  protected async loadPageRefPropertyIdents(): Promise<string[]> {
+    const rows = await this.query(REF_PROPERTY_IDENTS_QUERY);
+    return [...parseRefPropertyIdents(rows), ...BUILT_IN_PAGE_REF_PROPERTIES];
+  }
+
+  /**
+   * Lists references to pages made through property values.
+   *
+   * @param idents - Properties to follow, from {@link loadPageRefPropertyIdents}
+   * @param targetClauses - Where-clauses constraining the referenced page `?p`
+   * @returns One entry per (referenced page, referencing page) pair, without
+   *   self-references
+   *
+   * @internal
+   */
+  protected async findPropertyReferences(
+    idents: readonly string[],
+    targetClauses: string
+  ): Promise<PropertyReference[]> {
+    if (idents.length === 0) return [];
+    const rows = await this.query(propertyReferencesQuery(idents, targetClauses));
+    return parsePropertyReferences(rows);
+  }
+
+  /**
    * Summarizes the graph: page counts, tags, orphans, empty pages and tasks.
+   *
+   * @remarks
+   * The orphan and empty-page counts follow property references as well as
+   * text links (see {@link findOrphanPages}); the list of ref-typed properties
+   * is loaded once and shared between the two.
    */
   async getGraphStats(): Promise<GraphStats> {
     await this.ensureDbGraph();
 
-    const [pageRows, journalRows, tagRows, taskRows] = await Promise.all([
+    const [pageRows, journalRows, tagRows, taskRows, refIdents] = await Promise.all([
       this.query(`[:find (count ?p) :where [?p :block/name] ${USER_PAGE_CLAUSES}]`),
       this.query(`
         [:find (count ?p)
@@ -1213,6 +1263,7 @@ export class LogseqOperations {
          [?b :block/page ?task-page]
          ${liveBlockOn("?task-page")}]
       `),
+      this.loadPageRefPropertyIdents(),
     ]);
 
     const pagesByTag: Record<string, number> = {};
@@ -1221,8 +1272,8 @@ export class LogseqOperations {
     }
 
     const [orphans, missing] = await Promise.all([
-      this.findOrphanPages({ limit: Number.MAX_SAFE_INTEGER }),
-      this.findMissingPages(),
+      this.collectOrphanPages({ limit: Number.MAX_SAFE_INTEGER }, refIdents),
+      this.collectMissingPages(1, refIdents),
     ]);
 
     return {
@@ -1245,6 +1296,11 @@ export class LogseqOperations {
    * so there is no such thing as a dangling reference. The useful analogue is a
    * page that is referenced but still empty - a stub someone meant to fill in.
    *
+   * A page counts as referenced by a text link from another page or by another
+   * entity's property value (see {@link findOrphanPages}), except through an
+   * alias: an alias page is meant to stay empty, its content lives on the page
+   * it names.
+   *
    * @example
    * ```typescript
    * const result = await ops.findMissingPages(3);
@@ -1255,8 +1311,19 @@ export class LogseqOperations {
    */
   async findMissingPages(minReferences = 1): Promise<FindMissingPagesResult> {
     await this.ensureDbGraph();
+    return this.collectMissingPages(minReferences, await this.loadPageRefPropertyIdents());
+  }
 
-    const rows = await this.query(`
+  /**
+   * {@link findMissingPages} with the ref-typed property idents already loaded.
+   * @internal
+   */
+  private async collectMissingPages(
+    minReferences: number,
+    refIdents: readonly string[]
+  ): Promise<FindMissingPagesResult> {
+    const [rows, propertyRefs] = await Promise.all([
+      this.query(`
       [:find ?title ?ref-page-title
        :where
        [?b :block/refs ?p]
@@ -1267,15 +1334,22 @@ export class LogseqOperations {
        [?ref-page :block/title ?ref-page-title]
        ${liveBlockOn("?ref-page")}
        [(not= ?ref-page-title ?title)]]
-    `);
+    `),
+      this.findPropertyReferences(
+        refIdents.filter((ident) => ident !== ALIAS_PROPERTY_IDENT),
+        `${USER_PAGE_CLAUSES}
+       (not [?child :block/page ?p])`
+      ),
+    ]);
 
     const pageMap = new Map<string, Set<string>>();
-    for (const row of rows) {
-      const name = String(row[0]);
-      const referencedBy = String(row[1]);
-      if (!pageMap.has(name)) pageMap.set(name, new Set());
-      pageMap.get(name)!.add(referencedBy);
-    }
+    const addReference = (name: string, referencedBy: string): void => {
+      const referrers = pageMap.get(name) ?? new Set<string>();
+      referrers.add(referencedBy);
+      pageMap.set(name, referrers);
+    };
+    for (const row of rows) addReference(String(row[0]), String(row[1]));
+    for (const ref of propertyRefs) addReference(ref.targetTitle, ref.sourceTitle);
 
     const missingPages: MissingPage[] = [];
     for (const [name, referencedBy] of pageMap) {
@@ -1353,6 +1427,14 @@ export class LogseqOperations {
    *
    * @param options - Tag filter, journal inclusion, result limit
    *
+   * @remarks
+   * A page is referenced when a block on another page links to it, or when
+   * another page or block holds it as a property value: a user (or plugin)
+   * property typed `node` or `date`, or one of the built-ins in
+   * {@link BUILT_IN_PAGE_REF_PROPERTIES} such as an alias. So a team page that
+   * people point at through a `memberOf` property is not an orphan, even though
+   * no text links to it. A page referring to itself does not count.
+   *
    * @example
    * ```typescript
    * const result = await ops.findOrphanPages({ tag: "Person" });
@@ -1360,10 +1442,21 @@ export class LogseqOperations {
    */
   async findOrphanPages(options: FindOrphanPagesOptions = {}): Promise<FindOrphanPagesResult> {
     await this.ensureDbGraph();
+    return this.collectOrphanPages(options, await this.loadPageRefPropertyIdents());
+  }
 
+  /**
+   * {@link findOrphanPages} with the ref-typed property idents already loaded.
+   * @internal
+   */
+  private async collectOrphanPages(
+    options: FindOrphanPagesOptions,
+    refIdents: readonly string[]
+  ): Promise<FindOrphanPagesResult> {
     const { tag, includeJournals = false, limit = 100 } = options;
 
-    const rows = await this.query(`
+    const [rows, propertyRefs] = await Promise.all([
+      this.query(`
       [:find ?title ?uuid
        :where
        [?p :block/title ?title]
@@ -1373,7 +1466,11 @@ export class LogseqOperations {
          [?b :block/refs ?p]
          [?b :block/page ?other]
          [(not= ?other ?p)])]
-    `);
+    `),
+      this.findPropertyReferences(refIdents, USER_PAGE_CLAUSES),
+    ]);
+
+    const referencedByProperty = new Set(propertyRefs.map((ref) => ref.targetUuid));
 
     const journalTitles = includeJournals
       ? new Set<string>()
@@ -1409,6 +1506,7 @@ export class LogseqOperations {
 
     for (const row of rows) {
       if (orphanPages.length >= limit) break;
+      if (referencedByProperty.has(String(row[1]))) continue;
 
       const name = String(row[0]);
       const isJournal = journalTitles.has(name);

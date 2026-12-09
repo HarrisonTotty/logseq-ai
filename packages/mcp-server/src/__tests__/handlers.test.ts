@@ -226,6 +226,12 @@ describe("Page handlers", () => {
     expect(text.indexOf("Mid: 5")).toBeLessThan(text.indexOf("Rare: 1"));
   });
 
+  it("says the orphan count includes property references", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "get_graph_stats", {});
+    expect(text).toContain("Orphan Pages: 2 (no incoming links or property references)");
+  });
+
   it("defaults find_missing_pages to a minimum of one reference", async () => {
     const ops = makeStubOps();
     await callText(ops, "find_missing_pages", {});
@@ -293,6 +299,7 @@ describe("Page handlers", () => {
     const text = await callText(ops, "find_orphan_pages", { includeJournals: true });
     expect(text).toContain("**Ada** (Person)");
     expect(text).toContain("**2026-07-01** [journal]");
+    expect(text).toContain("Found 2 orphan pages (no incoming links or property references):");
   });
 
   it("reports how many properties changed", async () => {

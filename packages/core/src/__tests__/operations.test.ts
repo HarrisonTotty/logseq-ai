@@ -106,6 +106,15 @@ const INSERTED_UUID = "6a678e27-0000-4000-8000-000000000012";
 const PARENT_UUID = "6a678e27-0000-4000-8000-000000000020";
 const LAST_CHILD_UUID = "6a678e27-0000-4000-8000-000000000021";
 
+/** Pages and a ref-typed property for the property-reference tests. */
+const MEMBER_OF = ":user.property/memberOf-Xk3ab9cd";
+const TEAM_UUID = "6a678f00-0000-4000-8000-000000000001";
+const LONELY_UUID = "6a678f00-0000-4000-8000-000000000002";
+const ALICE_UUID = "6a678f00-0000-4000-8000-000000000003";
+const STUB_UUID = "6a678f00-0000-4000-8000-000000000004";
+const PLANNING_UUID = "6a678f00-0000-4000-8000-000000000005";
+const BOB_UUID = "6a678f00-0000-4000-8000-000000000006";
+
 describe("LogseqOperations", () => {
   let ops: LogseqOperations;
   let originalFetch: typeof global.fetch;
@@ -1123,12 +1132,65 @@ describe("LogseqOperations", () => {
       expect(stats.tasks).toBe(7);
       expect(stats.pagesByTag).toEqual({ Person: 4, Tool: 2 });
     });
+
+    it("counts property references when counting orphans and empty pages", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (query.includes(":logseq.property/type")) return [[MEMBER_OF]];
+          if (query.includes("not-join")) {
+            return [
+              ["Platform Team", TEAM_UUID],
+              ["Lonely", LONELY_UUID],
+            ];
+          }
+          if (query.includes("get-else")) {
+            // The orphan lookup sees Platform Team (it has content); the empty-page
+            // lookup excludes it and sees the empty Roadmap stub instead.
+            return query.includes("(not [?child :block/page ?p])")
+              ? [[STUB_UUID, "Roadmap", ALICE_UUID, "Alice"]]
+              : [[TEAM_UUID, "Platform Team", ALICE_UUID, "Alice"]];
+          }
+          return [];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const stats = await ops.getGraphStats();
+
+      expect(stats.orphanPages).toBe(1);
+      expect(stats.missingPages).toBe(1);
+      // The ref-typed property list is loaded once and shared by both counts.
+      const identQueries = calls.filter(
+        (c) =>
+          c.method === "logseq.DB.datascriptQuery" &&
+          String(c.args[0]).includes(":logseq.property/type")
+      );
+      expect(identQueries).toHaveLength(1);
+    });
   });
 
   describe("findMissingPages", () => {
+    /** Answers the text-link, property-ident and property-reference queries. */
+    function missingPagesFetch(tables: {
+      links?: unknown[][];
+      idents?: unknown[][];
+      propertyRefs?: unknown[][];
+    }) {
+      return stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (query.includes(":logseq.property/type")) return tables.idents ?? [];
+          if (query.includes("get-else")) return tables.propertyRefs ?? [];
+          if (query.includes("?ref-page-title")) return tables.links ?? [];
+          return [];
+        },
+      });
+    }
+
     it("groups referencing pages and sorts by reference count", async () => {
-      const { fetchImpl } = stubFetch({
-        "logseq.DB.datascriptQuery": [
+      const { fetchImpl } = missingPagesFetch({
+        links: [
           ["Stub A", "Page 1"],
           ["Stub A", "Page 2"],
           ["Stub B", "Page 1"],
@@ -1145,8 +1207,8 @@ describe("LogseqOperations", () => {
     });
 
     it("filters by minimum references", async () => {
-      const { fetchImpl } = stubFetch({
-        "logseq.DB.datascriptQuery": [
+      const { fetchImpl } = missingPagesFetch({
+        links: [
           ["Stub A", "Page 1"],
           ["Stub A", "Page 2"],
           ["Stub B", "Page 1"],
@@ -1158,6 +1220,54 @@ describe("LogseqOperations", () => {
 
       expect(result.total).toBe(1);
       expect(result.missingPages[0]?.name).toBe("Stub A");
+    });
+
+    it("counts pages referencing the stub through a property value", async () => {
+      const { fetchImpl } = missingPagesFetch({
+        links: [["Roadmap", "Planning"]],
+        idents: [[MEMBER_OF]],
+        propertyRefs: [
+          [STUB_UUID, "Roadmap", ALICE_UUID, "Alice"],
+          // Planning links to it in text too; one referencing page, not two.
+          [STUB_UUID, "Roadmap", PLANNING_UUID, "Planning"],
+          [TEAM_UUID, "Platform Team", ALICE_UUID, "Alice"],
+        ],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.findMissingPages();
+
+      expect(result.missingPages).toEqual([
+        { name: "Roadmap", referenceCount: 2, referencedBy: ["Alice", "Planning"] },
+        { name: "Platform Team", referenceCount: 1, referencedBy: ["Alice"] },
+      ]);
+    });
+
+    it("does not count a page whose property points back at itself", async () => {
+      const { fetchImpl } = missingPagesFetch({
+        idents: [[MEMBER_OF]],
+        propertyRefs: [[STUB_UUID, "Roadmap", STUB_UUID, "Roadmap"]],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect((await ops.findMissingPages()).total).toBe(0);
+    });
+
+    it("follows ref-typed properties to empty pages, but not aliases", async () => {
+      const { fetchImpl, calls } = missingPagesFetch({ idents: [[MEMBER_OF]] });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.findMissingPages();
+
+      const refQuery = String(
+        calls.find((c) => String(c.args[0]).includes("get-else"))?.args[0] ?? ""
+      );
+      expect(refQuery).toContain(`[?holder ${MEMBER_OF} ?p]`);
+      expect(refQuery).toContain("[?holder :logseq.property/assignee ?p]");
+      expect(refQuery).toContain("[?holder :logseq.property/page-tags ?p]");
+      expect(refQuery).toContain("(not [?child :block/page ?p])");
+      // An alias page is empty by design; its content lives on the page it names.
+      expect(refQuery).not.toContain(":block/alias");
     });
   });
 
@@ -1255,6 +1365,74 @@ describe("LogseqOperations", () => {
 
       expect(result.orphanPages.map((p) => p.name)).toEqual(["Alice"]);
       expect(result.orphanPages[0]?.tags).toEqual(["Person"]);
+    });
+
+    it("does not report a page referenced only through a property value", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (query.includes(":logseq.property/type")) return [[MEMBER_OF]];
+          if (query.includes("not-join")) {
+            return [
+              ["Platform Team", TEAM_UUID],
+              ["Lonely", LONELY_UUID],
+            ];
+          }
+          if (query.includes("get-else")) {
+            return [[TEAM_UUID, "Platform Team", ALICE_UUID, "Alice"]];
+          }
+          return [];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.findOrphanPages();
+
+      expect(result.orphanPages.map((p) => p.name)).toEqual(["Lonely"]);
+
+      const refQuery = String(
+        calls.find((c) => String(c.args[0]).includes("get-else"))?.args[0] ?? ""
+      );
+      expect(refQuery).toContain(`[?holder ${MEMBER_OF} ?p]`);
+      expect(refQuery).toContain("[?holder :block/alias ?p]");
+      expect(refQuery).toContain("[?holder :logseq.property/page-tags ?p]");
+      expect(refQuery).toContain("[?holder :logseq.property/assignee ?p]");
+      expect(refQuery).toContain("[?page-class :db/ident :logseq.class/Page]");
+    });
+
+    it("still reports a page whose only property reference is to itself", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (query.includes(":logseq.property/type")) return [[MEMBER_OF]];
+          if (query.includes("not-join")) return [["Lonely", LONELY_UUID]];
+          if (query.includes("get-else")) return [[LONELY_UUID, "Lonely", LONELY_UUID, "Lonely"]];
+          return [];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.findOrphanPages();
+
+      expect(result.orphanPages.map((p) => p.name)).toEqual(["Lonely"]);
+    });
+
+    it("follows built-in page refs even when no user property is ref-typed", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (query.includes("not-join")) return [["Bob", BOB_UUID]];
+          // Robert's alias is Bob.
+          if (query.includes("get-else")) return [[BOB_UUID, "Bob", ALICE_UUID, "Robert"]];
+          return [];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.findOrphanPages();
+
+      expect(result.total).toBe(0);
+      expect(calls.some((c) => String(c.args[0]).includes("[?holder :block/alias ?p]"))).toBe(true);
     });
   });
 

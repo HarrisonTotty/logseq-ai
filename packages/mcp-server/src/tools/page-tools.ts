@@ -375,8 +375,8 @@ export const pageTools: Tool[] = [
     name: "get_graph_stats",
     description:
       "Summarize the graph: total content pages, page counts per tag, journal count, " +
-      "task count, orphan pages (no incoming links) and empty referenced pages. " +
-      "Useful for a health overview.",
+      "task count, orphan pages (nothing links to them or points at them through a property) " +
+      "and empty referenced pages. Useful for a health overview.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -388,7 +388,9 @@ export const pageTools: Tool[] = [
       "Find pages that are referenced but still empty - stubs someone meant to fill in. " +
       "Note that DB graphs create a real page as soon as you write [[Something]], so there are " +
       "no dangling references; an empty referenced page is the equivalent signal. " +
-      "Sorted by reference count.",
+      "A reference is a text link or a property value pointing at the page (node or date " +
+      "properties, page tags, assignees); aliases do not count, since an alias page is " +
+      "meant to stay empty. Sorted by reference count.",
     inputSchema: {
       type: "object",
       properties: {
@@ -428,8 +430,11 @@ export const pageTools: Tool[] = [
   {
     name: "find_orphan_pages",
     description:
-      "Find pages with no incoming links. These exist but nothing references them - " +
-      "often forgotten or disconnected content worth linking or cleaning up.",
+      "Find pages nothing references - often forgotten or disconnected content worth " +
+      "linking or cleaning up. A page is referenced when another page links to it in text, " +
+      "or when another page or block holds it as a property value: a node or date property " +
+      "(e.g. a team page that people's memberOf property points at), an alias, page tags " +
+      "or an assignee. A page referencing itself does not count.",
     inputSchema: {
       type: "object",
       properties: {

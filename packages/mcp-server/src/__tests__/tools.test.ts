@@ -129,4 +129,20 @@ describe("Task vocabulary in schemas", () => {
     // prefix is literal text, so the description has to say so.
     expect(tools.find((t) => t.name === "create_task")?.description).toContain("TODO");
   });
+
+  it.each(["find_orphan_pages", "find_missing_pages", "get_graph_stats"])(
+    "says %s counts property references, not just text links",
+    (name) => {
+      // A client reading "no incoming links" would expect a page that is only
+      // a property value somewhere (a team page behind memberOf) to be listed.
+      expect(tools.find((t) => t.name === name)?.description).toMatch(/propert/i);
+    }
+  );
+
+  it("tells callers that aliases keep a page out of the orphan list but not the stub list", () => {
+    expect(tools.find((t) => t.name === "find_orphan_pages")?.description).toContain("alias");
+    expect(tools.find((t) => t.name === "find_missing_pages")?.description).toMatch(
+      /aliases do not count/
+    );
+  });
 });

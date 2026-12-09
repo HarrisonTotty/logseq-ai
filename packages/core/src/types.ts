@@ -480,7 +480,7 @@ export interface MissingPage {
   name: string;
   /** Number of distinct pages referencing it */
   referenceCount: number;
-  /** Names of pages that reference it */
+  /** Names of pages that reference it, by text link or property value */
   referencedBy: string[];
 }
 
@@ -524,7 +524,7 @@ export interface FindPagesByPropertiesResult {
 }
 
 /**
- * A page with no incoming links.
+ * A page with no incoming links and no property references from other pages.
  */
 export interface OrphanPage {
   /** Display title of the page */
@@ -668,7 +668,7 @@ export interface GraphStats {
   totalPages: number;
   /** Count of pages by tag */
   pagesByTag: Record<string, number>;
-  /** Number of pages with no incoming links */
+  /** Number of pages with no incoming links or property references */
   orphanPages: number;
   /** Number of referenced pages that don't exist */
   missingPages: number;

@@ -357,7 +357,7 @@ export async function handlePageTools(
         `Total Pages: ${stats.totalPages}`,
         `Journal Pages: ${stats.journalPages}`,
         `Tasks: ${stats.tasks}`,
-        `Orphan Pages: ${stats.orphanPages} (no incoming links)`,
+        `Orphan Pages: ${stats.orphanPages} (no incoming links or property references)`,
         `Empty Referenced Pages: ${stats.missingPages}`,
         ``,
         `Pages by Tag:`,
@@ -434,7 +434,7 @@ export async function handlePageTools(
       }
 
       const lines = [
-        `🏝️ Found ${result.total} orphan pages (no incoming links):`,
+        `🏝️ Found ${result.total} orphan pages (no incoming links or property references):`,
         ``,
         ...result.orphanPages.map((p) => {
           const tagStr = p.tags && p.tags.length > 0 ? ` (${p.tags.join(", ")})` : "";

@@ -314,9 +314,9 @@ the fix is to repair the page rather than write it again.
 | Tool | Description |
 |------|-------------|
 | `get_current_graph` | Get current graph info |
-| `get_graph_stats` | Get graph statistics (pages by type, orphans, etc.) |
-| `find_missing_pages` | Find referenced pages that don't exist |
-| `find_orphan_pages` | Find pages with no incoming links |
+| `get_graph_stats` | Get graph statistics (pages by type, orphans, empty referenced pages, etc.) |
+| `find_missing_pages` | Find pages that are referenced (by text link or property value) but still empty |
+| `find_orphan_pages` | Find pages nothing references: no text links, and no other page or block holds them as a property value (node/date properties, alias, page tags, assignee) |
 | `find_pages_by_properties` | Find pages by property values |
 | `find_related_pages` | Find backlinks and forward links |
 | `get_block_backlinks` | Find blocks referencing a block |
