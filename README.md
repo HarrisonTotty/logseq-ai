@@ -587,7 +587,7 @@ one in its reply. Logseq will not delete such a nested page on its own, so
 asking `purge_page` for one names the recycled page above it to purge or restore
 instead.
 
-#### Properties
+#### Writing Properties
 
 A property title that does not exist yet (in `update_page_properties`, or the
 `properties` of `create_page`, `create_block` and `update_block`) is created as
