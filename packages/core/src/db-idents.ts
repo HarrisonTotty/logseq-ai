@@ -52,6 +52,45 @@ export const USED_TEMPLATE_PROPERTY_IDENT = ":logseq.property/used-template";
 export const TEMPLATE_APPLIED_TO_PROPERTY_IDENT = ":logseq.property/template-applied-to";
 
 // =============================================================================
+// Property schema
+// =============================================================================
+
+/** `:db/ident` of the built-in Property class. Every property entity carries it. */
+export const PROPERTY_CLASS_IDENT = ":logseq.class/Property";
+
+/**
+ * Value types a user property can be created with, as Logseq names them.
+ *
+ * @remarks
+ * Mirrors Logseq's `user-built-in-property-types` minus `asset`, which the
+ * HTTP API has no way to fill. `default` is plain text.
+ */
+export const USER_PROPERTY_TYPES = [
+  "default",
+  "number",
+  "date",
+  "datetime",
+  "checkbox",
+  "url",
+  "node",
+] as const;
+
+/**
+ * Property types that may hold many values.
+ *
+ * @remarks
+ * Mirrors Logseq's `cardinality-property-types`. `checkbox` and `datetime`
+ * are single-valued only.
+ */
+export const MANY_CARDINALITY_PROPERTY_TYPES: readonly string[] = [
+  "default",
+  "number",
+  "url",
+  "date",
+  "node",
+];
+
+// =============================================================================
 // Task status
 // =============================================================================
 

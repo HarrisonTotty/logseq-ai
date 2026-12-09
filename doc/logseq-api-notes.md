@@ -131,7 +131,59 @@ already exists:
   `:plugin.property._test_plugin/`. Attempting anything else fails with
   `"Plugins can only upsert its own properties"`.
 
-Pre-creating a property in the Logseq UI gives it a cleaner ident.
+The same goes for `upsertProperty(key, schema, opts)`: it always creates
+`:plugin.property._test_plugin/<key>`, and on an existing **user** property it
+fails with `"Plugins can only upsert its own properties"`. Those plugin
+properties are where stray `_test_plugin` properties in a graph come from.
+
+### Creating user properties: `upsertNodes`
+
+`upsertNodes` goes through Logseq's EDN import path instead, which mints
+user idents (verified on 2.0.4):
+
+```json
+["logseq.Editor.upsertNodes", [
+  [{"operation": "add", "entityType": "property",
+    "data": {"title": "Nickname", "property-type": "default",
+             "property-cardinality": "one"}}],
+  {}
+]]
+```
+
+- Creates `:user.property/<normalized title>-<random suffix>`. The suffix is
+  random every time, so the call never collides with an existing ident — and
+  will happily create a **second** property with a title that is already
+  taken. Check for the title first.
+- `property-type` is one of `default` (text), `number`, `date`, `datetime`,
+  `checkbox`, `url`, `node` (Logseq also knows `asset`). **An unknown type is
+  silently ignored** and a text property is created (`ops->properties` only
+  sets `:logseq.property/type` for types in `user-built-in-property-types`).
+- `property-cardinality` is `"one"` or `"many"`; `checkbox` and `datetime`
+  cannot be many (`cardinality-property-types`).
+- `id` is optional for properties; it only correlates pages with the blocks
+  added to them in the same call.
+- A title that is a uuid string is read as a reference to an **existing**
+  property, not as a name — never pass one.
+- Titles are validated like page titles: not blank, no `#` or `/`, and not
+  starting with `[[`.
+- The result is a summary string such as `"Added: {:property 1}."`, with no
+  ident or uuid, so look the property up by title afterwards.
+
+`LogseqOperations.createUserProperty(title, {type, cardinality})` does all of
+this: it refuses titles a live user property already has, creates the
+property, reads it back by title and checks the stored type and cardinality.
+`update_page_properties`, `create_page`, `create_block` and `update_block` use
+it for unknown property titles and never fall back to `upsertProperty`.
+
+### Resolving a property title
+
+Several properties can share a title: Logseq keeps property titles unique
+only case-sensitively, lets a user property reuse a built-in's title, and
+plugin-namespace properties sit alongside user ones. Title lookups here are
+case-insensitive and pick a **user** property first, then a built-in, then
+anything else, then a plugin one. Two candidates of the same kind (that do not
+differ in exact case) are refused as ambiguous; pass the `:db/ident` instead.
+Properties in the recycle bin are ignored.
 
 ### A discarded property write still reports success
 
@@ -373,6 +425,8 @@ properties in one transaction. Schema:
 - `data.page-id`: required for `add block` — a page uuid, or the `id` of a page
   created in the same call
 - `data.tags`: class uuids to apply to a new block
+- `data.property-type` / `data.property-cardinality`: schema of a new
+  property; see [Creating user properties](#creating-user-properties-upsertnodes)
 
 `opts` accepts `{"dry-run": true}`. The call returns a human-readable summary
 (`"Added: {:page 1, :block 2}."`) and **not** the created uuids — look entities

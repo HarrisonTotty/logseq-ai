@@ -36,7 +36,8 @@ const propertiesSchema = {
   type: "object" as const,
   description:
     "Property values keyed by property title or :db/ident. Example: { Team: 'Platform' }. " +
-    "In DB graphs properties are structured fields, not 'key:: value' text.",
+    "In DB graphs properties are structured fields, not 'key:: value' text. " +
+    "An unknown title creates a new text property in the user namespace, so check spelling.",
   additionalProperties: { type: "string" as const },
 };
 
@@ -454,7 +455,8 @@ export const pageTools: Tool[] = [
       "Set property values on an existing page. Properties in DB graphs are structured " +
       "fields on the page entity, not 'key:: value' text in the first block, so values are " +
       "merged into what the page already has. Pass an empty string to clear one. " +
-      "A property that doesn't exist yet is created.",
+      "A property that doesn't exist yet is created as a text property in the user " +
+      "namespace; when a user property and a plugin one share a title, the user one is used.",
     inputSchema: {
       type: "object",
       properties: {

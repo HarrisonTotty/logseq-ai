@@ -308,7 +308,7 @@ the fix is to repair the page rather than write it again.
 | `update_block` | Update a block's content |
 | `delete_block` | Delete a block |
 | `query_logseq` | Run Datalog queries |
-| `update_page_properties` | Update properties on an existing page |
+| `update_page_properties` | Update properties on an existing page; unknown titles become new user properties |
 
 **Graph Discovery**
 | Tool | Description |
@@ -447,6 +447,16 @@ shows what is in there, `restore_page` brings a page back (verified by re-readin
 since Logseq reports success even for property writes it discards), and
 `rename_page` frees a title without deleting anything. Rename and restore both
 refuse conflicting titles - live or recycled - rather than creating duplicates.
+
+#### Properties
+
+A property title that does not exist yet (in `update_page_properties`, or the
+`properties` of `create_page`, `create_block` and `update_block`) is created as
+a text property in the user namespace (`:user.property/...`), the same as one
+added in the Logseq UI - never under the API's plugin namespace. Titles match
+case-insensitively; when a user property and a plugin-namespace one share a
+title, the user property is written, and a title shared by two user
+properties is refused rather than guessed (pass the `:db/ident` instead).
 
 ### logseq-lain
 

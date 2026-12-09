@@ -39,6 +39,8 @@ import type {
   FindBlocksOptions,
   FindBlocksResult,
   FoundBlock,
+  CreatePropertyOptions,
+  PropertyRef,
 } from "../types.js";
 import {
   LogseqApiError,
@@ -47,8 +49,22 @@ import {
   LogseqNotFoundError,
   LogseqValidationError,
 } from "../errors.js";
-import { IdentResolver, TASK_CLASS_IDENT } from "../db-idents.js";
-import { escapeQueryString, assertUuid, isUuid, truncate, epochMsToIso } from "./helpers.js";
+import {
+  IdentResolver,
+  TASK_CLASS_IDENT,
+  PROPERTY_CLASS_IDENT,
+  USER_PROPERTY_TYPES,
+  MANY_CARDINALITY_PROPERTY_TYPES,
+} from "../db-idents.js";
+import {
+  escapeQueryString,
+  assertUuid,
+  isUuid,
+  truncate,
+  epochMsToIso,
+  notRecycled,
+} from "./helpers.js";
+import { PropertyIndex, keywordName, propertyNamespace } from "./properties.js";
 import {
   collectPageRefTitles,
   collectRefUuids,
@@ -116,8 +132,8 @@ export class LogseqOperations {
   /** Resolves status/priority idents to the numeric ids property writes need. */
   protected idents: IdentResolver;
 
-  /** Cached title -> `:db/ident` map for the graph's properties. */
-  private propertyIdentCache: Map<string, string> | null = null;
+  /** Cached title/ident index of the graph's live properties. */
+  private propertyIndexCache: PropertyIndex | null = null;
 
   /** Cached result of the DB-graph check. */
   private isDbGraph: boolean | null = null;
@@ -282,33 +298,34 @@ export class LogseqOperations {
   // ===========================================================================
 
   /**
-   * Loads the graph's property titles and idents.
+   * Loads the graph's live property titles and idents.
+   *
+   * @remarks
+   * Properties sitting in the recycle bin are left out: the user deleted them,
+   * so a value must not land on one, and a deleted title must not shadow - or
+   * make ambiguous - a live property's.
+   *
    * @internal
    */
-  protected async getPropertyIdents(): Promise<Map<string, string>> {
-    if (this.propertyIdentCache) return this.propertyIdentCache;
+  protected async getPropertyIndex(): Promise<PropertyIndex> {
+    if (this.propertyIndexCache) return this.propertyIndexCache;
 
     const rows = await this.query(`
       [:find ?ident ?title
        :where
        [?p :block/tags ?c]
-       [?c :db/ident :logseq.class/Property]
+       [?c :db/ident ${PROPERTY_CLASS_IDENT}]
        [?p :db/ident ?ident]
-       [?p :block/title ?title]]
+       [?p :block/title ?title]
+       ${notRecycled("?p")}]
     `);
 
-    const map = new Map<string, string>();
-    for (const row of rows) {
-      const ident = String(row[0]);
-      const title = String(row[1]);
-      // Index by title (case-insensitively) and by ident so callers may use either.
-      map.set(title.toLowerCase(), ident);
-      map.set(ident.toLowerCase(), ident);
-      map.set(ident.replace(/^:/, "").toLowerCase(), ident);
-    }
+    const index = new PropertyIndex(
+      rows.map((row) => ({ ident: String(row[0]), title: String(row[1]) }))
+    );
 
-    this.propertyIdentCache = map;
-    return map;
+    this.propertyIndexCache = index;
+    return index;
   }
 
   /**
@@ -316,17 +333,208 @@ export class LogseqOperations {
    *
    * @param nameOrIdent - Property title (e.g. `"Status"`) or ident
    * @returns The matching ident, or undefined if the property doesn't exist
+   * @throws {LogseqValidationError} If the title is ambiguous
+   *
+   * @remarks
+   * When several properties share a title, a user property wins over a
+   * built-in one, and either wins over a plugin-namespace one. Several of the
+   * same kind are refused rather than picked at random.
    */
   async resolvePropertyIdent(nameOrIdent: string): Promise<string | undefined> {
-    const map = await this.getPropertyIdents();
-    return (
-      map.get(nameOrIdent.toLowerCase().replace(/^:/, "")) ?? map.get(nameOrIdent.toLowerCase())
-    );
+    const index = await this.getPropertyIndex();
+    return index.resolve(nameOrIdent);
   }
 
   /** Drops cached property lookups. Call after creating a property. */
   protected invalidatePropertyCache(): void {
-    this.propertyIdentCache = null;
+    this.propertyIndexCache = null;
+  }
+
+  /**
+   * Creates a property in the user namespace (`:user.property/...`).
+   *
+   * @param title - Property title as it should appear in Logseq
+   * @param options - Value type (default `default`, i.e. text) and cardinality
+   *   (default `one`)
+   * @returns The new property, as read back from the graph
+   * @throws {LogseqValidationError} If the title is blank or a uuid, the type
+   *   or cardinality is not supported, or a live user property already has
+   *   this title
+   * @throws {LogseqApiError} If Logseq rejects the creation, or the property
+   *   cannot be found afterwards with the requested schema
+   *
+   * @remarks
+   * `logseq.Editor.upsertProperty` always creates inside the calling plugin's
+   * namespace - over HTTP that is `:plugin.property._test_plugin/`, which is
+   * where stray properties came from. `upsertNodes` goes through Logseq's
+   * import path instead and mints a user ident with a random suffix
+   * (`:user.property/<name>-<suffix>`). There is deliberately no fallback to
+   * `upsertProperty`: a property in the wrong namespace is worse than an error.
+   *
+   * `upsertNodes` only answers with a summary string, so the property is found
+   * again by title. Refusing an existing title up front is what makes that
+   * lookup unambiguous - and Logseq would otherwise happily mint a second
+   * property with the same title under a new suffix.
+   *
+   * Logseq silently ignores an unknown `property-type` and creates a text
+   * property, so types are checked here and the stored schema is read back.
+   *
+   * @example
+   * ```typescript
+   * const team = await ops.createUserProperty("Team");
+   * const members = await ops.createUserProperty("Members", { type: "node", cardinality: "many" });
+   * ```
+   */
+  async createUserProperty(
+    title: string,
+    options: CreatePropertyOptions = {}
+  ): Promise<PropertyRef> {
+    await this.ensureDbGraph();
+
+    const name = title.trim();
+    if (!name) {
+      throw new LogseqValidationError("A property title must not be empty", "title", title);
+    }
+    if (isUuid(name)) {
+      throw new LogseqValidationError(
+        `"${name}" cannot be a property title: Logseq reads a uuid as a reference to an ` +
+          `existing property, not as a name.`,
+        "title",
+        title
+      );
+    }
+
+    const type = options.type ?? "default";
+    if (!(USER_PROPERTY_TYPES as readonly string[]).includes(type)) {
+      throw new LogseqValidationError(
+        `Unsupported property type "${type}". Use one of: ${USER_PROPERTY_TYPES.join(", ")}.`,
+        "type",
+        type
+      );
+    }
+
+    const cardinality = options.cardinality ?? "one";
+    if (cardinality !== "one" && cardinality !== "many") {
+      throw new LogseqValidationError(
+        `Unsupported cardinality "${String(cardinality)}". Use "one" or "many".`,
+        "cardinality",
+        cardinality
+      );
+    }
+    if (cardinality === "many" && !MANY_CARDINALITY_PROPERTY_TYPES.includes(type)) {
+      throw new LogseqValidationError(
+        `A ${type} property can only hold one value.`,
+        "cardinality",
+        cardinality
+      );
+    }
+
+    const existing = await this.findUserPropertiesByTitle(name);
+    const [clash] = existing;
+    if (clash) {
+      throw new LogseqValidationError(
+        `A user property titled "${clash.title}" already exists (${clash.ident}).`,
+        "title",
+        title
+      );
+    }
+
+    const data: Record<string, unknown> = { title: name, "property-type": type };
+    if (options.cardinality) data["property-cardinality"] = options.cardinality;
+
+    const result = await this.client.upsertNodes([
+      { operation: "add", entityType: "property", data },
+    ]);
+    // Even a failed call may have landed (a timeout), so never trust the cache now.
+    this.invalidatePropertyCache();
+
+    if (!result.success) {
+      throw await this.toVerifiedError(result, `Create property "${name}"`, () =>
+        this.describeCreatedProperty(name)
+      );
+    }
+
+    const created = await this.findUserPropertiesByTitle(name);
+    const [property] = created;
+    if (!property) {
+      throw new LogseqApiError(
+        `Create property "${name}" reported success (${String(result.data)}), but no user ` +
+          `property with that title exists afterwards.`,
+        "logseq.Editor.upsertNodes"
+      );
+    }
+    if (created.length > 1) {
+      throw new LogseqApiError(
+        `Create property "${name}" left ${created.length} user properties with that title ` +
+          `(${created.map((p) => p.ident).join(", ")}); something else created one at the same time.`,
+        "logseq.Editor.upsertNodes"
+      );
+    }
+    if (property.type !== type || property.cardinality !== cardinality) {
+      throw new LogseqApiError(
+        `Property "${name}" was created (${property.ident}) as ${property.type}/` +
+          `${property.cardinality} instead of ${type}/${cardinality}.`,
+        "logseq.Editor.upsertNodes"
+      );
+    }
+
+    return property;
+  }
+
+  /**
+   * Finds live user properties whose title matches, case-insensitively.
+   * @internal
+   */
+  private async findUserPropertiesByTitle(title: string): Promise<PropertyRef[]> {
+    const rows = await this.query(`
+      [:find ?p ?ident ?title ?uuid ?type ?cardinality
+       :where
+       [?p :block/tags ?c]
+       [?c :db/ident ${PROPERTY_CLASS_IDENT}]
+       [?p :db/ident ?ident]
+       [?p :block/title ?title]
+       [(clojure.string/lower-case ?title) ?lower-title]
+       [(= ?lower-title "${escapeQueryString(title.toLowerCase())}")]
+       [?p :block/uuid ?uuid]
+       [(get-else $ ?p :logseq.property/type :default) ?type]
+       [(get-else $ ?p :db/cardinality :db.cardinality/one) ?cardinality]
+       ${notRecycled("?p")}]
+    `);
+
+    return rows
+      .map((row) => ({
+        id: Number(row[0]),
+        ident: String(row[1]),
+        title: String(row[2]),
+        uuid: String(row[3]),
+        type: keywordName(row[4]),
+        cardinality: keywordName(row[5]) === "many" ? ("many" as const) : ("one" as const),
+      }))
+      .filter((property) => propertyNamespace(property.ident) === "user");
+  }
+
+  /**
+   * Describes whether a timed-out property creation landed.
+   * @internal
+   */
+  private async describeCreatedProperty(title: string): Promise<string> {
+    let found = await this.findUserPropertiesByTitle(title);
+    if (found.length === 0 && this.readBackGraceMs > 0) {
+      await sleep(this.readBackGraceMs);
+      found = await this.findUserPropertiesByTitle(title);
+    }
+    const [property] = found;
+    if (property) {
+      return (
+        `A user property titled "${property.title}" now exists (${property.ident}), so the ` +
+        `write did land despite the error - use it instead of creating it again.`
+      );
+    }
+    return (
+      `No user property titled "${title}" exists yet, but the timed-out create may still be ` +
+      `queued inside Logseq and can commit minutes later. Check before retrying - creating ` +
+      `it again too early makes a duplicate.`
+    );
   }
 
   /**
@@ -1024,16 +1232,17 @@ export class LogseqOperations {
    *
    * @returns The page's properties after the update
    * @throws {LogseqNotFoundError} If the page doesn't exist
+   * @throws {LogseqValidationError} If a property title is ambiguous
    *
    * @remarks
    * Properties in DB graphs are first-class entities, not `key:: value` text in
    * the first block. Values are merged into whatever the page already has;
    * pass an empty string to clear one.
    *
-   * A property that does not exist yet is created. Logseq only lets an API
-   * caller create properties inside its own namespace, so new properties land
-   * under `:plugin.property._test_plugin/`. Pre-creating the property in the
-   * Logseq UI gives it a cleaner ident.
+   * A property that does not exist yet is created as a user property
+   * (`:user.property/...`) of the default (text) type; see
+   * {@link createUserProperty}. When a title matches both a user property and
+   * a plugin-namespace one, the user property is written.
    *
    * @example
    * ```typescript
@@ -1081,36 +1290,64 @@ export class LogseqOperations {
 
   /**
    * Writes property values onto a block or page entity.
+   *
+   * @remarks
+   * Keys are all resolved before any value is written: an ambiguous title
+   * fails the call before anything is created or stored, and a property that
+   * cannot be created leaves no values half-written.
+   *
    * @internal
    */
   protected async applyProperties(
     uuid: string,
     properties: Record<string, unknown>
   ): Promise<void> {
-    for (const [key, value] of Object.entries(properties)) {
-      let ident = await this.resolvePropertyIdent(key);
+    const targets = await this.resolvePropertyTargets(Object.entries(properties));
 
-      if (!ident) {
-        const created = await this.client.call<{ ident?: string }>("logseq.Editor.upsertProperty", [
-          key,
-          {},
-          {},
-        ]);
-        this.throwOnError(created, `Create property "${key}"`);
-        ident = created.data?.ident;
-        this.invalidatePropertyCache();
-      }
-
-      if (!ident) {
-        throw new LogseqApiError(
-          `Could not resolve or create property "${key}"`,
-          "logseq.Editor.upsertProperty"
-        );
-      }
-
+    for (const { key, ident, value } of targets) {
       const set = await this.client.upsertBlockProperty(uuid, ident.replace(/^:/, ""), value);
       this.throwOnError(set, `Set property "${key}"`);
     }
+  }
+
+  /**
+   * Resolves the keys of a property map to idents, creating user properties
+   * for any that match nothing.
+   *
+   * @returns The entries in order, each with its ident
+   *
+   * @remarks
+   * The property index is cached for the life of this instance, so a property
+   * added in the Logseq UI since then looks missing. Re-reading once before
+   * creating is what stops that from becoming a second property with the same
+   * title. Each creation refreshes the index too, so two keys that differ only
+   * in case end up on the one new property.
+   *
+   * @internal
+   */
+  private async resolvePropertyTargets(
+    entries: Array<[string, unknown]>
+  ): Promise<Array<{ key: string; ident: string; value: unknown }>> {
+    const cached: Array<{ key: string; ident: string | undefined; value: unknown }> = [];
+    for (const [key, value] of entries) {
+      cached.push({ key, ident: await this.resolvePropertyIdent(key), value });
+    }
+
+    const targets: Array<{ key: string; ident: string; value: unknown }> = [];
+    let refreshed = false;
+    for (const { key, ident, value } of cached) {
+      if (ident) {
+        targets.push({ key, ident, value });
+        continue;
+      }
+      if (!refreshed) {
+        this.invalidatePropertyCache();
+        refreshed = true;
+      }
+      const found = await this.resolvePropertyIdent(key);
+      targets.push({ key, ident: found ?? (await this.createUserProperty(key)).ident, value });
+    }
+    return targets;
   }
 
   /**

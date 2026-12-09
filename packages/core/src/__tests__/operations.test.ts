@@ -1319,12 +1319,33 @@ describe("LogseqOperations", () => {
       expect(result.unwritten).toEqual([]);
     });
 
-    it("creates the property when it does not exist yet", async () => {
+    it("creates the property in the user namespace when it does not exist yet", async () => {
+      // upsertProperty would put it under :plugin.property._test_plugin/, so
+      // creation goes through upsertNodes and the property is found by title.
+      let created = false;
       const { fetchImpl, calls } = stubFetch({
         "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
         "logseq.Editor.getPageProperties": {},
-        "logseq.DB.datascriptQuery": [],
-        "logseq.Editor.upsertProperty": { ident: ":plugin.property._test_plugin/Nickname" },
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = args[0] as string;
+          if (!created) return [];
+          return query.includes("?lower-title")
+            ? [
+                [
+                  901,
+                  ":user.property/nickname-Zq8x2LmN",
+                  "Nickname",
+                  "prop-uuid",
+                  ":default",
+                  ":db.cardinality/one",
+                ],
+              ]
+            : [[":user.property/nickname-Zq8x2LmN", "Nickname"]];
+        },
+        "logseq.Editor.upsertNodes": () => {
+          created = true;
+          return "Added: {:property 1}.";
+        },
       });
       global.fetch = fetchImpl as typeof fetch;
 
@@ -1333,9 +1354,10 @@ describe("LogseqOperations", () => {
         properties: { Nickname: "Al" },
       });
 
-      expect(calls.some((c) => c.method === "logseq.Editor.upsertProperty")).toBe(true);
+      expect(calls.some((c) => c.method === "logseq.Editor.upsertProperty")).toBe(false);
+      expect(calls.some((c) => c.method === "logseq.Editor.upsertNodes")).toBe(true);
       const set = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
-      expect(set?.args[1]).toBe("plugin.property._test_plugin/Nickname");
+      expect(set?.args[1]).toBe("user.property/nickname-Zq8x2LmN");
     });
 
     it("throws when the page does not exist", async () => {

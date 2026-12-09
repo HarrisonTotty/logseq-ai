@@ -98,6 +98,25 @@ describe("Tool routing", () => {
   });
 });
 
+describe("Property creation in descriptions", () => {
+  // Unknown property titles create a property, so a typo leaves a stray one
+  // behind. Clients need to know that, and where the new property lands.
+  it.each(["create_page", "create_block", "update_block"])(
+    "says %s creates unknown properties in the user namespace",
+    (name) => {
+      const description = schemaOf(name).properties?.properties?.description;
+      expect(description).toMatch(/unknown title creates a new text property/i);
+      expect(description).toContain("user namespace");
+    }
+  );
+
+  it("says update_page_properties creates user properties and prefers them", () => {
+    const description = tools.find((t) => t.name === "update_page_properties")?.description;
+    expect(description).toContain("user namespace");
+    expect(description).toMatch(/user one is used/);
+  });
+});
+
 describe("Task vocabulary in schemas", () => {
   // The enums MCP clients see must track core's vocabulary. If core gains a
   // status and the tool schema doesn't, clients can never send the new value.

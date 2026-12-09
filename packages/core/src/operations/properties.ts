@@ -1,0 +1,136 @@
+/**
+ * Property lookup for DB graphs: ident namespaces and title resolution.
+ * @module
+ */
+
+import { LogseqValidationError } from "../errors.js";
+
+/**
+ * Who owns a property, judging by its `:db/ident` namespace.
+ *
+ * - `user`: created in the Logseq UI or through `upsertNodes` (`:user.property/...`)
+ * - `built-in`: Logseq's own schema (`:logseq.property/...`, `:block/...`)
+ * - `plugin`: created by a plugin's `upsertProperty`; over HTTP that is
+ *   `:plugin.property._test_plugin/...`
+ * - `other`: anything else
+ */
+export type PropertyNamespace = "user" | "built-in" | "plugin" | "other";
+
+/**
+ * Classifies a property ident by namespace.
+ *
+ * @param ident - `:db/ident`, with or without the leading colon
+ */
+export function propertyNamespace(ident: string): PropertyNamespace {
+  const bare = ident.replace(/^:/, "");
+  if (bare.startsWith("user.property/")) return "user";
+  if (bare.startsWith("plugin.property.")) return "plugin";
+  if (bare.startsWith("logseq.") || bare.startsWith("block/")) return "built-in";
+  return "other";
+}
+
+/**
+ * Returns the name part of a keyword in a query result.
+ *
+ * @param value - A keyword as `datascriptQuery` serializes it, e.g.
+ *   `":db.cardinality/many"` or `":default"`
+ * @returns The part after the namespace, e.g. `"many"` or `"default"`
+ *
+ * @remarks
+ * Keywords cross the HTTP bridge as strings that keep the leading colon and
+ * the namespace. Stripping both makes the comparison indifferent to either.
+ */
+export function keywordName(value: unknown): string {
+  const text = String(value).replace(/^:/, "");
+  return text.slice(text.lastIndexOf("/") + 1);
+}
+
+/**
+ * Preference order when several properties share a title; lower wins.
+ *
+ * @remarks
+ * A user property beats a plugin one because plugin-namespace properties are
+ * what earlier versions of this library created by accident - the user's own
+ * property is the one they see and mean. Logseq lets a user property reuse a
+ * built-in's title, and a user who did that means theirs too.
+ *
+ * @internal
+ */
+const NAMESPACE_RANK: Record<PropertyNamespace, number> = {
+  user: 0,
+  "built-in": 1,
+  other: 2,
+  plugin: 3,
+};
+
+/** One property as the index sees it. */
+export interface PropertyIndexEntry {
+  /** `:db/ident` with the leading colon */
+  ident: string;
+  /** Display title */
+  title: string;
+}
+
+/**
+ * Resolves property titles and idents to idents.
+ *
+ * @remarks
+ * Titles are matched case-insensitively, the way Logseq matches page names.
+ * Logseq itself keeps property titles unique only case-sensitively, lets a
+ * user property reuse a built-in's title, and plugin-namespace properties can
+ * sit beside user ones, so one title can name several properties;
+ * {@link resolve} picks by namespace and refuses a choice it cannot make.
+ */
+export class PropertyIndex {
+  private readonly byIdent = new Map<string, string>();
+  private readonly byTitle = new Map<string, PropertyIndexEntry[]>();
+
+  constructor(entries: Iterable<PropertyIndexEntry>) {
+    for (const entry of entries) {
+      this.byIdent.set(entry.ident.replace(/^:/, "").toLowerCase(), entry.ident);
+
+      const key = entry.title.trim().toLowerCase();
+      const list = this.byTitle.get(key);
+      if (list) list.push(entry);
+      else this.byTitle.set(key, [entry]);
+    }
+  }
+
+  /**
+   * Resolves a property title or ident.
+   *
+   * @param nameOrIdent - Property title (e.g. `"Team"`) or `:db/ident`
+   * @returns The ident, or undefined if nothing matches
+   * @throws {LogseqValidationError} If the title names several properties of
+   *   the same namespace and none matches its exact case
+   */
+  resolve(nameOrIdent: string): string | undefined {
+    const wanted = nameOrIdent.trim();
+
+    const ident = this.byIdent.get(wanted.replace(/^:/, "").toLowerCase());
+    if (ident) return ident;
+
+    const candidates = this.byTitle.get(wanted.toLowerCase());
+    if (!candidates || candidates.length === 0) return undefined;
+
+    const rank = (entry: PropertyIndexEntry): number =>
+      NAMESPACE_RANK[propertyNamespace(entry.ident)];
+    const best = Math.min(...candidates.map(rank));
+    let top = candidates.filter((entry) => rank(entry) === best);
+
+    if (top.length > 1) {
+      const exact = top.filter((entry) => entry.title.trim() === wanted);
+      if (exact.length > 0) top = exact;
+    }
+
+    const [only] = top;
+    if (top.length === 1 && only) return only.ident;
+
+    throw new LogseqValidationError(
+      `Property "${wanted}" is ambiguous: ${top.length} properties share that title ` +
+        `(${top.map((entry) => entry.ident).join(", ")}). Pass the :db/ident instead.`,
+      "properties",
+      nameOrIdent
+    );
+  }
+}

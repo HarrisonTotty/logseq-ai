@@ -330,6 +330,25 @@ describe("Page handlers", () => {
     expect(result.content[0]?.text).not.toContain("✅");
   });
 
+  it("reports an ambiguous property title instead of writing", async () => {
+    const ops = makeStubOps();
+    ops.updatePageProperties.mockRejectedValue(
+      new LogseqValidationError(
+        'Property "Team" is ambiguous: 2 properties share that title ' +
+          "(:user.property/team-Ab3k9QpZ, :user.property/team-Cd4m0RsT). Pass the :db/ident instead.",
+        "properties",
+        "Team"
+      )
+    );
+    const result = await handleToolCall(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { Team: "Platform" },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain(":user.property/team-Ab3k9QpZ");
+    expect(result.content[0]?.text).toContain("Pass the :db/ident instead");
+  });
+
   it("rejects an empty property map", async () => {
     const result = await handleToolCall(makeStubOps(), "update_page_properties", {
       pageName: "Ada",

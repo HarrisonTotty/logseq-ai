@@ -3,7 +3,7 @@
  * @module
  */
 
-import type { TASK_STATUSES, TASK_PRIORITIES } from "./db-idents.js";
+import type { TASK_STATUSES, TASK_PRIORITIES, USER_PROPERTY_TYPES } from "./db-idents.js";
 
 /**
  * Logseq block representation.
@@ -582,6 +582,47 @@ export interface UpdatePagePropertiesResult {
    * request. A non-empty list means those writes did not take.
    */
   unwritten: string[];
+}
+
+/**
+ * Value type of a user property. `default` is plain text.
+ */
+export type PropertyType = (typeof USER_PROPERTY_TYPES)[number];
+
+/**
+ * Whether a property holds one value or many.
+ */
+export type PropertyCardinality = "one" | "many";
+
+/**
+ * Options for creating a user property.
+ */
+export interface CreatePropertyOptions {
+  /** Value type (default: `default`, i.e. text) */
+  type?: PropertyType | undefined;
+  /** One value or many (default: `one`) */
+  cardinality?: PropertyCardinality | undefined;
+}
+
+/**
+ * A property entity as read back from the graph.
+ */
+export interface PropertyRef {
+  /**
+   * Numeric entity id (`:db/id`). Schema writes that point at a property need
+   * it, but it is not stable across sessions - prefer {@link uuid} for storage.
+   */
+  id: number;
+  /** Stable identifier */
+  uuid: string;
+  /** `:db/ident` with the leading colon, e.g. `:user.property/nickname-Xb3k9QpZ` */
+  ident: string;
+  /** Display title */
+  title: string;
+  /** Value type */
+  type: string;
+  /** One value or many */
+  cardinality: PropertyCardinality;
 }
 
 /**

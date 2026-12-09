@@ -11,6 +11,8 @@ export {
   isoToJournalDay,
   escapeQueryString,
 } from "./operations/index.js";
+export { propertyNamespace } from "./operations/properties.js";
+export type { PropertyNamespace } from "./operations/properties.js";
 
 // DB graph vocabulary
 export {
@@ -29,6 +31,9 @@ export {
   PRIORITY_PROPERTY_IDENT,
   DEADLINE_PROPERTY_IDENT,
   SCHEDULED_PROPERTY_IDENT,
+  PROPERTY_CLASS_IDENT,
+  USER_PROPERTY_TYPES,
+  MANY_CARDINALITY_PROPERTY_TYPES,
   normalizeStatus,
   normalizePriority,
   IdentResolver,
@@ -98,6 +103,11 @@ export type {
   OrphanPage,
   UpdatePagePropertiesOptions,
   UpdatePagePropertiesResult,
+  // Property schema
+  PropertyType,
+  PropertyCardinality,
+  CreatePropertyOptions,
+  PropertyRef,
   PageWithContext,
   BacklinkReference,
   DeletedPage,
