@@ -3,7 +3,7 @@
  * @module
  */
 
-import { LogseqClient } from "../logseq-client.js";
+import { LogseqClient, isRecycled } from "../logseq-client.js";
 import type {
   Page,
   Block,
@@ -36,6 +36,8 @@ import type {
   TaskStatus,
   TaskPriority,
   DeletedPage,
+  PageKind,
+  RenamedPage,
   FindBlocksOptions,
   FindBlocksResult,
   FoundBlock,
@@ -90,6 +92,68 @@ const LIVE_BLOCK_CLAUSE = `(not [?b :logseq.property/deleted-at _])`;
 const liveBlockOn = (pageVar: string): string =>
   `${LIVE_BLOCK_CLAUSE}
        (not [${pageVar} :logseq.property/deleted-at _])`;
+
+/**
+ * Pull pattern describing a page entity that holds a title.
+ *
+ * @remarks
+ * A pull rather than scalar columns because `:block/tags` is many-valued and
+ * the optional attributes may be absent; pull leaves out a missing attribute
+ * instead of dropping the row.
+ *
+ * @internal
+ */
+const PAGE_HOLDER_PULL = `[:block/uuid :block/title
+                           :logseq.property/deleted-at
+                           :logseq.property/built-in?
+                           {:block/tags [:db/ident]}]`;
+
+/**
+ * A page entity - ordinary page, journal, tag or property - holding a title.
+ * @internal
+ */
+interface PageHolder {
+  uuid: string;
+  title: string;
+  recycled: boolean;
+  /** Pages, tags and properties that ship with Logseq */
+  builtIn: boolean;
+  kind: PageKind;
+}
+
+/**
+ * Converts an entity pulled with {@link PAGE_HOLDER_PULL}.
+ *
+ * @remarks
+ * The kind follows Logseq's own `ldb/property?` and `ldb/class?`: membership
+ * of the built-in Property or Tag class.
+ *
+ * @internal
+ */
+function toPageHolder(raw: Record<string, unknown>): PageHolder {
+  const tags = Array.isArray(raw["tags"]) ? (raw["tags"] as Array<{ ident?: unknown }>) : [];
+  const classes = new Set(tags.map((t) => String(t?.ident ?? "")));
+  const kind: PageKind = classes.has(":logseq.class/Property")
+    ? "property"
+    : classes.has(":logseq.class/Tag")
+      ? "tag"
+      : classes.has(":logseq.class/Journal")
+        ? "journal"
+        : "page";
+
+  return {
+    uuid: String(raw["uuid"] ?? ""),
+    title: String(raw["title"] ?? ""),
+    recycled: isRecycled(raw),
+    builtIn: raw[":logseq.property/built-in?"] === true,
+    kind,
+  };
+}
+
+/** Names a page holder for error messages, e.g. `tag "Book" (uuid …)`. @internal */
+function describeHolder(holder: PageHolder): string {
+  return `${holder.kind} "${holder.title}" (uuid ${holder.uuid})`;
+}
 
 /**
  * High-level operations against a Logseq 2.x DB graph.
@@ -826,90 +890,167 @@ export class LogseqOperations {
    * Finds every page entity holding a title, live or recycled.
    *
    * @remarks
-   * Ordinary lookups stop at the first match, which hides the case this
-   * exists for: a live page and a recycled page sharing one title.
+   * Ordinary lookups stop at the first match, which hides the cases this
+   * exists for: a live page and a recycled page sharing one title, and
+   * entities of different kinds sharing one (tags and properties are page
+   * entities with a `:block/name`, and Logseq only keeps titles unique within
+   * a kind, e.g. a page "Book" next to a tag "Book").
    *
    * @internal
    */
-  private async findPagesByName(name: string): Promise<Array<{ uuid: string; recycled: boolean }>> {
+  private async findPagesByName(name: string): Promise<PageHolder[]> {
     const rows = await this.query(`
-      [:find ?uuid ?deleted
+      [:find (pull ?p ${PAGE_HOLDER_PULL})
        :where
-       [?p :block/name "${escapeQueryString(name.toLowerCase())}"]
-       [?p :block/uuid ?uuid]
-       [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
+       [?p :block/name "${escapeQueryString(name.toLowerCase())}"]]
     `);
-    return rows.map((row) => ({ uuid: String(row[0]), recycled: Boolean(row[1]) }));
+    return rows.map((row) => toPageHolder(row[0] as Record<string, unknown>));
   }
 
   /**
-   * Renames a page, keeping its uuid, blocks and incoming references.
+   * Finds the page entity (page, journal, tag or property) with this uuid.
    *
-   * @param oldName - Current page title
-   * @param newName - New page title
-   * @returns The renamed page
-   * @throws {LogseqNotFoundError} If no live page has the old title
-   * @throws {LogseqValidationError} If either title is also held by a recycled
-   *   page, or the new title by a live one
-   *
-   * @remarks
-   * Both titles are preflighted. Logseq resolves the old title itself and a
-   * recycled page can shadow a live one, so renaming through a shadowed title
-   * could rename the recycled entity instead. The rename is then verified by
-   * reading the page back rather than trusting the success response.
+   * @returns The entity, or null if the uuid is unknown or names a block
+   * @internal
    */
-  async renamePage(oldName: string, newName: string): Promise<Page> {
-    await this.ensureDbGraph();
+  private async findPageByUuid(uuid: string): Promise<PageHolder | null> {
+    const rows = await this.query(`
+      [:find (pull ?p ${PAGE_HOLDER_PULL})
+       :where
+       [?p :block/uuid #uuid "${assertUuid(uuid)}"]
+       [?p :block/name _]]
+    `);
+    const raw = rows[0]?.[0];
+    return raw ? toPageHolder(raw as Record<string, unknown>) : null;
+  }
 
-    const holders = await this.findPagesByName(oldName);
-    const live = holders.find((h) => !h.recycled);
-    if (!live) {
+  /**
+   * Resolves the subject of a rename to exactly one live page entity.
+   *
+   * @throws {LogseqNotFoundError} If nothing live matches
+   * @throws {LogseqValidationError} If the uuid names a recycled entity, or
+   *   several live entities share the title
+   * @internal
+   */
+  private async findRenameTarget(oldName: string): Promise<PageHolder> {
+    if (isUuid(oldName)) {
+      const holder = await this.findPageByUuid(oldName);
+      if (!holder) {
+        throw new LogseqNotFoundError("page", oldName);
+      }
+      if (holder.recycled) {
+        throw new LogseqValidationError(
+          `Cannot rename ${describeHolder(holder)}: it is in the recycle bin. ` +
+            `Restore it first.`,
+          "oldName"
+        );
+      }
+      return holder;
+    }
+
+    const live = (await this.findPagesByName(oldName)).filter((h) => !h.recycled);
+    const [only, ...others] = live;
+    if (!only) {
       throw new LogseqNotFoundError("page", oldName);
     }
-    if (holders.some((h) => h.recycled)) {
+    if (others.length > 0) {
       throw new LogseqValidationError(
-        `Cannot rename "${oldName}": a page with that title is also in the recycle bin, ` +
-          `and Logseq resolves titles before renaming, so it could rename the recycled ` +
-          `page instead. Restore or rename the recycled copy first.`,
+        `Cannot rename "${oldName}": ${live.length} entities share this title - ` +
+          `${live.map(describeHolder).join(", ")}. Pass the uuid of the one to ` +
+          `rename as oldName.`,
+        "oldName"
+      );
+    }
+    return only;
+  }
+
+  /**
+   * Renames a page, tag or property, keeping its uuid, ident, blocks, values
+   * and incoming references.
+   *
+   * @param oldName - Current title, or the uuid of the page, tag or property
+   * @param newName - New title
+   * @returns The renamed entity, with its kind and previous title
+   * @throws {LogseqNotFoundError} If nothing live has the old title or uuid
+   * @throws {LogseqValidationError} If the old title is ambiguous, the entity
+   *   is built-in or recycled, or the new title is held by a live or recycled
+   *   page, tag or property
+   *
+   * @remarks
+   * Logseq 2.x's `renamePage` takes the page **uuid** (`page-handler/rename!`
+   * throws "Invalid page uuid" for a title), so the title is resolved here.
+   * Tags and properties are page entities with a `:block/name`, so they are
+   * found and renamed the same way. Titles are only unique within a kind, so a
+   * title shared by a page and a tag is refused as ambiguous rather than
+   * guessed at; the caller passes the uuid instead.
+   *
+   * Built-ins are refused: Logseq does not guard their titles on rename, yet
+   * recognises some of them by title (e.g. the Library page).
+   *
+   * The new title is checked against live *and* recycled holders of any kind.
+   * Logseq itself allows a tag to share a page's title, but this library
+   * looks titles up case-insensitively and regardless of kind, so a shared
+   * title would make later lookups ambiguous. The rename is verified by
+   * reading the entity back rather than trusting the success response.
+   */
+  async renamePage(oldName: string, newName: string): Promise<RenamedPage> {
+    await this.ensureDbGraph();
+
+    const target = await this.findRenameTarget(oldName);
+    if (target.builtIn) {
+      throw new LogseqValidationError(
+        `Cannot rename ${describeHolder(target)}: it is built into Logseq, which relies ` +
+          `on the titles of some built-ins.`,
         "oldName"
       );
     }
 
     // A same-title rename (case change only) targets the entity that already
     // holds the name, so the clash check would reject its own subject.
-    if (oldName.toLowerCase() !== newName.toLowerCase()) {
+    if (target.title.toLowerCase() !== newName.toLowerCase()) {
       const clashes = await this.findPagesByName(newName);
-      if (clashes.some((c) => !c.recycled)) {
+      const liveClash = clashes.find((c) => !c.recycled);
+      if (liveClash) {
         throw new LogseqValidationError(
-          `Cannot rename "${oldName}" to "${newName}": a page with that title already exists.`,
+          `Cannot rename "${target.title}" to "${newName}": a ${liveClash.kind} with that ` +
+            `title already exists (uuid ${liveClash.uuid}).`,
           "newName"
         );
       }
-      if (clashes.length > 0) {
+      const recycledClash = clashes[0];
+      if (recycledClash) {
         throw new LogseqValidationError(
-          `Cannot rename "${oldName}" to "${newName}": a page with that title is in the ` +
-            `recycle bin, and Logseq will not reuse the title while it is there. ` +
-            `Restore it, rename it, or empty the recycle bin first.`,
+          `Cannot rename "${target.title}" to "${newName}": a ${recycledClash.kind} with ` +
+            `that title is in the recycle bin, and Logseq will not reuse the title while ` +
+            `it is there. Restore it, rename it, or empty the recycle bin first.`,
           "newName"
         );
       }
     }
 
-    const result = await this.client.renamePage(oldName, newName);
-    this.throwOnError(result, `Rename page "${oldName}" to "${newName}"`);
+    const result = await this.client.renamePage(target.uuid, newName);
+
+    // Cached title lookups go stale whether or not the call reported success
+    // (a timed-out rename can still land): the old title would keep resolving
+    // to this entity, and a renamed property would keep its old title.
+    this.refPageCache.delete(target.title.toLowerCase());
+    this.refPageCache.delete(newName.toLowerCase());
+    this.invalidatePropertyCache();
+
+    this.throwOnError(result, `Rename ${target.kind} "${target.title}" to "${newName}"`);
 
     // Logseq can report success for a rename it quietly dropped, so the only
-    // trustworthy answer is the page itself.
-    const after = await this.client.getPage(live.uuid);
-    this.throwOnError(after, `Read back renamed page "${newName}"`);
+    // trustworthy answer is the entity itself.
+    const after = await this.client.getPage(target.uuid);
+    this.throwOnError(after, `Read back renamed ${target.kind} "${newName}"`);
     if (!after.data || after.data.title !== newName) {
       throw new LogseqApiError(
-        `Rename of "${oldName}" reported success, but the page still reads ` +
+        `Rename of ${target.kind} "${target.title}" reported success, but it still reads ` +
           `"${after.data?.title ?? "(missing)"}" - the rename did not take.`,
         "logseq.Editor.renamePage"
       );
     }
-    return after.data;
+    return { ...after.data, kind: target.kind, previousTitle: target.title };
   }
 
   /**

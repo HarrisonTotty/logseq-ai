@@ -271,9 +271,46 @@ heading *structure* that has to be split across blocks.
 
 `LogseqOperations` covers the escape hatches: `listDeletedPages` shows the bin,
 `restorePage` removes the `deleted-at` stamp (and reads it back — the removal
-reports success even when discarded), and `renamePage` preflights both titles
-against live *and* recycled pages before calling `logseq.Editor.renamePage`,
-then verifies the rename by re-reading the page.
+reports success even when discarded), and `renamePage` resolves the old title
+to the live page's uuid itself (so a recycled twin cannot be renamed by
+mistake), refuses a new title held by a live *or* recycled page, then verifies
+the rename by re-reading the page.
+
+## Renaming pages, tags and properties
+
+`logseq.Editor.renamePage(uuid, newTitle)` takes the page **uuid**. Passing
+the title, as the 1.x API did, fails with `"Invalid page uuid"`
+(`page-handler/rename!` checks `uuid-string?`). The rename is an ordinary
+`save-block` of `:block/title`, which also rewrites `:block/name`.
+
+Tags (classes) and properties are page entities in DB graphs — they have a
+`:block/name` and `:block/title` — so the same call renames them. Verified on
+2.0.4: the ident (`:user.class/…`, `:user.property/…`) and every stored value
+are kept; only the title changes.
+
+Titles are **not unique across kinds.** Logseq's
+`validate-unique-by-name-and-tags` only compares entities that share a tag:
+
+- ordinary pages are unique by `:block/name` among top-level pages (or within
+  the same parent), but `Apple #Company` and `Apple #Fruit` may coexist;
+- tags are unique by exact title among tags;
+- properties are unique by exact title among properties, except that a user
+  property may share a built-in's title (e.g. a user `Status`).
+
+So a page `Book` and a tag `Book` can both exist, and `[?p :block/name "book"]`
+matches both. Tell them apart by `:block/tags`: `:logseq.class/Tag` for tags,
+`:logseq.class/Property` for properties, `:logseq.class/Journal` for journals.
+The uniqueness check skips recycled entities (read from the source; not
+verified live), unlike `createPage`, which resolves the title first.
+
+Logseq does **not** stop a rename of a built-in page, tag or property, even
+though it finds some built-ins by title (`library?` checks for the title
+`Library`). Titles containing `#` or `/`, blank titles and journal-like titles
+on non-journal pages are refused by `logseq.outliner.validate`.
+
+`LogseqOperations.renamePage` resolves the title (or accepts a uuid), refuses
+a title shared by several live entities instead of guessing, refuses
+built-ins, and drops its cached title lookups after the call.
 
 ## `getPageData` flattens the block tree
 

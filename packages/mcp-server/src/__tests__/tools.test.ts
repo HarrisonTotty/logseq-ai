@@ -130,3 +130,17 @@ describe("Task vocabulary in schemas", () => {
     expect(tools.find((t) => t.name === "create_task")?.description).toContain("TODO");
   });
 });
+
+describe("rename_page schema", () => {
+  // Tags and properties are pages in DB graphs, but nothing in the tool name
+  // says so; without the description a client would look for a rename_tag.
+  it("says it renames tags and properties too", () => {
+    const description = tools.find((t) => t.name === "rename_page")?.description ?? "";
+    expect(description).toMatch(/\btags?\b/);
+    expect(description).toMatch(/\bpropert(y|ies)\b/);
+  });
+
+  it("offers a uuid to disambiguate a shared title", () => {
+    expect(schemaOf("rename_page").properties?.oldName?.description).toContain("uuid");
+  });
+});

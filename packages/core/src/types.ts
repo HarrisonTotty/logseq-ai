@@ -585,6 +585,27 @@ export interface UpdatePagePropertiesResult {
 }
 
 /**
+ * The kind of page entity a title belongs to.
+ *
+ * @remarks
+ * In DB graphs tags (classes) and properties are page entities too: they carry
+ * `:block/name` and `:block/title` like ordinary pages and are told apart by
+ * their `:block/tags` (`:logseq.class/Tag`, `:logseq.class/Property`). Titles
+ * are only unique within a kind, so a page and a tag can share one.
+ */
+export type PageKind = "page" | "journal" | "tag" | "property";
+
+/**
+ * A page, tag or property after a successful rename.
+ */
+export interface RenamedPage extends Page {
+  /** Which kind of page entity was renamed */
+  kind: PageKind;
+  /** The title it had before the rename */
+  previousTitle: string;
+}
+
+/**
  * A page sitting in Logseq's recycle bin.
  */
 export interface DeletedPage {

@@ -229,19 +229,25 @@ export const pageTools: Tool[] = [
   {
     name: "rename_page",
     description:
-      "Rename a page, keeping its uuid, blocks and incoming references intact " +
-      "(DB graphs store references by uuid, so links follow the rename). " +
-      "Fails if the new title is already held by a live or recycled page.",
+      "Rename a page, tag or property, keeping its uuid, blocks, values and incoming " +
+      "references intact (DB graphs store references by uuid, so links follow the " +
+      "rename). Tags and properties are pages in DB graphs, so this is also how to " +
+      "rename a tag or a property; a property keeps its ident and every value. " +
+      "If several entities share the title (e.g. a page and a tag), pass the uuid of " +
+      "the one to rename. Built-in pages, tags and properties cannot be renamed. " +
+      "Fails if the new title is already held by a live or recycled page, tag or property.",
     inputSchema: {
       type: "object",
       properties: {
         oldName: {
           type: "string",
-          description: "Current title of the page",
+          description:
+            "Current title of the page, tag or property - or its uuid, to pick one " +
+            "when several share the title",
         },
         newName: {
           type: "string",
-          description: "New title for the page",
+          description: "New title",
         },
       },
       required: ["oldName", "newName"],

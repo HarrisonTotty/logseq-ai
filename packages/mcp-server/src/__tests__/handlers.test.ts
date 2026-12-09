@@ -117,6 +117,19 @@ describe("Page handlers", () => {
     expect(text).toContain(`Renamed page "Old" to "${PAGE.title}" (uuid ${PAGE.uuid})`);
   });
 
+  it("names the kind and previous title when renaming a tag by uuid", async () => {
+    const ops = makeStubOps();
+    ops.renamePage.mockResolvedValue({
+      ...PAGE,
+      title: "Book",
+      kind: "tag",
+      previousTitle: "Books",
+    });
+    const text = await callText(ops, "rename_page", { oldName: PAGE.uuid, newName: "Book" });
+    expect(ops.renamePage).toHaveBeenCalledWith(PAGE.uuid, "Book");
+    expect(text).toContain(`Renamed tag "Books" to "Book" (uuid ${PAGE.uuid})`);
+  });
+
   it("reports an empty recycle bin", async () => {
     const ops = makeStubOps();
     expect(await callText(ops, "list_deleted_pages", {})).toBe("The recycle bin is empty.");

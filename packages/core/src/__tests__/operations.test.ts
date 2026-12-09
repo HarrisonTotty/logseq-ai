@@ -61,6 +61,26 @@ function pageData(page: Record<string, unknown>, blocks: Array<Record<string, un
   return { entity: page, blocks };
 }
 
+/**
+ * A page entity the way the title-holder pull returns it: namespaced
+ * attributes keep their colon, and `:block/tags` comes back as `{ident}` maps.
+ */
+function holderRow(
+  uuid: string,
+  title: string,
+  opts: { deletedAt?: number; builtIn?: boolean; kind?: "Page" | "Tag" | "Property" } = {}
+): [Record<string, unknown>] {
+  return [
+    {
+      uuid,
+      title,
+      ...(opts.deletedAt !== undefined ? { ":logseq.property/deleted-at": opts.deletedAt } : {}),
+      ...(opts.builtIn ? { ":logseq.property/built-in?": true } : {}),
+      tags: [{ ident: `:logseq.class/${opts.kind ?? "Page"}` }],
+    },
+  ];
+}
+
 /** Answers with an empty 200 body, which is how a stalled Logseq replies. */
 function emptyBody(): Response {
   return new Response("", { status: 200 });
@@ -583,88 +603,264 @@ describe("LogseqOperations", () => {
   });
 
   describe("renamePage", () => {
-    /** Rows for the live/recycled holders query, keyed by lowercased name. */
+    const TWIN_UUID = "6a678ba2-0000-4000-8000-0000000000ff";
+
+    /**
+     * Answers the title-holder queries from rows keyed by lowercased name, and
+     * the uuid lookup from rows keyed by uuid.
+     */
     const holdersQuery =
-      (holders: Record<string, Array<[string, number | false]>>) => (args: unknown[]) => {
+      (
+        byName: Record<string, Array<[Record<string, unknown>]>>,
+        byUuid: Record<string, Array<[Record<string, unknown>]>> = {}
+      ) =>
+      (args: unknown[]) => {
         const q = String(args[0]);
-        if (!q.includes("get-else")) return json([]);
-        const name = Object.keys(holders).find((n) => q.includes(`:block/name "${n}"`));
-        return json(name ? holders[name] : []);
+        if (!q.includes("pull ?p")) return json([]);
+        const uuid = Object.keys(byUuid).find((u) => q.includes(`#uuid "${u}"`));
+        if (uuid) return json(byUuid[uuid]);
+        const name = Object.keys(byName).find((n) => q.includes(`:block/name "${n}"`));
+        return json(name ? byName[name] : []);
       };
 
-    it("renames and verifies by reading the page back", async () => {
-      const methods: string[] = [];
-      const { fetchImpl } = routeFetch({
+    /** Routes for a rename that Logseq carries out, recording its arguments. */
+    const renaming = (
+      byName: Record<string, Array<[Record<string, unknown>]>>,
+      extra: Record<string, (args: unknown[]) => Response> = {},
+      byUuid: Record<string, Array<[Record<string, unknown>]>> = {}
+    ) => {
+      const renamed: unknown[][] = [];
+      const readBack: unknown[] = [];
+      const { fetchImpl, calls } = routeFetch({
         "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({ "old title": [[mockPage.uuid, false]] })(args),
-        "logseq.Editor.renamePage": () => {
-          methods.push("rename");
+        "logseq.DB.datascriptQuery": (args) => holdersQuery(byName, byUuid)(args),
+        "logseq.Editor.renamePage": (args) => {
+          renamed.push(args);
           return json(null);
         },
-        "logseq.Editor.getPage": () =>
-          json({ id: 1, uuid: mockPage.uuid, name: "new title", title: "New Title" }),
+        "logseq.Editor.getPage": (args) => {
+          readBack.push(args[0]);
+          return json({ id: 1, uuid: args[0], name: "new title", title: "New Title" });
+        },
+        ...extra,
       });
       global.fetch = fetchImpl as typeof fetch;
+      return { renamed, readBack, calls };
+    };
+
+    it("passes the page uuid, not the title, and verifies by reading it back", async () => {
+      const { renamed, readBack } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title")],
+      });
 
       const page = await ops.renamePage("Old Title", "New Title");
-      expect(methods).toEqual(["rename"]);
-      expect(page.title).toBe("New Title");
+
+      // Logseq 2.x rejects a title here with "Invalid page uuid".
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
+      expect(readBack).toEqual([mockPage.uuid]);
+      expect(page).toMatchObject({
+        uuid: mockPage.uuid,
+        title: "New Title",
+        kind: "page",
+        previousTitle: "Old Title",
+      });
+    });
+
+    it.each([
+      ["tag", "Tag"],
+      ["property", "Property"],
+    ] as const)("renames a %s the same way", async (kind, cls) => {
+      const { renamed } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title", { kind: cls })],
+      });
+
+      const page = await ops.renamePage("Old Title", "New Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
+      expect(page.kind).toBe(kind);
+    });
+
+    it("accepts a uuid as the old name", async () => {
+      const { renamed } = renaming(
+        {},
+        {},
+        { [mockPage.uuid]: [holderRow(mockPage.uuid, "Old Title", { kind: "Tag" })] }
+      );
+
+      const page = await ops.renamePage(mockPage.uuid, "New Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
+      expect(page).toMatchObject({ kind: "tag", previousTitle: "Old Title" });
+    });
+
+    it("refuses a uuid that names a recycled entity", async () => {
+      const { renamed } = renaming(
+        {},
+        {},
+        { [mockPage.uuid]: [holderRow(mockPage.uuid, "Old Title", { deletedAt: 1234 })] }
+      );
+
+      await expect(ops.renamePage(mockPage.uuid, "New Title")).rejects.toThrow("recycle bin");
+      expect(renamed).toEqual([]);
+    });
+
+    it("throws not-found for a uuid that names no page entity", async () => {
+      renaming({});
+
+      await expect(ops.renamePage(mockPage.uuid, "New Title")).rejects.toThrow("not found");
+    });
+
+    it("refuses a title shared by several live entities, naming each", async () => {
+      const { renamed } = renaming({
+        "old title": [
+          holderRow(mockPage.uuid, "Old Title"),
+          holderRow(TWIN_UUID, "Old Title", { kind: "Tag" }),
+        ],
+      });
+
+      const error = await ops.renamePage("Old Title", "New Title").catch((e: Error) => e);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("share this title");
+      expect((error as Error).message).toContain(`page "Old Title" (uuid ${mockPage.uuid})`);
+      expect((error as Error).message).toContain(`tag "Old Title" (uuid ${TWIN_UUID})`);
+      expect(renamed).toEqual([]);
+    });
+
+    it("refuses to rename a built-in", async () => {
+      const { renamed } = renaming({
+        status: [holderRow(mockPage.uuid, "Status", { kind: "Property", builtIn: true })],
+      });
+
+      await expect(ops.renamePage("Status", "State")).rejects.toThrow("built into Logseq");
+      expect(renamed).toEqual([]);
     });
 
     it("throws not-found when no live page has the old title", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({ "old title": [[mockPage.uuid, 1234]] })(args),
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      renaming({ "old title": [holderRow(mockPage.uuid, "Old Title", { deletedAt: 1234 })] });
 
       await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("not found");
     });
 
-    it("refuses when a recycled page shadows the old title", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({
-            "old title": [
-              [mockPage.uuid, false],
-              ["6a678ba2-0000-4000-8000-0000000000ff", 1234],
-            ],
-          })(args),
+    it("renames the live page when a recycled page shares the old title", async () => {
+      // Passing the uuid means Logseq never resolves the title, so the
+      // recycled twin can no longer be renamed by mistake.
+      const { renamed } = renaming({
+        "old title": [
+          holderRow(TWIN_UUID, "Old Title", { deletedAt: 1234 }),
+          holderRow(mockPage.uuid, "Old Title"),
+        ],
       });
-      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("recycle bin");
+      await ops.renamePage("Old Title", "New Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
     });
 
-    it("refuses when the new title is taken, live or recycled", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({
-            "old title": [[mockPage.uuid, false]],
-            "new title": [["6a678ba2-0000-4000-8000-0000000000ff", false]],
-          })(args),
+    it("refuses when the new title is held live, by any kind", async () => {
+      const { renamed } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title")],
+        "new title": [holderRow(TWIN_UUID, "New Title", { kind: "Tag" })],
       });
-      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("already exists");
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow(
+        "a tag with that title already exists"
+      );
+      expect(renamed).toEqual([]);
+    });
+
+    it("refuses when the new title is held by a recycled entity", async () => {
+      const { renamed } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title")],
+        "new title": [holderRow(TWIN_UUID, "New Title", { deletedAt: 1234 })],
+      });
+
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("recycle bin");
+      expect(renamed).toEqual([]);
+    });
+
+    it("allows a case-only rename without a clash check", async () => {
+      const { renamed } = renaming(
+        {
+          "old title": [holderRow(mockPage.uuid, "Old Title")],
+        },
+        {
+          "logseq.Editor.getPage": (args) =>
+            json({ id: 1, uuid: args[0], name: "old title", title: "OLD Title" }),
+        }
+      );
+
+      const page = await ops.renamePage("Old Title", "OLD Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "OLD Title"]]);
+      expect(page.title).toBe("OLD Title");
     });
 
     it("reports a rename Logseq quietly dropped", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({ "old title": [[mockPage.uuid, false]] })(args),
-        "logseq.Editor.renamePage": () => json(null),
-        "logseq.Editor.getPage": () =>
-          json({ id: 1, uuid: mockPage.uuid, name: "old title", title: "Old Title" }),
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      renaming(
+        { "old title": [holderRow(mockPage.uuid, "Old Title")] },
+        {
+          "logseq.Editor.getPage": () =>
+            json({ id: 1, uuid: mockPage.uuid, name: "old title", title: "Old Title" }),
+        }
+      );
 
       await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("did not take");
+    });
+
+    it("drops cached property titles so a renamed property resolves by its new title", async () => {
+      let propertyTitle = "Old Title";
+      renaming(
+        { "old title": [holderRow(mockPage.uuid, "Old Title", { kind: "Property" })] },
+        {
+          "logseq.DB.datascriptQuery": (args) => {
+            const q = String(args[0]);
+            if (q.includes(":logseq.class/Property]")) {
+              return json([[":user.property/old-title-x1", propertyTitle]]);
+            }
+            return holdersQuery({
+              "old title": [holderRow(mockPage.uuid, "Old Title", { kind: "Property" })],
+            })(args);
+          },
+          "logseq.Editor.renamePage": () => {
+            propertyTitle = "New Title";
+            return json(null);
+          },
+        }
+      );
+
+      expect(await ops.resolvePropertyIdent("Old Title")).toBe(":user.property/old-title-x1");
+      await ops.renamePage("Old Title", "New Title");
+
+      expect(await ops.resolvePropertyIdent("New Title")).toBe(":user.property/old-title-x1");
+      expect(await ops.resolvePropertyIdent("Old Title")).toBeUndefined();
+    });
+
+    it("drops the cached [[Old Title]] lookup so it no longer links to the renamed page", async () => {
+      const OLD_PAGE = { id: 1, uuid: mockPage.uuid, name: "old title", title: "Old Title" };
+      const titleLookups: unknown[] = [];
+      renaming(
+        { "old title": [holderRow(mockPage.uuid, "Old Title")] },
+        {
+          "logseq.Editor.getPage": (args) => {
+            if (args[0] === "Old Title") {
+              titleLookups.push(args[0]);
+              return json(OLD_PAGE);
+            }
+            return json({ id: 1, uuid: args[0], name: "new title", title: "New Title" });
+          },
+          "logseq.Editor.appendBlockInPage": (args) =>
+            json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) }),
+        }
+      );
+
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Title]]" });
+      await ops.renamePage("Old Title", "New Title");
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Title]]" });
+
+      // Without the invalidation the second write reuses the cached uuid and
+      // never looks the title up again.
+      expect(titleLookups).toHaveLength(2);
     });
   });
 
@@ -692,8 +888,9 @@ describe("LogseqOperations", () => {
       (opts: { stillDeleted?: boolean; liveTwin?: boolean }) => (args: unknown[]) => {
         const q = String(args[0]);
         if (q.includes(":block/name")) {
-          const rows: Array<[string, number | false]> = [[RECYCLED_UUID, 1690000000000]];
-          if (opts.liveTwin) rows.push(["6a678ba2-0000-4000-8000-0000000000dd", false]);
+          const rows = [holderRow(RECYCLED_UUID, "Test Page", { deletedAt: 1690000000000 })];
+          if (opts.liveTwin)
+            rows.push(holderRow("6a678ba2-0000-4000-8000-0000000000dd", "Test Page"));
           return json(rows);
         }
         if (q.includes("get-else")) return json([["Test Page", 1690000000000]]);

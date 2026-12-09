@@ -243,8 +243,8 @@ export async function handlePageTools(
           {
             type: "text",
             text:
-              `Renamed page "${oldName}" to "${page.title}" (uuid ${page.uuid}). ` +
-              `Incoming references follow the rename automatically.`,
+              `Renamed ${page.kind} "${page.previousTitle}" to "${page.title}" ` +
+              `(uuid ${page.uuid}). Incoming references follow the rename automatically.`,
           },
         ],
       };

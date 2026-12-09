@@ -300,7 +300,7 @@ the fix is to repair the page rather than write it again.
 | `list_pages` | List all pages in the graph |
 | `create_page` | Create a new page (optionally with blocks) |
 | `delete_page` | Delete a page (moves it to the recycle bin) |
-| `rename_page` | Rename a page; references follow automatically |
+| `rename_page` | Rename a page, tag or property (by title or uuid); references and values follow automatically |
 | `list_deleted_pages` | List pages in the recycle bin |
 | `restore_page` | Restore a page from the recycle bin |
 | `create_block` | Create a single block |
