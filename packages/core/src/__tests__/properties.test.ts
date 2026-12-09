@@ -565,7 +565,11 @@ describe("LogseqOperations property creation", () => {
 
   beforeEach(() => {
     ops = new LogseqOperations(
-      new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+      new LogseqClient({
+        baseUrl: "http://localhost:12315",
+        retryBaseDelayMs: 0,
+        minRequestIntervalMs: 0,
+      }),
       { readBackGraceMs: 0 }
     );
     originalFetch = global.fetch;

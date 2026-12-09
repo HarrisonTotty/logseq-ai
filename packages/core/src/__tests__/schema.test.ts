@@ -466,7 +466,11 @@ describe("LogseqOperations schema tools", () => {
 
   beforeEach(() => {
     ops = new LogseqOperations(
-      new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+      new LogseqClient({
+        baseUrl: "http://localhost:12315",
+        retryBaseDelayMs: 0,
+        minRequestIntervalMs: 0,
+      }),
       { readBackGraceMs: 0 }
     );
     originalFetch = global.fetch;
@@ -1871,7 +1875,7 @@ describe("LogseqClient schema calls", () => {
   });
 
   it("passes the reset option to upsertBlockProperty only when given", async () => {
-    const client = new LogseqClient();
+    const client = new LogseqClient({ minRequestIntervalMs: 0 });
     await client.upsertBlockProperty("u", "k", [1]);
     await client.upsertBlockProperty("u", "k", [1], { reset: true });
 
@@ -1882,7 +1886,7 @@ describe("LogseqClient schema calls", () => {
   });
 
   it("calls removeProperty with the name it is given", async () => {
-    const client = new LogseqClient();
+    const client = new LogseqClient({ minRequestIntervalMs: 0 });
     await client.removeProperty("plugin.property._test_plugin/rating");
 
     expect(bodies).toEqual([
@@ -1891,7 +1895,7 @@ describe("LogseqClient schema calls", () => {
   });
 
   it("refuses to remove a property outside a plugin namespace without calling Logseq", async () => {
-    const ops = new LogseqOperations(new LogseqClient());
+    const ops = new LogseqOperations(new LogseqClient({ minRequestIntervalMs: 0 }));
 
     await expect(ops.removePluginProperty(":user.property/team-Ab3k9QpZ")).rejects.toBeInstanceOf(
       LogseqValidationError
@@ -1900,7 +1904,7 @@ describe("LogseqClient schema calls", () => {
   });
 
   it("calls addTagExtends and removeTagExtends", async () => {
-    const client = new LogseqClient();
+    const client = new LogseqClient({ minRequestIntervalMs: 0 });
     await client.addTagExtends("tag", "parent");
     await client.removeTagExtends("tag", "parent");
 
