@@ -950,6 +950,239 @@ describe("LogseqOperations", () => {
     });
   });
 
+  describe("purgePage", () => {
+    const RECYCLED_UUID = "6a678ba2-0000-4000-8000-0000000000ee";
+    const LIVE_UUID = "6a678ba2-0000-4000-8000-0000000000dd";
+    const DELETED_AT = Date.UTC(2026, 6, 1);
+
+    type HolderRows = Record<string, Array<[Record<string, unknown>]>>;
+
+    /**
+     * Routes for a purge: title-holder lookups answered from rows keyed by
+     * lowercased name or by uuid, and the post-purge existence check answered
+     * by whether the purge has run (unless the entity is meant to survive it).
+     */
+    const purging = (
+      opts: {
+        byName?: HolderRows;
+        byUuid?: HolderRows;
+        survives?: boolean;
+        purgeReply?: () => Response;
+        extra?: Record<string, (args: unknown[]) => Response>;
+      } = {}
+    ) => {
+      const purged: unknown[][] = [];
+      let erased = false;
+      const { fetchImpl, calls } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) => {
+          const q = String(args[0]);
+          if (q.includes("pull ?p")) {
+            const byUuid = opts.byUuid ?? {};
+            const byName = opts.byName ?? {};
+            const uuid = Object.keys(byUuid).find((u) => q.includes(`#uuid "${u}"`));
+            if (uuid) return json(byUuid[uuid]);
+            const name = Object.keys(byName).find((n) => q.includes(`:block/name "${n}"`));
+            return json(name ? byName[name] : []);
+          }
+          if (q.includes("[?e :block/uuid #uuid")) {
+            return json(erased && !opts.survives ? [] : [[42]]);
+          }
+          return json([]);
+        },
+        "logseq.Editor.deleteRecycledPagePermanently": (args) => {
+          purged.push(args);
+          erased = true;
+          return opts.purgeReply ? opts.purgeReply() : json(true);
+        },
+        ...opts.extra,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+      return { purged, calls };
+    };
+
+    it("erases the recycled page by uuid and verifies it is gone", async () => {
+      const { purged, calls } = purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+      });
+
+      const result = await ops.purgePage("Old Notes");
+
+      // The uuid, never the title: a title lookup could land on a live page.
+      expect(purged).toEqual([[RECYCLED_UUID]]);
+      expect(calls.at(-1)).toBe("logseq.DB.datascriptQuery");
+      expect(result).toEqual({
+        name: "Old Notes",
+        uuid: RECYCLED_UUID,
+        kind: "page",
+        deletedAt: "2026-07-01",
+      });
+    });
+
+    it("targets the recycled entity when a live one shares the title", async () => {
+      const { purged } = purging({
+        byName: {
+          "old notes": [
+            holderRow(LIVE_UUID, "Old Notes", { kind: "Tag" }),
+            holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT }),
+          ],
+        },
+      });
+
+      await ops.purgePage("Old Notes");
+
+      expect(purged).toEqual([[RECYCLED_UUID]]);
+    });
+
+    it("accepts a uuid, and erases tags and properties too", async () => {
+      const { purged } = purging({
+        byUuid: {
+          [RECYCLED_UUID]: [
+            holderRow(RECYCLED_UUID, "Book", { deletedAt: DELETED_AT, kind: "Tag" }),
+          ],
+        },
+      });
+
+      const result = await ops.purgePage(RECYCLED_UUID);
+
+      expect(purged).toEqual([[RECYCLED_UUID]]);
+      expect(result).toMatchObject({ name: "Book", kind: "tag" });
+    });
+
+    it.each([
+      ["title", "Old Notes"],
+      ["uuid", LIVE_UUID],
+    ])("refuses a live page named by %s without touching it", async (_by, pageName) => {
+      const { purged } = purging({
+        byName: { "old notes": [holderRow(LIVE_UUID, "Old Notes")] },
+        byUuid: { [LIVE_UUID]: [holderRow(LIVE_UUID, "Old Notes")] },
+      });
+
+      await expect(ops.purgePage(pageName)).rejects.toThrow("not in the recycle bin");
+      expect(purged).toEqual([]);
+    });
+
+    it.each([
+      ["title", "Old Notes"],
+      ["uuid", RECYCLED_UUID],
+    ])("throws not-found when no page has the %s", async (_by, pageName) => {
+      const { purged } = purging();
+
+      await expect(ops.purgePage(pageName)).rejects.toThrow("not found");
+      expect(purged).toEqual([]);
+    });
+
+    it("refuses a title shared by several recycled entities, naming each", async () => {
+      const { purged } = purging({
+        byName: {
+          "old notes": [
+            holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT }),
+            holderRow(LIVE_UUID, "Old Notes", { deletedAt: DELETED_AT, kind: "Property" }),
+          ],
+        },
+      });
+
+      const error = await ops.purgePage("Old Notes").catch((e: Error) => e);
+
+      expect((error as Error).message).toContain("share this title");
+      expect((error as Error).message).toContain(`page "Old Notes" (uuid ${RECYCLED_UUID})`);
+      expect((error as Error).message).toContain(`property "Old Notes" (uuid ${LIVE_UUID})`);
+      expect(purged).toEqual([]);
+    });
+
+    it("reports a purge Logseq acknowledged but did not carry out", async () => {
+      purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        survives: true,
+      });
+
+      await expect(ops.purgePage("Old Notes")).rejects.toThrow("still in the graph");
+    });
+
+    it("reports a purge Logseq declined because it found nothing recycled", async () => {
+      purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        survives: true,
+        purgeReply: () => json(null),
+      });
+
+      await expect(ops.purgePage("Old Notes")).rejects.toThrow(
+        "did not find it in the recycle bin"
+      );
+    });
+
+    it("reads the graph back when the purge times out, and says it landed", async () => {
+      const { purged } = purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        purgeReply: emptyBody,
+      });
+
+      const error = await ops.purgePage("Old Notes").catch((e: Error) => e);
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect((error as Error).message).toContain("gone from the graph");
+      // A destructive write is never replayed after a timeout.
+      expect(purged).toHaveLength(1);
+    });
+
+    it("drops the cached [[Title]] lookup so a recreated page is linked afresh", async () => {
+      const OLD_PAGE = { id: 1, uuid: RECYCLED_UUID, name: "old notes", title: "Old Notes" };
+      const titleLookups: unknown[] = [];
+      purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        extra: {
+          "logseq.Editor.getPage": (args) => {
+            if (args[0] === "Old Notes") titleLookups.push(args[0]);
+            return json(OLD_PAGE);
+          },
+          "logseq.Editor.appendBlockInPage": (args) =>
+            json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) }),
+        },
+      });
+
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Notes]]" });
+      await ops.purgePage("Old Notes");
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Notes]]" });
+
+      // Without the invalidation the second write reuses the erased uuid.
+      expect(titleLookups).toHaveLength(2);
+    });
+
+    it("drops cached property titles so a purged property no longer resolves", async () => {
+      let erased = false;
+      purging({
+        byName: {
+          "old prop": [
+            holderRow(RECYCLED_UUID, "Old Prop", { deletedAt: DELETED_AT, kind: "Property" }),
+          ],
+        },
+        extra: {
+          "logseq.DB.datascriptQuery": (args) => {
+            const q = String(args[0]);
+            if (q.includes(":logseq.class/Property]")) {
+              return json(erased ? [] : [[":user.property/old-prop-x1", "Old Prop"]]);
+            }
+            if (q.includes("pull ?p")) {
+              return json([
+                holderRow(RECYCLED_UUID, "Old Prop", { deletedAt: DELETED_AT, kind: "Property" }),
+              ]);
+            }
+            return json(erased ? [] : [[42]]);
+          },
+          "logseq.Editor.deleteRecycledPagePermanently": () => {
+            erased = true;
+            return json(true);
+          },
+        },
+      });
+
+      expect(await ops.resolvePropertyIdent("Old Prop")).toBe(":user.property/old-prop-x1");
+      await ops.purgePage("Old Prop");
+
+      expect(await ops.resolvePropertyIdent("Old Prop")).toBeUndefined();
+    });
+  });
+
   describe("getCurrentGraph", () => {
     it("returns graph info", async () => {
       const { fetchImpl } = stubFetch({ "logseq.App.getCurrentGraph": mockGraph });

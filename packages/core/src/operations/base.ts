@@ -36,6 +36,7 @@ import type {
   TaskStatus,
   TaskPriority,
   DeletedPage,
+  PurgedPage,
   PageKind,
   RenamedPage,
   FindBlocksOptions,
@@ -116,6 +117,8 @@ interface PageHolder {
   uuid: string;
   title: string;
   recycled: boolean;
+  /** When it was moved to the recycle bin (epoch ms), if it was */
+  deletedAt: number | undefined;
   /** Pages, tags and properties that ship with Logseq */
   builtIn: boolean;
   kind: PageKind;
@@ -145,6 +148,10 @@ function toPageHolder(raw: Record<string, unknown>): PageHolder {
     uuid: String(raw["uuid"] ?? ""),
     title: String(raw["title"] ?? ""),
     recycled: isRecycled(raw),
+    deletedAt:
+      typeof raw[":logseq.property/deleted-at"] === "number"
+        ? raw[":logseq.property/deleted-at"]
+        : undefined,
     builtIn: raw[":logseq.property/built-in?"] === true,
     kind,
   };
@@ -879,7 +886,9 @@ export class LogseqOperations {
    *
    * @remarks
    * Logseq moves the page to the recycle bin rather than erasing it. It stops
-   * appearing in queries and search, and can be restored from the Logseq UI.
+   * appearing in queries and search, and can be restored from the Logseq UI or
+   * with {@link restorePage}. Its title stays reserved while it is in the bin;
+   * {@link purgePage} erases it for good.
    */
   async deletePage(pageName: string): Promise<void> {
     const result = await this.client.deletePage(pageName);
@@ -1022,7 +1031,7 @@ export class LogseqOperations {
         throw new LogseqValidationError(
           `Cannot rename "${target.title}" to "${newName}": a ${recycledClash.kind} with ` +
             `that title is in the recycle bin, and Logseq will not reuse the title while ` +
-            `it is there. Restore it, rename it, or empty the recycle bin first.`,
+            `it is there. Restore it, rename it, or purge it from the bin first.`,
           "newName"
         );
       }
@@ -1059,7 +1068,7 @@ export class LogseqOperations {
    * @remarks
    * `deletePage` stamps `:logseq.property/deleted-at` rather than erasing, and
    * a recycled page blocks its title from reuse. {@link restorePage} brings one
-   * back.
+   * back; {@link purgePage} erases one for good.
    */
   async listDeletedPages(): Promise<DeletedPage[]> {
     await this.ensureDbGraph();
@@ -1158,6 +1167,131 @@ export class LogseqOperations {
     }
 
     return { name: title, uuid };
+  }
+
+  /**
+   * Resolves the subject of a purge to exactly one page entity in the
+   * recycle bin.
+   *
+   * @throws {LogseqNotFoundError} If nothing, live or recycled, matches
+   * @throws {LogseqValidationError} If the match is not in the recycle bin,
+   *   or several recycled entities share the title
+   * @internal
+   */
+  private async findPurgeTarget(pageName: string): Promise<PageHolder> {
+    const notInBin = (holder: PageHolder): LogseqValidationError =>
+      new LogseqValidationError(
+        `Cannot purge ${describeHolder(holder)}: it is not in the recycle bin. Purging ` +
+          `only erases what has already been deleted - delete it first if you mean to ` +
+          `erase it.`,
+        "pageName"
+      );
+
+    if (isUuid(pageName)) {
+      const holder = await this.findPageByUuid(pageName);
+      if (!holder) {
+        throw new LogseqNotFoundError("page", pageName);
+      }
+      if (!holder.recycled) {
+        throw notInBin(holder);
+      }
+      return holder;
+    }
+
+    const holders = await this.findPagesByName(pageName);
+    const recycled = holders.filter((h) => h.recycled);
+    const [only, ...others] = recycled;
+    if (!only) {
+      const live = holders[0];
+      if (live) {
+        throw notInBin(live);
+      }
+      throw new LogseqNotFoundError("page", `${pageName} (in the recycle bin)`);
+    }
+    if (others.length > 0) {
+      throw new LogseqValidationError(
+        `Cannot purge "${pageName}": ${recycled.length} entities in the recycle bin share ` +
+          `this title - ${recycled.map(describeHolder).join(", ")}. Pass the uuid of the ` +
+          `one to erase as pageName.`,
+        "pageName"
+      );
+    }
+    return only;
+  }
+
+  /**
+   * Reports whether any entity still carries this uuid.
+   * @internal
+   */
+  private async entityExists(uuid: string): Promise<boolean> {
+    const rows = await this.query(`
+      [:find ?e
+       :where
+       [?e :block/uuid #uuid "${assertUuid(uuid)}"]]
+    `);
+    return rows.length > 0;
+  }
+
+  /**
+   * Permanently erases a page, tag or property that sits in Logseq's recycle
+   * bin, freeing its title for reuse.
+   *
+   * @param pageName - Title or uuid of the recycled page
+   * @returns What was erased
+   * @throws {LogseqNotFoundError} If nothing has the title or uuid
+   * @throws {LogseqValidationError} If the page is not in the recycle bin, or
+   *   several recycled entities share the title
+   * @throws {LogseqApiError} If the page is still in the graph afterwards
+   *
+   * @remarks
+   * A recycled page keeps its title reserved: `createPage` hands the recycled
+   * page back instead of making a new one. Logseq only erases recycled pages
+   * itself after 30 days. This uses the API's
+   * `deleteRecycledPagePermanently`, the recycle bin's own Delete button, which
+   * retracts the page, its blocks and any pages nested under it. It cannot be
+   * undone, so only pages already in the bin are accepted: erasing a live
+   * page takes an explicit {@link deletePage} first.
+   *
+   * The page is passed by uuid so that a live page sharing the title can never
+   * be hit. Afterwards the uuid is looked up again, because Logseq reports
+   * success for writes it quietly drops.
+   */
+  async purgePage(pageName: string): Promise<PurgedPage> {
+    await this.ensureDbGraph();
+
+    const target = await this.findPurgeTarget(pageName);
+    const result = await this.client.deleteRecycledPagePermanently(target.uuid);
+
+    // A purge that timed out can still land, and a purged title must not keep
+    // resolving to the erased entity.
+    this.refPageCache.delete(target.title.toLowerCase());
+    this.invalidatePropertyCache();
+
+    const operation = `Purge ${target.kind} "${target.title}" (uuid ${target.uuid})`;
+    if (!result.success) {
+      throw await this.toVerifiedError(result, operation, async () =>
+        (await this.entityExists(target.uuid))
+          ? `It is still in the recycle bin.`
+          : `It is gone from the graph, so the purge did land.`
+      );
+    }
+
+    if (await this.entityExists(target.uuid)) {
+      throw new LogseqApiError(
+        result.data
+          ? `${operation} reported success, but it is still in the graph - Logseq did ` +
+              `not erase it.`
+          : `${operation} did nothing: Logseq did not find it in the recycle bin.`,
+        "logseq.Editor.deleteRecycledPagePermanently"
+      );
+    }
+
+    return {
+      name: target.title,
+      uuid: target.uuid,
+      kind: target.kind,
+      deletedAt: epochMsToIso(target.deletedAt),
+    };
   }
 
   /**

@@ -104,6 +104,21 @@ export const restorePageSchema = z.object({
 });
 
 /**
+ * purge_page - pageName plus an explicit `confirm: true`.
+ *
+ * @remarks
+ * Purging cannot be undone, so the confirmation is a literal `true` rather
+ * than a boolean defaulting to false: a client that leaves it out, or sends
+ * "yes", is refused before anything reaches Logseq.
+ */
+export const purgePageSchema = z.object({
+  pageName: z.string().min(1, "Page name is required"),
+  confirm: z.literal(true, {
+    message: "confirm must be true - purging erases the page permanently and cannot be undone",
+  }),
+});
+
+/**
  * A block goes on a page or under a parent block, never both.
  *
  * @remarks

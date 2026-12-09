@@ -153,6 +153,52 @@ describe("Page handlers", () => {
     expect(text).toContain(`Restored page "${PAGE.title}"`);
   });
 
+  it("purges a recycled page once confirmed and says the title is free", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "purge_page", { pageName: "Meeting Notes", confirm: true });
+    expect(ops.purgePage).toHaveBeenCalledWith("Meeting Notes");
+    expect(text).toContain(`Permanently erased page "${PAGE.title}" (uuid ${PAGE.uuid})`);
+    expect(text).toContain("can be reused now");
+  });
+
+  it("refuses to purge without confirm: true and never reaches Logseq", async () => {
+    const ops = makeStubOps();
+    for (const args of [
+      { pageName: "Meeting Notes" },
+      { pageName: "Meeting Notes", confirm: false },
+    ]) {
+      const result = await handleToolCall(ops, "purge_page", args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("confirm");
+    }
+    expect(ops.purgePage).not.toHaveBeenCalled();
+  });
+
+  it("surfaces core's refusal to purge a page that is not in the recycle bin", async () => {
+    const ops = makeStubOps();
+    ops.purgePage.mockRejectedValue(
+      new LogseqValidationError(
+        `Cannot purge page "Meeting Notes" (uuid ${PAGE.uuid}): it is not in the recycle bin.`,
+        "pageName"
+      )
+    );
+    const result = await handleToolCall(ops, "purge_page", {
+      pageName: "Meeting Notes",
+      confirm: true,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("not in the recycle bin");
+  });
+
+  it("points delete_page and list_deleted_pages at purge_page", async () => {
+    const ops = makeStubOps();
+    expect(await callText(ops, "delete_page", { pageName: "Meeting Notes" })).toContain(
+      "purge_page"
+    );
+    ops.listDeletedPages.mockResolvedValue([{ name: "Gone", uuid: PAGE.uuid }]);
+    expect(await callText(ops, "list_deleted_pages", {})).toContain("purge_page");
+  });
+
   it("summarizes found vs missing in get_pages", async () => {
     const ops = makeStubOps();
     ops.getPages.mockResolvedValue({ found: 1, missing: 1, pages: [] });

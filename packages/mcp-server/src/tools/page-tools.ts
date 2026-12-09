@@ -214,7 +214,7 @@ export const pageTools: Tool[] = [
     description:
       "Delete a page. Logseq moves it to the recycle bin rather than erasing it, " +
       "so it can be restored with restore_page. While it sits in the bin, its title " +
-      "cannot be reused by create_page.",
+      "cannot be reused by create_page; purge_page erases it for good and frees the title.",
     inputSchema: {
       type: "object",
       properties: {
@@ -258,7 +258,7 @@ export const pageTools: Tool[] = [
     description:
       "List pages in Logseq's recycle bin, most recently deleted first. " +
       "A recycled page blocks its title from reuse until it is restored (restore_page) " +
-      "or the bin is emptied in the Logseq UI.",
+      "or erased for good (purge_page).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -279,6 +279,33 @@ export const pageTools: Tool[] = [
         },
       },
       required: ["pageName"],
+    },
+  },
+  {
+    name: "purge_page",
+    description:
+      "Permanently erase a page, tag or property that is already in Logseq's recycle " +
+      "bin, so its title can be reused at once (otherwise Logseq keeps it reserved " +
+      "until it erases the bin's contents itself after 30 days). Removes the page, its " +
+      "blocks and any pages nested under it. This CANNOT be undone - restore_page will " +
+      "no longer find it. Only pages already in the bin are accepted: delete a live page " +
+      "with delete_page first. Requires confirm: true. If several recycled entities " +
+      "share the title, pass the uuid shown by list_deleted_pages.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageName: {
+          type: "string",
+          description: "Title or uuid of the recycled page to erase",
+        },
+        confirm: {
+          type: "boolean",
+          enum: [true],
+          description:
+            "Must be true: confirms the page is to be erased permanently, with no way back",
+        },
+      },
+      required: ["pageName", "confirm"],
     },
   },
   {

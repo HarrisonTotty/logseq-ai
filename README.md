@@ -303,6 +303,7 @@ the fix is to repair the page rather than write it again.
 | `rename_page` | Rename a page, tag or property (by title or uuid); references and values follow automatically |
 | `list_deleted_pages` | List pages in the recycle bin |
 | `restore_page` | Restore a page from the recycle bin |
+| `purge_page` | Permanently erase a page already in the recycle bin, freeing its title (needs `confirm: true`; cannot be undone) |
 | `create_block` | Create a single block |
 | `create_blocks` | Create multiple blocks with hierarchy, on a page or under a block |
 | `update_block` | Update a block's content |
@@ -447,6 +448,14 @@ shows what is in there, `restore_page` brings a page back (verified by re-readin
 since Logseq reports success even for property writes it discards), and
 `rename_page` frees a title without deleting anything. Rename and restore both
 refuse conflicting titles - live or recycled - rather than creating duplicates.
+
+To reuse a deleted page's title straight away, `purge_page` erases the page from
+the bin for good, using the same API call as the Delete button in Logseq's
+recycle bin. Its blocks, and any pages nested under it, go with it, and there is
+no way back, so it takes an explicit `confirm: true` and refuses anything that
+is not already in the bin: deleting a live page for good is always two steps,
+`delete_page` then `purge_page`. Left alone, Logseq erases recycled pages itself
+after 30 days.
 
 ### logseq-lain
 

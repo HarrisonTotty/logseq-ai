@@ -267,7 +267,7 @@ heading *structure* that has to be split across blocks.
 - `logseq.Editor.createPage` resolves the title *before* creating and returns
   whatever it finds — including a recycled page, which it will not replace. So
   **you cannot reuse a title held by a page in the recycle bin.** Restore it,
-  rename it, or empty the bin.
+  rename it, or erase it for good (below).
 
 `LogseqOperations` covers the escape hatches: `listDeletedPages` shows the bin,
 `restorePage` removes the `deleted-at` stamp (and reads it back — the removal
@@ -275,6 +275,35 @@ reports success even when discarded), and `renamePage` resolves the old title
 to the live page's uuid itself (so a recycled twin cannot be renamed by
 mistake), refuses a new title held by a live *or* recycled page, then verifies
 the rename by re-reading the page.
+
+### Erasing a recycled page for good
+
+`logseq.Editor.deleteRecycledPagePermanently(idOrTitle)` erases a page that is
+in the recycle bin (read from the 2.0.4 source; **not yet verified live**). It
+is `logseq.api.editor/delete_recycled_page_permanently` (the HTTP server turns
+`logseq.Editor.fooBar` into `logseq.api.foo_bar`) and runs the outliner op
+`:recycle-delete-permanently`, the same as the recycle bin's Delete button:
+
+- It looks the page up with `<get-block`, so a title can resolve to a live page
+  of the same name. Pass the uuid.
+- It does nothing and answers `null` unless the fetched page is recycled
+  (`ldb/recycled?`); otherwise it answers `true` once the op has run. The
+  worker re-checks `deleted-at` on the page itself and silently skips
+  anything else, so read the graph back rather than trusting the answer.
+- `logseq.outliner.recycle/permanently-delete!` retracts the page, every block
+  on it, and every page nested under it through `:block/parent` (with their
+  blocks), plus the property history, views and reactions that point at them.
+  References to the page were already turned into plain text when it was
+  deleted.
+
+Logseq also erases recycled entities by itself: `recycle/gc!` retracts anything
+whose `deleted-at` is older than 30 days, run at most once a day on a
+transaction.
+
+`LogseqOperations.purgePage` resolves a title to the one recycled holder (a
+live page sharing the title is skipped, several recycled holders are refused
+as ambiguous), refuses anything not in the bin, passes the uuid, then checks
+that no entity carries the uuid any more.
 
 ## Renaming pages, tags and properties
 

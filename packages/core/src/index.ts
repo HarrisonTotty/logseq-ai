@@ -101,6 +101,7 @@ export type {
   PageWithContext,
   BacklinkReference,
   DeletedPage,
+  PurgedPage,
   PageKind,
   RenamedPage,
   FindBlocksOptions,

@@ -144,3 +144,19 @@ describe("rename_page schema", () => {
     expect(schemaOf("rename_page").properties?.oldName?.description).toContain("uuid");
   });
 });
+
+describe("purge_page schema", () => {
+  // The erase is irreversible, so the schema itself has to demand the
+  // confirmation rather than leave it to the client's judgement.
+  it("requires confirm, and only accepts true", () => {
+    const schema = schemaOf("purge_page");
+    expect(schema.required).toEqual(expect.arrayContaining(["pageName", "confirm"]));
+    expect(schema.properties?.confirm?.enum).toEqual([true]);
+  });
+
+  it("warns that it cannot be undone and only takes pages already in the bin", () => {
+    const description = tools.find((t) => t.name === "purge_page")?.description ?? "";
+    expect(description).toContain("CANNOT be undone");
+    expect(description).toContain("delete_page first");
+  });
+});

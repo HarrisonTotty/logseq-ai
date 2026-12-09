@@ -62,6 +62,12 @@ export function makeStubOps(): StubOps {
     renamePage: vi.fn().mockResolvedValue({ ...PAGE, kind: "page", previousTitle: "Old" }),
     listDeletedPages: vi.fn().mockResolvedValue([]),
     restorePage: vi.fn().mockResolvedValue({ name: PAGE.title, uuid: PAGE.uuid }),
+    purgePage: vi.fn().mockResolvedValue({
+      name: PAGE.title,
+      uuid: PAGE.uuid,
+      kind: "page",
+      deletedAt: "2026-07-01",
+    }),
     getBlock: vi.fn().mockResolvedValue(BLOCK),
     renderBlocks: vi.fn().mockResolvedValue(`- a block ((${BLOCK.uuid}))`),
     findBlocks: vi.fn().mockResolvedValue({ blocks: [], total: 0, truncated: false }),

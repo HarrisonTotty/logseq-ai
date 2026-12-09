@@ -618,6 +618,14 @@ export interface DeletedPage {
 }
 
 /**
+ * A page erased from Logseq's recycle bin for good.
+ */
+export interface PurgedPage extends DeletedPage {
+  /** Which kind of page entity was erased */
+  kind: PageKind;
+}
+
+/**
  * Filters for finding blocks. At least one must be given.
  */
 export interface FindBlocksOptions {

@@ -638,7 +638,7 @@ export class LogseqClient {
         error:
           `Cannot create page "${pageName}": a page with that title is in Logseq's ` +
           `recycle bin, and Logseq will not reuse the title while it is there. ` +
-          `Restore it, rename it, or empty the recycle bin first.`,
+          `Restore it, rename it, or purge it from the bin first.`,
         errorDetails: { type: "validation", method: "logseq.Editor.createPage" },
       };
     }
@@ -665,6 +665,30 @@ export class LogseqClient {
    */
   async deletePage(pageName: string): Promise<ApiResponse<void>> {
     return this.call<void>("logseq.Editor.deletePage", [pageName]);
+  }
+
+  /**
+   * Permanently erases a page that sits in the recycle bin.
+   *
+   * @param pageUuid - Uuid of the recycled page
+   * @returns `true` if Logseq ran the deletion, `false` if it found no
+   *   recycled page under that id and did nothing
+   *
+   * @remarks
+   * This is `logseq.api/delete_recycled_page_permanently`, the same outliner op
+   * (`:recycle-delete-permanently`) as the recycle bin's Delete button. It
+   * looks the page up, does nothing unless the page is recycled, and otherwise
+   * retracts the page, its blocks and any pages nested under it. Pass the
+   * uuid: a title lookup can land on a live page of the same name, which the
+   * API would then decline to touch. Callers should still read the graph back
+   * (see `LogseqOperations.purgePage`).
+   */
+  async deleteRecycledPagePermanently(pageUuid: string): Promise<ApiResponse<boolean>> {
+    const result = await this.call<boolean | null>("logseq.Editor.deleteRecycledPagePermanently", [
+      pageUuid,
+    ]);
+    if (!result.success) return asError<boolean>(result);
+    return { success: true, data: result.data === true };
   }
 
   /**
