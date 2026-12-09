@@ -290,7 +290,9 @@ export const pageTools: Tool[] = [
     description:
       "Delete a page. Logseq moves it to the recycle bin rather than erasing it, " +
       "so it can be restored with restore_page. While it sits in the bin, its title " +
-      "cannot be reused by create_page; purge_page erases it for good and frees the title.",
+      "cannot be reused by create_page; purge_page erases it for good and frees the title. " +
+      "Tags and properties are not recycled: deleting one erases it for good (use " +
+      "delete_property for a property).",
     inputSchema: {
       type: "object",
       properties: {

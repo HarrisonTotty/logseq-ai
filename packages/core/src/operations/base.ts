@@ -806,9 +806,9 @@ export class LogseqOperations {
    * Deletes a page, tag or property addressed by uuid (`deletePage`).
    *
    * @remarks
-   * A page goes to the recycle bin. For tags and properties the live check and
-   * the 2.0.4 source disagree (recycle bin vs. hard retraction); see
-   * doc/logseq-api-notes.md. The property lookup cache is dropped either way,
+   * A page goes to the recycle bin; a tag or property is hard-retracted
+   * (verified on 2.0.4; see doc/logseq-api-notes.md), though callers still
+   * handle a recycled outcome. The property lookup cache is dropped either way,
    * so a deleted property's title stops resolving to it, and so is every
    * cached `[[Title]]` lookup that resolves to the entity: a hard-retracted
    * uuid would otherwise be written into later references as a dangling
@@ -1429,7 +1429,8 @@ export class LogseqOperations {
    * Logseq moves the page to the recycle bin rather than erasing it. It stops
    * appearing in queries and search, and can be restored from the Logseq UI or
    * with {@link restorePage}. Its title stays reserved while it is in the bin;
-   * {@link purgePage} erases it for good.
+   * {@link purgePage} erases it for good. Tags and properties are the
+   * exception: Logseq hard-retracts them, so they cannot be restored.
    */
   async deletePage(pageName: string): Promise<void> {
     const result = await this.client.deletePage(pageName);

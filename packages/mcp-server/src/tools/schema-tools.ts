@@ -194,9 +194,10 @@ export const schemaTools: Tool[] = [
       "it first (built-in tags such as Task are left to Logseq's delete; the result says if " +
       "one still lists it). Refused for built-in properties, and while any node (recycled " +
       "ones included) holds a value for it unless force is true, which removes those values " +
-      "first. Every step is read back. If Logseq moves the property to the recycle bin, its " +
-      "title stays reserved until it is restored or permanently deleted; the result says " +
-      "which happened.",
+      "first. Every step is read back. Logseq erases a deleted property outright (there is " +
+      "no restoring it), so its title is free at once; if it ever moves one to the recycle " +
+      "bin instead, the title stays reserved until it is restored or permanently deleted. " +
+      "The result says which happened.",
     inputSchema: {
       type: "object",
       properties: {

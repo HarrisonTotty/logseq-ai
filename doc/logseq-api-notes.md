@@ -386,17 +386,18 @@ delete removes the old id from every list, so a dropped re-attach would leave
 a tag with neither property. Values are checked with
 `[:find (count-distinct ?e) :where [?e :user.property/<name>-<suffix> _]]`.
 
-**(source, conflicts with the live check)** The 2.0.4 outliner's page
-`delete!` says "properties and tags will be hard retracted": it retracts the
-entity (`:db/retractEntity`, which also drops every ref to it, such as a
-tag's `class/properties` entry) and every value datom of a property, and
-points child tags of a deleted tag back at Root, instead of moving them to
-the recycle bin. Checked live (2026-12-08), `deletePage` on a tag or a
-property stamped `:logseq.property/deleted-at` and kept the title reserved,
-like a page (see
-[Deleted content lives in a recycle bin](#deleted-content-lives-in-a-recycle-bin)).
-Renaming before deleting frees the title either way; which one happens still
-needs a live test.
+**Deleting a tag or property erases it** (verified live on 2.0.4,
+2026-12-09). The outliner's page `delete!` says "properties and tags will be
+hard retracted": it retracts the entity (`:db/retractEntity`, which also
+drops every ref to it, such as a tag's `class/properties` entry) instead of
+moving it to the recycle bin. After `deletePage` on a tag and on a property,
+no entity was left under either uuid or ident, and the recycle bin held no
+tags or properties, so their titles are free at once. (An earlier check, on
+2026-12-08, had seemed to show them recycled like pages.) **(source)** The
+same transaction retracts every value datom of a property and points child
+tags of a deleted tag back at Root; whether values on other nodes really go
+is not yet verified live. The code still handles a recycling delete, in case
+another Logseq version recycles them.
 
 ### Deleting a property
 
@@ -412,10 +413,9 @@ There is one call per namespace that Logseq accepts:
   `plugin.property.`, and deletes through the same page `delete!` as
   `deletePage`. An unknown name returns nothing and raises nothing.
 
-Both end in the outliner page `delete!`, so the conflict described above
-(hard retraction per the source, recycle bin per the live check) applies.
-`delete_property` handles either. After the delete, the property must be
-gone from the live properties, and
+Both end in the outliner page `delete!`, which erases properties (see
+above); `delete_property` still handles a recycling delete as well. After the
+delete, the property must be gone from the live properties, and
 
 ```clojure
 [:find ?deleted
@@ -424,9 +424,9 @@ gone from the live properties, and
  [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
 ```
 
-tells the two apart: a timestamp means recycled, so the title stays reserved
-until the property is restored or permanently deleted, and no row means
-erased. The result reports which.
+tells the two apart: no row means erased (what 2.0.4 does), and a timestamp
+would mean recycled, with the title reserved until the property is restored
+or permanently deleted. The result reports which.
 
 Values come first. `delete_property` refuses while any entity, recycled ones
 included, holds a value, unless `force` is set. With `force` it calls
@@ -725,8 +725,11 @@ heading *structure* that has to be split across blocks.
 
 ## Deleted content lives in a recycle bin
 
-`deletePage` does **not** erase anything. It stamps
-`:logseq.property/deleted-at` and hides the page. Consequences:
+`deletePage` on a page or journal does **not** erase anything. It stamps
+`:logseq.property/deleted-at` and hides the page. (Tags and properties are
+the exception: `deletePage` erases them outright, see
+[Erasing a recycled page for good](#erasing-a-recycled-page-for-good).)
+Consequences:
 
 - Raw Datalog queries still return deleted pages and their blocks. Filter with
   `(not [?p :logseq.property/deleted-at _])`.
@@ -782,19 +785,17 @@ filtered by `ldb/page?` and never checks `recycled?`, and retracts them all.
 before purging, refuses and names what it finds, and erases them only when the
 caller passes `includeNestedPages: true`, returning them in `nestedPages`.
 
-**Unverified for tags and properties.** The 2.0.4 source contradicts the live
-observation that `deletePage` recycles tags and properties: `outliner.page/delete!`
-hard-retracts them with `build-page-retract-tx`, which also retracts every
-value datom of a property (`d/datoms :avet ident`) and resets the
-`:logseq.property.class/extends` of child tags to `:logseq.class/Root`. If a
-tag or property does sit in the bin, `permanently-delete-tx-data` does none of
-that cleanup: it only retracts the entity, its page blocks and nested pages. A
-purged property could then leave value datoms behind under an ident with no
-schema entity, and child tags could lose their parent instead of falling back
-to Root. Live integration testing still has to purge a recycled property that
-has values and a recycled tag that has child tags, then look for leftover
-datoms. If any remain, `purgePage` should refuse tags and properties or clean
-them up first.
+**Tags and properties never reach the bin.** `outliner.page/delete!`
+hard-retracts them with `build-page-retract-tx` (verified live on 2.0.4,
+2026-12-09; see
+[A user property's type and cardinality can't be changed over HTTP](#a-user-propertys-type-and-cardinality-cant-be-changed-over-http)),
+which per the source also retracts every value datom of a property
+(`d/datoms :avet ident`) and resets the `:logseq.property.class/extends` of
+child tags to `:logseq.class/Root`. So `purge_page` only ever finds pages and
+journals in the bin. Should a tag or property sit there after all (another
+Logseq version), `permanently-delete-tx-data` would do none of that cleanup:
+it only retracts the entity, its page blocks and nested pages, which could
+leave value datoms behind under an ident with no schema entity.
 
 Logseq also erases recycled entities by itself: `recycle/gc!` retracts anything
 whose `deleted-at` is older than 30 days, run at most once a day on a

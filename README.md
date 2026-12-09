@@ -378,10 +378,12 @@ cannot change an existing user property's type or cardinality, so
 `update_property` does it by replacing the property - same title,
 description, allowed tags and tag attachments, but a new ident and uuid - and
 refuses while any node (recycled ones included) holds a value for it.
-`delete_property` reports whether Logseq moved the property to the recycle
-bin or erased it; while it sits in the bin, its title stays reserved. Built-in
-tags such as Task are not rewritten to detach it: Logseq's delete drops their
-entry, and the result says if one was left behind.
+Logseq erases a deleted property outright rather than recycling it, so its
+title is free at once and there is no restoring it; `delete_property` still
+reports which happened, and should a property ever land in the recycle bin
+instead, its title stays reserved there. Built-in tags such as Task are not
+rewritten to detach it: Logseq's delete drops their entry, and the result
+says if one was left behind.
 
 `add_tags` and `remove_tags` take a page title (an ambiguous one is refused)
 or a page or block uuid, and tags by title, `#Tag`, ident or uuid. All tags
@@ -560,11 +562,13 @@ place is read back and reported.
 
 #### The Recycle Bin
 
-`delete_page` never erases: Logseq stamps the page `deleted-at` and hides it,
-and the title cannot be reused while the page sits in the bin. `list_deleted_pages`
-shows what is in there, `restore_page` brings a page back (verified by re-reading,
-since Logseq reports success even for property writes it discards), and
-`rename_page` frees a title without deleting anything. Rename and restore both
+`delete_page` never erases a page: Logseq stamps the page `deleted-at` and
+hides it, and the title cannot be reused while the page sits in the bin. Tags
+and properties are the exception - Logseq erases them outright, with no way
+back (use `delete_property` for a property, which checks values and tags
+first). `list_deleted_pages` shows what is in there, `restore_page` brings a
+page back (verified by re-reading, since Logseq reports success even for
+property writes it discards), and `rename_page` frees a title without deleting anything. Rename and restore both
 refuse conflicting titles - live or recycled - rather than creating duplicates.
 
 To reuse a deleted page's title straight away, `purge_page` erases the page from

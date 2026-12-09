@@ -1263,8 +1263,9 @@ interface Reattachment {
  * else on the list is rewritten. That matters for built-in tags such as Task,
  * whose list must not be replaced wholesale; adding the user's own property
  * back is the only write they get. The old entry goes with the delete
- * (hard-retracted, per the 2.0.4 source) or stays as a recycled id that
- * listings skip (as the live check saw). The caller checks every tag in the
+ * (hard-retracted, as verified on 2.0.4) or, should Logseq recycle the
+ * property instead, stays as a recycled id that listings skip. The caller
+ * checks every tag in the
  * returned `reattached` list after reading back.
  *
  * @internal
@@ -1704,13 +1705,13 @@ async function deletionState(
  * Built-in tags (Task, say) are not rewritten: taking one entry off a list
  * means writing the whole list with `reset`, and a built-in tag's list holds
  * the properties Logseq itself relies on (a task's status). Their entry goes
- * with the delete, which per the 2.0.4 source retracts the property and every
- * ref to it; if Logseq recycles the property instead, as the live check saw,
- * the entry stays, pointing at the recycled property, and `notes` says so.
+ * with the delete, which on 2.0.4 retracts the property and every ref to it;
+ * should Logseq recycle the property instead, the entry stays, pointing at
+ * the recycled property, and `notes` says so.
  *
- * Whether Logseq recycles or erases the property is reported as `outcome`.
- * A recycled property keeps its title reserved until it is restored or
- * permanently deleted.
+ * Whether Logseq recycles or erases the property is reported as `outcome`;
+ * 2.0.4 erases it, so its title is free at once. A recycled property would
+ * keep its title reserved until it is restored or permanently deleted.
  */
 export async function deleteProperty(
   ops: LogseqOperations,

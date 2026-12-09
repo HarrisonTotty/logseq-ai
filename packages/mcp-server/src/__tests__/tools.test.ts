@@ -274,6 +274,16 @@ describe("rename_page schema", () => {
   });
 });
 
+describe("delete_page schema", () => {
+  // Logseq 2.0.4 hard-retracts tags and properties instead of recycling them
+  // (api-facts, 2026-12-09), so restore_page cannot bring one back.
+  it("warns that tags and properties are erased, not recycled", () => {
+    const description = tools.find((t) => t.name === "delete_page")?.description ?? "";
+    expect(description).toMatch(/Tags and properties are not recycled/);
+    expect(description).toContain("delete_property");
+  });
+});
+
 describe("purge_page schema", () => {
   // The erase is irreversible, so the schema itself has to demand the
   // confirmation rather than leave it to the client's judgement.
