@@ -132,7 +132,10 @@ describe("Property creation in descriptions", () => {
       expect(schema.description).toContain("never created");
       expect(schema.description).toContain("allowed tags");
       expect(schema.description).toContain("YYYY-MM-DD");
+      expect(schema.description).toMatch(/datetime takes epoch milliseconds \(not an ISO date\)/);
       expect(schema.description).toMatch(/never split on commas/);
+      // Built-ins with their own schema types are added to, not replaced.
+      expect(schema.description).toMatch(/except built-ins such as Alias and Tags/);
     }
   );
 

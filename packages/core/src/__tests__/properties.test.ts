@@ -26,6 +26,8 @@ interface FakeProperty {
   deleted?: boolean;
   /** Tags a node value must carry (`:logseq.property/classes`) */
   allowedTagIds?: number[];
+  /** Value block of `:logseq.property/default-value` */
+  defaultValueId?: number;
 }
 
 /**
@@ -132,6 +134,17 @@ function setLiteral(query: string): Array<string | number> {
   return items;
 }
 
+/** Tells whether any set literal of a query repeats an element. */
+function repeatsInSet(query: string): boolean {
+  return [...query.matchAll(/#\{[^}]*\}/g)].some((match) => {
+    const items = setLiteral(match[0]);
+    return new Set(items).size !== items.length;
+  });
+}
+
+/** `:db/id` of `:logseq.property/empty-placeholder` in the fake graph. */
+const PLACEHOLDER_ID = 4999;
+
 /** Pulls the lowercased title out of the user-property lookup query. */
 function titleFilter(query: string): string | undefined {
   const match = /\(= \?lower-title "((?:[^"\\]|\\.)*)"\)/.exec(query);
@@ -156,6 +169,13 @@ function titleFilter(query: string): string | undefined {
  *   a Response to answer with it instead of creating the property
  * @param options.dropWrites - Answer `upsertBlockProperty` with success but
  *   store nothing, the way Logseq discards a value it cannot use
+ * @param options.ignoreReset - Add a many-valued property's values to the
+ *   stored ones even when the write asks for `reset`
+ *
+ * Like Logseq, which reads a query with `cljs.reader/read-string`, the fake
+ * refuses a query whose set literal repeats an element. And like
+ * `remove-block-property!`, removing a value that is the property's default
+ * leaves the empty placeholder in its place.
  */
 function fakeGraph(
   initial: FakeProperty[],
@@ -166,10 +186,19 @@ function fakeGraph(
     /** Values already stored, keyed by node uuid, then ident */
     values?: Record<string, Record<string, FakeValue[]>>;
     dropWrites?: boolean;
+    ignoreReset?: boolean;
   } = {}
 ) {
   const properties = [...initial];
-  const nodes = [...(options.nodes ?? [])];
+  const nodes: FakeNode[] = [
+    ...(options.nodes ?? []),
+    {
+      id: PLACEHOLDER_ID,
+      uuid: nodeUuid(PLACEHOLDER_ID),
+      title: "",
+      ident: ":logseq.property/empty-placeholder",
+    },
+  ];
   const calls: Array<{ method: string; args: unknown[] }> = [];
   let nextId = 900;
   let nextValueId = 5000;
@@ -250,21 +279,25 @@ function fakeGraph(
     if (query.includes("[:find ?t ?parent")) {
       return nodes.flatMap((n) => (n.extendsIds ?? []).map((parent) => [n.id, parent]));
     }
-    if (query.includes("[:find ?day ?p ?title ?deleted")) {
+    if (query.includes("[:find ?day ?p ?uuid ?title ?deleted")) {
       return nodes
         .filter((n) => n.journalDay !== undefined && has(n.journalDay))
-        .map((n) => [n.journalDay, n.id, n.title, deletedAt(n.deleted)]);
+        .map((n) => [n.journalDay, n.id, n.uuid, n.title, deletedAt(n.deleted)]);
     }
     if (query.includes("[:find ?a-str ?v")) {
       const uuid = /\[\?e :block\/uuid #uuid "([^"]+)"\]/.exec(query)?.[1] ?? "";
       const byIdent = stored.get(uuid.toLowerCase()) ?? new Map<string, FakeValue[]>();
       const refs = query.includes("?title ?value");
+      const skipPlaceholder = query.includes(
+        "(not [?v :db/ident :logseq.property/empty-placeholder])"
+      );
       return [...byIdent.entries()]
         .filter(([ident]) => has(ident))
         .flatMap(([ident, list]) =>
           list.flatMap((value): unknown[][] => {
             if ("scalar" in value) return refs ? [] : [[ident, value.scalar]];
             if (!refs) return [];
+            if (skipPlaceholder && value.ref === PLACEHOLDER_ID) return [];
             const node = nodes.find((n) => n.id === value.ref);
             const block = valueBlocks.get(value.ref);
             return [[ident, value.ref, node?.title ?? block?.title ?? "", block?.value ?? ""]];
@@ -284,6 +317,7 @@ function fakeGraph(
 
       case "logseq.DB.datascriptQuery": {
         const query = body.args[0] as string;
+        if (repeatsInSet(query)) return failure("Set literal contains duplicate key");
         // Recycled properties only drop out when the query asks for that.
         const visible = query.includes("(not [?p :logseq.property/deleted-at _])")
           ? properties.filter((p) => !p.deleted)
@@ -342,7 +376,8 @@ function fakeGraph(
           return failure(`Property ${key} has cardinality \`one\` but passed multiple values`);
         }
         const map = storedOn(uuid);
-        const list = !many || opts?.reset ? [] : [...(map.get(ident) ?? [])];
+        const reset = opts?.reset && !options.ignoreReset;
+        const list = !many || reset ? [] : [...(map.get(ident) ?? [])];
         const type = bareType(property);
         for (const element of Array.isArray(value) ? value : [value]) {
           if (type === "checkbox" || type === "datetime") {
@@ -366,7 +401,19 @@ function fakeGraph(
 
       case "logseq.Editor.removeBlockProperty": {
         const [uuid, key] = body.args as [string, string];
-        storedOn(uuid).delete(`:${key}`);
+        const ident = `:${key}`;
+        const map = storedOn(uuid);
+        const fallback = properties.find((p) => p.ident === ident)?.defaultValueId;
+        const current = map.get(ident) ?? [];
+        const [only] = current;
+        const isDefault =
+          fallback !== undefined &&
+          current.length === 1 &&
+          only !== undefined &&
+          "ref" in only &&
+          only.ref === fallback;
+        if (isDefault) map.set(ident, [{ ref: PLACEHOLDER_ID }]);
+        else map.delete(ident);
         return answer(null);
       }
 
@@ -838,6 +885,46 @@ describe("LogseqOperations property creation", () => {
       ]);
     });
 
+    it("reads back two keys for one new property without repeating its ident", async () => {
+      // Logseq parses a query as EDN, and the EDN set reader refuses a repeated
+      // element; the fake refuses it the same way.
+      const { fetchImpl, calls } = fakeGraph([], { responses: pageResponses(() => ({})) });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.updatePageProperties({
+        pageName: "Alice",
+        properties: { Nickname: "Al", nickname: "Al" },
+      });
+
+      expect(calls.filter((c) => c.method === "logseq.Editor.upsertNodes")).toHaveLength(1);
+      expect(result.unwritten).toEqual([]);
+      const queries = calls
+        .filter((c) => c.method === "logseq.DB.datascriptQuery")
+        .map((c) => c.args[0] as string);
+      expect(queries.some((q) => q.includes("[:find ?a-str ?v"))).toBe(true);
+      expect(queries.filter(repeatsInSet)).toEqual([]);
+    });
+
+    it("reads an existing property named by two keys without repeating its ident", async () => {
+      const { fetchImpl, calls } = fakeGraph([user("Team", 10)], {
+        responses: pageResponses(() => ({})),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.updatePageProperties({
+        pageName: "Alice",
+        properties: { Team: "A", team: "B" },
+      });
+
+      const sets = calls.filter((c) => c.method === "logseq.Editor.upsertBlockProperty");
+      expect(sets.map((c) => c.args.slice(1))).toEqual([
+        ["user.property/team-Ab3k9QpZ", "A"],
+        ["user.property/team-Ab3k9QpZ", "B"],
+      ]);
+      // Both land on one single-valued property, so the first value is gone.
+      expect(result.unwritten).toEqual(["Team"]);
+    });
+
     it("creates user properties for block writes too", async () => {
       const { fetchImpl, calls } = fakeGraph([]);
       global.fetch = fetchImpl as typeof fetch;
@@ -1074,6 +1161,23 @@ describe("LogseqOperations property creation", () => {
         expect(called(calls, "upsertBlockProperty")).toBe(false);
       });
 
+      it.each([
+        ["a uuid", nodeUuid(51)],
+        ["a [[uuid]] link", `[[${nodeUuid(51)}]]`],
+        ["a ((uuid)) reference", `((${nodeUuid(51)}))`],
+      ])("refuses a recycled page given as %s", async (_label, value) => {
+        const { fetchImpl, calls } = fakeGraph([nodeProperty("memberOf", 10)], {
+          nodes: [page("Old Team", 51, { deleted: true })],
+          responses: pageResponses(() => ({})),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        await expect(setOn("Alice", { memberOf: value })).rejects.toThrow(
+          /memberOf: "Old Team" \(uuid .*\) is in the recycle bin/
+        );
+        expect(called(calls, "upsertBlockProperty")).toBe(false);
+      });
+
       it("refuses a block on a recycled page", async () => {
         const { fetchImpl, calls } = fakeGraph([nodeProperty("memberOf", 10)], {
           nodes: [
@@ -1142,6 +1246,30 @@ describe("LogseqOperations property creation", () => {
           );
         });
 
+        it("does not count a recycled allowed tag", async () => {
+          const GUILD = 74;
+          const { fetchImpl, calls } = fakeGraph(
+            [nodeProperty("memberOf", 10, { ...MANY, allowedTagIds: [TEAM, GUILD] })],
+            {
+              nodes: [
+                tag("Team", TEAM),
+                { ...tag("Guild", GUILD), deleted: true },
+                page("Legacy", 50, { tagIds: [GUILD] }),
+              ],
+              responses: pageResponses(() => ({})),
+            }
+          );
+          global.fetch = fetchImpl as typeof fetch;
+
+          const error = await setOn("Alice", { memberOf: "Legacy" }).catch((e: unknown) => e);
+
+          expect((error as Error).message).toMatch(
+            /memberOf: page "Legacy" is not tagged #Team \(or a tag that extends one\)/
+          );
+          expect((error as Error).message).not.toContain("#Guild");
+          expect(called(calls, "upsertBlockProperty")).toBe(false);
+        });
+
         it("picks the one page with the tag when several share a title", async () => {
           const { fetchImpl, calls } = graph([
             page("Apple", 50, { tagIds: [PERSON] }),
@@ -1208,6 +1336,37 @@ describe("LogseqOperations property creation", () => {
 
         expect(result.unwritten).toEqual(["memberOf"]);
         expect(result.changed).toBe(0);
+      });
+
+      it("reports a many-valued property that kept a value it should have dropped", async () => {
+        // If Logseq ignored `reset`, the old value would stay next to the new one.
+        const { fetchImpl, valuesOn } = fakeGraph([nodeProperty("memberOf", 10, MANY)], {
+          nodes: [page("MLOps", 50), page("Data", 52)],
+          values: { [PAGE_UUID]: { [`:${MEMBER_OF}`]: [{ ref: 52 }] } },
+          responses: pageResponses(() => ({})),
+          ignoreReset: true,
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const result = await setOn("Alice", { memberOf: "MLOps" });
+
+        expect(valuesOn(PAGE_UUID).get(`:${MEMBER_OF}`)).toEqual([{ ref: 52 }, { ref: 50 }]);
+        expect(result.unwritten).toEqual(["memberOf"]);
+      });
+
+      it("counts a link moved to another page with the same title as a change", async () => {
+        const { fetchImpl, valuesOn } = fakeGraph([nodeProperty("memberOf", 10)], {
+          nodes: [page("Apple", 50, { tagIds: [70] }), page("Apple", 51), tag("Company", 70)],
+          values: { [PAGE_UUID]: { [`:${MEMBER_OF}`]: [{ ref: 51 }] } },
+          responses: pageResponses(() => ({})),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const result = await setOn("Alice", { memberOf: nodeUuid(50) });
+
+        expect(valuesOn(PAGE_UUID).get(`:${MEMBER_OF}`)).toEqual([{ ref: 50 }]);
+        expect(result.changed).toBe(1);
+        expect(result.unwritten).toEqual([]);
       });
 
       it("reports a node value stored as a different page with the same title", async () => {
@@ -1280,6 +1439,21 @@ describe("LogseqOperations property creation", () => {
         }
       );
 
+      it("refuses a journal page given its own date", async () => {
+        // Logseq's self-value check covers every ref type, date included, and
+        // reports it as a UI notification.
+        const { fetchImpl, calls } = fakeGraph([dateProperty()], {
+          nodes: [page("Dec 9th, 2026", 60, { uuid: PAGE_UUID, journalDay: 20261209 })],
+          responses: pageResponses(() => ({})),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        await expect(setOn("Dec 9th, 2026", { Started: "2026-12-09" })).rejects.toThrow(
+          /Started: a page or block cannot be a property value of itself/
+        );
+        expect(called(calls, "upsertBlockProperty")).toBe(false);
+      });
+
       it("refuses a date whose journal page is in the recycle bin", async () => {
         const { fetchImpl, calls } = fakeGraph([dateProperty()], {
           nodes: [page("Dec 9th, 2026", 60, { journalDay: 20261209, deleted: true })],
@@ -1298,6 +1472,7 @@ describe("LogseqOperations property creation", () => {
       const checkbox = { ...user("Active", 13), type: ":checkbox" };
       const number = { ...user("Level", 14), type: ":number" };
       const text = user("Nickname", 15);
+      const datetime = { ...user("Due", 16), type: ":datetime" };
 
       it.each([
         [true, true],
@@ -1344,13 +1519,34 @@ describe("LogseqOperations property creation", () => {
       });
 
       it.each([
+        [1765238400000, 1765238400000],
+        ["1765238400000", 1765238400000],
+      ])("writes the datetime %j as epoch milliseconds", async (value, expected) => {
+        const { fetchImpl, calls } = fakeGraph([datetime], {
+          responses: pageResponses(() => ({})),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const result = await setOn("Alice", { Due: value });
+
+        expect(writes(calls)).toEqual([[PAGE_UUID, "user.property/due-Ab3k9QpZ", expected]]);
+        expect(result.unwritten).toEqual([]);
+      });
+
+      it.each([
         ["Level", "high", /Level: "high" is not a number/],
         ["Level", "0x10", /Level: "0x10" is not a number/],
         ["Level", true, /Level: true is not a number/],
+        // Infinity would go over JSON as null, which removes the property.
+        ["Level", "1e400", /Level: "1e400" is not a number/],
+        ["Level", "-1e400", /Level: "-1e400" is not a number/],
         ["Active", "yes", /Active: "yes" is not true or false/],
         ["Active", 1, /Active: 1 is not true or false/],
+        ["Due", "2026-12-09", /Due: "2026-12-09" is not a datetime - use epoch milliseconds/],
+        ["Due", "1e400", /Due: "1e400" is not a datetime/],
+        ["Due", true, /Due: true is not a datetime/],
       ])("refuses %s = %j", async (key, value, message) => {
-        const { fetchImpl, calls } = fakeGraph([checkbox, number], {
+        const { fetchImpl, calls } = fakeGraph([checkbox, number, datetime], {
           responses: pageResponses(() => ({})),
         });
         global.fetch = fetchImpl as typeof fetch;
@@ -1388,6 +1584,68 @@ describe("LogseqOperations property creation", () => {
         expect(result.changed).toBe(1);
         expect(result.unwritten).toEqual([]);
       });
+
+      it("counts a clear that leaves the empty placeholder as a clear", async () => {
+        // remove-block-property! puts the placeholder in place of a value that
+        // is the property's default instead of removing it.
+        const mood = { ...user("Mood", 17), defaultValueId: 4100 };
+        const { fetchImpl, valuesOn, valueBlocks } = fakeGraph([mood], {
+          responses: pageResponses(() => ({})),
+        });
+        valueBlocks.set(4100, { title: "fine" });
+        valuesOn(PAGE_UUID).set(":user.property/mood-Ab3k9QpZ", [{ ref: 4100 }]);
+        global.fetch = fetchImpl as typeof fetch;
+
+        const result = await setOn("Alice", { Mood: "" });
+
+        expect(valuesOn(PAGE_UUID).get(":user.property/mood-Ab3k9QpZ")).toEqual([
+          { ref: PLACEHOLDER_ID },
+        ]);
+        expect(result.unwritten).toEqual([]);
+        expect(result.changed).toBe(1);
+      });
+
+      it("does not count rewriting the stored text as a change", async () => {
+        // Logseq stores every text write in a new value block, so ids differ.
+        const { fetchImpl, valuesOn, valueBlocks } = fakeGraph([text], {
+          responses: pageResponses(() => ({})),
+        });
+        valueBlocks.set(4000, { title: "Al" });
+        valuesOn(PAGE_UUID).set(":user.property/nickname-Ab3k9QpZ", [{ ref: 4000 }]);
+        global.fetch = fetchImpl as typeof fetch;
+
+        const result = await setOn("Alice", { Nickname: "Al" });
+
+        expect(valuesOn(PAGE_UUID).get(":user.property/nickname-Ab3k9QpZ")).not.toEqual([
+          { ref: 4000 },
+        ]);
+        expect(result.changed).toBe(0);
+        expect(result.unwritten).toEqual([]);
+      });
+
+      it.each([
+        ["ignored the reset", { ignoreReset: true }],
+        ["dropped the write", { dropWrites: true }],
+      ])(
+        "reports a many-valued text property holding an extra value when Logseq %s",
+        async (_label, behaviour) => {
+          const { fetchImpl, valuesOn, valueBlocks } = fakeGraph([{ ...text, ...MANY }], {
+            responses: pageResponses(() => ({})),
+            ...behaviour,
+          });
+          valueBlocks.set(4000, { title: "Al" });
+          valueBlocks.set(4001, { title: "Old" });
+          valuesOn(PAGE_UUID).set(":user.property/nickname-Ab3k9QpZ", [
+            { ref: 4000 },
+            { ref: 4001 },
+          ]);
+          global.fetch = fetchImpl as typeof fetch;
+
+          const result = await setOn("Alice", { Nickname: ["Al"] });
+
+          expect(result.unwritten).toEqual(["Nickname"]);
+        }
+      );
 
       it("does not create a property just to clear it", async () => {
         const { fetchImpl, calls } = fakeGraph([], { responses: pageResponses(() => ({})) });

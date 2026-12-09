@@ -153,13 +153,23 @@ export async function loadWriteSchemas(
 export type PreparedValue =
   /** A page or block, written as its `:db/id` */
   | { kind: "node"; id: number; uuid: string; title: string }
-  /** A journal page, written as its `:db/id`; no id yet means it is created first */
-  | { kind: "journal"; iso: string; day: number; id?: number | undefined; title?: string }
+  /**
+   * A journal page, written as its `:db/id`; no id yet means it is created
+   * first. The uuid is there to catch a journal given as its own value.
+   */
+  | {
+      kind: "journal";
+      iso: string;
+      day: number;
+      id?: number | undefined;
+      uuid?: string;
+      title?: string;
+    }
   | { kind: "text"; text: string }
   | { kind: "number"; value: number }
   | { kind: "checkbox"; value: boolean }
-  /** A datetime, written as given */
-  | { kind: "datetime"; value: string | number };
+  /** A datetime, in epoch milliseconds */
+  | { kind: "datetime"; value: number };
 
 /** A property write that has been resolved and converted but not made. */
 export type PreparedProperty = {
@@ -225,6 +235,28 @@ function unwrapNodeRef(value: string): string {
 /** A number as text, strictly: no blanks, hex or trailing junk. @internal */
 const NUMBER_TEXT = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
 
+/**
+ * Reads a number, or a number written as text.
+ *
+ * @returns The number, or undefined if the value is not one
+ *
+ * @remarks
+ * Only finite numbers count. Text such as `"1e400"` reads as `Infinity`,
+ * which `JSON.stringify` sends as `null`, and Logseq treats a null value as
+ * "remove the property" - the write would clear it instead of failing.
+ *
+ * @internal
+ */
+function parseNumber(element: unknown): number | undefined {
+  const parsed =
+    typeof element === "number"
+      ? element
+      : typeof element === "string" && NUMBER_TEXT.test(element.trim())
+        ? Number(element.trim())
+        : undefined;
+  return parsed !== undefined && Number.isFinite(parsed) ? parsed : undefined;
+}
+
 /** Checks that a `YYYY-MM-DD` string names a real calendar day. @internal */
 function parseIsoDate(text: string): { iso: string; day: number } | undefined {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
@@ -264,19 +296,16 @@ function parseElement(type: string, element: unknown): ParsedValue | string {
       return `${show(element)} is not true or false`;
     }
     case "number": {
-      if (typeof element === "number" && Number.isFinite(element)) {
-        return { kind: "number", value: element };
-      }
-      if (typeof element === "string" && NUMBER_TEXT.test(element.trim())) {
-        return { kind: "number", value: Number(element.trim()) };
-      }
-      return `${show(element)} is not a number`;
+      const value = parseNumber(element);
+      return value === undefined ? `${show(element)} is not a number` : { kind: "number", value };
     }
     case "datetime": {
-      if (typeof element === "number" || typeof element === "string") {
-        return { kind: "datetime", value: element };
-      }
-      return `${show(element)} is not a datetime`;
+      // Logseq validates a datetime with `number?` (epoch milliseconds), so
+      // text such as an ISO date would fail mid-write rather than here.
+      const value = parseNumber(element);
+      return value === undefined
+        ? `${show(element)} is not a datetime - use epoch milliseconds`
+        : { kind: "datetime", value };
     }
     default: {
       // Text and url. A number has to be sent as text: Logseq would read a
@@ -556,6 +585,7 @@ function pickNode(
 /** A journal page found by date. */
 export interface JournalCandidate {
   id: number;
+  uuid: string;
   title: string;
   recycled: boolean;
 }
@@ -574,15 +604,21 @@ export async function findJournalPages(
   const journals = new Map<number, JournalCandidate[]>();
   if (days.size === 0) return journals;
   const rows = await run(`
-    [:find ?day ?p ?title ?deleted
+    [:find ?day ?p ?uuid ?title ?deleted
      :where
      [?p :block/journal-day ?day]
      [(contains? #{${[...days].join(" ")}} ?day)]
+     [?p :block/uuid ?uuid]
      [(get-else $ ?p :block/title "") ?title]
      [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
   `);
-  for (const [day, id, title, deleted] of rows) {
-    const candidate = { id: Number(id), title: String(title), recycled: flag(deleted) };
+  for (const [day, id, uuid, title, deleted] of rows) {
+    const candidate = {
+      id: Number(id),
+      uuid: String(uuid),
+      title: String(title),
+      recycled: flag(deleted),
+    };
     const list = journals.get(Number(day));
     if (list) list.push(candidate);
     else journals.set(Number(day), [candidate]);
@@ -684,6 +720,7 @@ export async function preparePropertyValues(
             iso: value.iso,
             day: value.day,
             id: journal.id,
+            uuid: journal.uuid,
             title: journal.title,
           };
         } else if (journals.has(value.day)) {
@@ -802,6 +839,10 @@ const REF_TYPES: ReadonlySet<string> = new Set([
  * looked into for its title, a scalar (checkbox, datetime) is the value
  * itself. The empty placeholder Logseq stores for "shown but empty" counts as
  * no value.
+ *
+ * Each ident appears once in the query even when several properties given
+ * share it: `datascriptQuery` parses the query with `cljs.reader/read-string`,
+ * whose set reader throws on a repeated element (2.0.4 source: `read-set`).
  */
 export async function readStoredValues(
   run: RunQuery,
@@ -810,8 +851,12 @@ export async function readStoredValues(
 ): Promise<Map<string, StoredValue[]>> {
   const stored = new Map<string, StoredValue[]>(properties.map((property) => [property.ident, []]));
   const literal = assertUuid(uuid.toLowerCase());
-  const refIdents = properties.filter((p) => REF_TYPES.has(p.type)).map((p) => p.ident);
-  const scalarIdents = properties.filter((p) => !REF_TYPES.has(p.type)).map((p) => p.ident);
+  // Two keys of one call can name the same property ("Team" and "team").
+  const identsWhere = (ref: boolean): string[] => [
+    ...new Set(properties.filter((p) => REF_TYPES.has(p.type) === ref).map((p) => p.ident)),
+  ];
+  const refIdents = identsWhere(true);
+  const scalarIdents = identsWhere(false);
 
   const [refRows, scalarRows] = await Promise.all([
     refIdents.length === 0
@@ -914,9 +959,35 @@ export function readsBackAs(property: PreparedProperty, stored: readonly StoredV
   );
 }
 
-/** Tells whether two read-backs hold the same values. */
-export function sameStoredValues(a: readonly StoredValue[], b: readonly StoredValue[]): boolean {
-  const key = (value: StoredValue): string => `${value.id ?? ""}|${value.text}`;
+/**
+ * Property types whose values are value blocks, compared by what they read
+ * as rather than by entity. @internal
+ */
+const VALUE_BLOCK_TYPES: ReadonlySet<string> = new Set(["default", "url", "number"]);
+
+/**
+ * Tells whether two read-backs of one property hold the same values.
+ *
+ * @param type - The property's type
+ *
+ * @remarks
+ * Text and url values are compared by text, number values by their value,
+ * because their entity id says nothing: Logseq creates a new value block for
+ * every text or url write, even of the text already stored (2.0.4 source:
+ * `find-or-create-property-value` always calls `create-property-text-block!`
+ * for `:default` and `:url`). Rewriting the same text is no change. Values
+ * that are entities themselves (node and date values, built-in page refs)
+ * are compared by id, so a link that moved to another page with the same
+ * title counts as a change.
+ */
+export function sameStoredValues(
+  type: string,
+  a: readonly StoredValue[],
+  b: readonly StoredValue[]
+): boolean {
+  const byText = VALUE_BLOCK_TYPES.has(type);
+  const key = (value: StoredValue): string =>
+    byText || value.id === undefined ? `t:${value.text}` : `#${value.id}`;
   const left = new Set(a.map(key));
   const right = new Set(b.map(key));
   return left.size === right.size && [...left].every((entry) => right.has(entry));

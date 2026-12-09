@@ -501,10 +501,13 @@ Values are read by the property's type:
 | date | `YYYY-MM-DD` | a link to that day's journal page, created if missing |
 | checkbox | `true`/`false`, or the strings `"true"`/`"false"` | a boolean |
 | number | a number, or a number written as text | a number |
+| datetime | epoch milliseconds, as a number or as text (not an ISO date) | a number |
 | text, url | a string (a number or boolean is stored as its text) | text |
 
 A list gives the values of a many-valued property, and the property ends up
-holding exactly those; a single-valued property refuses more than one. A
+holding exactly those; a single-valued property refuses more than one. The
+exception is built-ins with their own schema types, such as Alias and Tags:
+their values are passed on as given and added to the ones already there. A
 string is never split, so titles with commas are safe. An empty string clears
 a property. When a node property has allowed tags, each page must carry one
 of them or a tag that extends one; a title shared by several pages is narrowed

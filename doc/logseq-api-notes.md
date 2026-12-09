@@ -215,6 +215,12 @@ outliner `set-block-property!`, `convert-ref-property-value`,
 | `default` (text), `url` | a string; it becomes a value block with the text in `:block/title` | a whole number is read as a `:db/id` (the `(integer? v)` branch) and links whatever entity has it |
 | `number` | a number; the API routes it through `batch-set-property!` with `entity-id? false`, so it is stored in a value block's `:logseq.property/value` | |
 | `checkbox` | a boolean; not a ref type, stored as is | |
+| `datetime` | epoch milliseconds as a number; not a ref type, stored as is | anything else, an ISO date string included, fails validation (`:datetime [:fn … number?]` in `built-in-validation-schemas`) |
+
+- A `null` value removes the property (`(nil? value')` in the API's
+  `set-block-properties!` calls `remove-block-property!`). `JSON.stringify`
+  turns `Infinity` and `NaN` into `null`, so a non-finite number clears the
+  property instead of failing; `parseElement` refuses those first.
 
 - A **single-valued** property refuses any array, even one with a single
   element: "Property … has cardinality `one` but passed multiple values".
@@ -223,7 +229,15 @@ outliner `set-block-property!`, `convert-ref-property-value`,
   removes the property first, so the values end up as the ones sent.
 - A node cannot be its own value ("Can't set this block itself as own property
   value"). Logseq raises it as a notification-type error, which an HTTP caller
-  may not see, so `writeProperties` refuses it first.
+  may not see, so `writeProperties` refuses it first. The check
+  (`throw-error-if-self-value`) runs for every ref type, so a journal page
+  given its own date as a `date` value is refused too.
+- Every write of a `default` or `url` value creates a new value block, even
+  when the same text is already stored (`find-or-create-property-value` calls
+  `create-property-text-block!` for those types without looking for an
+  existing one). So a value block's id says nothing about whether the value
+  changed; `updatePageProperties` counts a text, url or number property as
+  changed only when its text differs.
 - `createJournalPage("YYYY-MM-DD")` reads a date-only string as that exact
   calendar day in every time zone (`journal-page-input->yyyy-mm-dd`) and
   returns the existing journal if there is one.
@@ -272,6 +286,12 @@ and `[[MLOps]]`, `mlops` and the page's uuid all count as the stored "MLOps".
 **Unverified live:** the variable-attribute pattern over HTTP, and whether a
 text value containing `[[links]]` reads back with its links rewritten to
 `[[uuid]]` form (which would report it as unwritten).
+
+Each ident goes into the `#{…}` set once, even when two keys of one call
+name the same property (`Team` and `team`): `datascriptQuery` parses the query
+with `cljs.reader/read-string`, and the EDN set reader throws "Set literal
+contains duplicate key" on a repeat (`read-set` in tools.reader) **(source)**.
+The same goes for every set literal built into a query.
 
 ## Tag and property schema
 

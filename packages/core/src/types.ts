@@ -571,11 +571,18 @@ export interface FindOrphanPagesResult {
  * - `date`: `YYYY-MM-DD`, stored as a link to that day's journal page;
  * - `checkbox`: a boolean, or `"true"` / `"false"`;
  * - `number`: a number, or a number written as text;
+ * - `datetime`: epoch milliseconds, as a number or as text (Logseq refuses
+ *   anything else, an ISO date included);
  * - text and url: a string (a number or boolean is stored as its text).
  *
  * An array gives the values of a many-valued property; a single-valued one
  * takes at most one. A string is never split, since titles can contain
  * commas. An empty string or empty array clears the property.
+ *
+ * The property ends up holding exactly the values given, except for
+ * built-ins with their own schema types, such as Alias (`:block/alias`) and
+ * Tags (`:block/tags`): their values are passed to Logseq as given and added
+ * to the ones already there.
  */
 export type PropertyValueInput = string | number | boolean | readonly string[];
 

@@ -1375,7 +1375,9 @@ export class LogseqOperations {
    * Properties in DB graphs are first-class entities, not `key:: value` text in
    * the first block. Properties left out keep their values; each one given is
    * set to exactly the value or values given (see `PropertyValueInput`),
-   * and an empty string clears it.
+   * and an empty string clears it. Built-ins with their own schema types, such
+   * as Alias and Tags, are the exception: their values are added to the ones
+   * already there.
    *
    * A property that does not exist yet is created as a user property
    * (`:user.property/...`) of the default (text) type; see
@@ -1418,7 +1420,7 @@ export class LogseqOperations {
     const unwritten: string[] = [];
     written.forEach((property, index) => {
       const stored = after[index] ?? [];
-      if (!sameStoredValues(before[index] ?? [], stored)) changed++;
+      if (!sameStoredValues(property.type, before[index] ?? [], stored)) changed++;
       if (!readsBackAs(property, stored)) unwritten.push(property.key);
     });
 
@@ -1512,7 +1514,8 @@ export class LogseqOperations {
    * @param prepared - From {@link prepareProperties}
    * @returns The writes as made, in the same order: idents of created
    *   properties and ids of created journal pages filled in
-   * @throws {LogseqValidationError} If a node value is the target itself
+   * @throws {LogseqValidationError} If a node or date value is the target
+   *   itself
    *
    * @remarks
    * Missing properties are created first, as user text properties; a key
@@ -1523,7 +1526,10 @@ export class LogseqOperations {
    * and a built-in schema type is written as given.
    *
    * Logseq refuses a node as its own property value, but as a UI
-   * notification an HTTP caller may never see, so that is checked here.
+   * notification an HTTP caller may never see, so that is checked here. The
+   * check covers every ref type (2.0.4 source: `throw-error-if-self-value`),
+   * so it also catches a journal page given its own date. A journal created
+   * by this write cannot be the target, which already exists.
    *
    * @internal
    */
@@ -1536,7 +1542,9 @@ export class LogseqOperations {
       (property) =>
         !property.asIs &&
         property.values.some(
-          (value) => value.kind === "node" && value.uuid.toLowerCase() === target
+          (value) =>
+            (value.kind === "node" || value.kind === "journal") &&
+            value.uuid?.toLowerCase() === target
         )
     );
     if (self) {
@@ -1612,7 +1620,7 @@ export class LogseqOperations {
     }
     const found = await findJournalPages((q) => this.query(q), new Set(missing.keys()));
 
-    const ids = new Map<number, { id: number; title: string }>();
+    const ids = new Map<number, { id: number; uuid: string; title: string }>();
     for (const [day, iso] of missing) {
       const live = (found.get(day) ?? []).find((journal) => !journal.recycled);
       if (!live) {
@@ -1622,7 +1630,7 @@ export class LogseqOperations {
           "logseq.Editor.createJournalPage"
         );
       }
-      ids.set(day, { id: live.id, title: live.title });
+      ids.set(day, { id: live.id, uuid: live.uuid, title: live.title });
     }
 
     return properties.map((property) =>

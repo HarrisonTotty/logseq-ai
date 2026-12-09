@@ -50,10 +50,12 @@ const PROPERTY_VALUE_RULES =
   "'[[Title]]' or uuids of EXISTING pages or blocks (pages are never created; if the " +
   "property has allowed tags, each page must carry one of them or a tag that extends " +
   "one); a date property takes 'YYYY-MM-DD' (linked to that day's journal page); a " +
-  "checkbox takes true/false; a number takes a number. Give several values of a " +
-  "many-valued property as an array - a string is never split on commas. Each property " +
-  "given is set to exactly the value(s) given; an empty string clears it. A value that " +
-  "cannot be used fails the whole call before anything is written.";
+  "checkbox takes true/false; a number takes a number; a datetime takes epoch " +
+  "milliseconds (not an ISO date). Give several values of a many-valued property as an " +
+  "array - a string is never split on commas. Each property given is set to exactly the " +
+  "value(s) given, except built-ins such as Alias and Tags, whose values are added to the " +
+  "existing ones; an empty string clears it. A value that cannot be used fails the whole " +
+  "call before anything is written.";
 
 /** Shared schema for a property map. */
 const propertiesSchema = {
