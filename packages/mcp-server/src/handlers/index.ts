@@ -11,6 +11,7 @@ import { handlePageTools } from "./page-handlers.js";
 import { handleTaskTools } from "./task-handlers.js";
 import { handleJournalTools } from "./journal-handlers.js";
 import { handleTemplateTools } from "./template-handlers.js";
+import { handleSchemaTools } from "./schema-handlers.js";
 
 /**
  * Handles a tool call by dispatching to the appropriate handler.
@@ -32,6 +33,9 @@ export async function handleToolCall(
     if (result) return result;
 
     result = await handleTemplateTools(ops, name, args);
+    if (result) return result;
+
+    result = await handleSchemaTools(ops, name, args);
     if (result) return result;
 
     // Unknown tool

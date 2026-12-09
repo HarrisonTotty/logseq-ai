@@ -31,8 +31,18 @@ const blockNode: z.ZodType<BlockNodeInput, BlockNodeInput> = z.lazy(() =>
 /** Tags to apply, by title, :db/ident, or uuid. */
 const tags = z.array(z.string().min(1)).optional();
 
+/**
+ * One property value. Core reads it by the property's type (page titles for
+ * node properties, `YYYY-MM-DD` for dates, ...); an array holds the values of
+ * a many-valued property, so strings are never split.
+ */
+const propertyValue = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]);
+
 /** Property values, keyed by property title or :db/ident. */
-const properties = z.record(z.string(), z.string()).optional();
+const propertyMap = z.record(z.string(), propertyValue);
+
+/** Optional property values, for tools where they come with other content. */
+const properties = propertyMap.optional();
 
 // search_logseq - query required
 export const searchLogseqSchema = z.object({
@@ -233,7 +243,7 @@ export const findOrphanPagesSchema = z.object({
 // update_page_properties - pageName and properties required
 export const updatePagePropertiesSchema = z.object({
   pageName: z.string().min(1, "Page name is required"),
-  properties: z.record(z.string(), z.string()).refine((obj) => Object.keys(obj).length > 0, {
+  properties: propertyMap.refine((obj) => Object.keys(obj).length > 0, {
     message: "At least one property is required",
   }),
 });

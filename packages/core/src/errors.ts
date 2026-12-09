@@ -105,7 +105,14 @@ export class LogseqIndeterminateWriteError extends LogseqError {
  */
 export class LogseqNotFoundError extends LogseqError {
   constructor(
-    public readonly resourceType: "page" | "block" | "graph" | "task" | "template",
+    public readonly resourceType:
+      | "page"
+      | "block"
+      | "graph"
+      | "task"
+      | "template"
+      | "tag"
+      | "property",
     public readonly identifier: string
   ) {
     super(`${resourceType} not found: ${identifier}`, { resourceType, identifier });

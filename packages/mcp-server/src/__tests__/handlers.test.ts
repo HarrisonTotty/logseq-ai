@@ -16,7 +16,7 @@ import {
   LogseqValidationError,
 } from "@logseq-ai/core";
 import { handleToolCall } from "../handlers/index.js";
-import { makeStubOps, PAGE, BLOCK, TASK } from "./stub-ops.js";
+import { makeStubOps, PAGE, BLOCK, TASK, TAG, PROPERTY, NODE_TAGS } from "./stub-ops.js";
 import type { StubOps } from "./stub-ops.js";
 
 /** Runs a tool and returns its single text payload. */
@@ -579,6 +579,70 @@ describe("Page handlers", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("Not stored: Team, Role");
     expect(result.content[0]?.text).not.toContain("✅");
+    // Unknown titles are created as user properties now, so pre-creating them
+    // in the UI is no longer the fix.
+    expect(result.content[0]?.text).toContain("did not read back as sent");
+    expect(result.content[0]?.text).not.toMatch(/Logseq UI|own namespace/);
+  });
+
+  it("passes typed property values through to core unchanged", async () => {
+    // Converting values is core's job: it knows each property's type.
+    const ops = makeStubOps();
+    const properties = { memberOf: ["MLOps", "SRE"], Level: 3, Active: false, Team: "" };
+    await callText(ops, "update_page_properties", { pageName: "Ada", properties });
+    expect(ops.updatePageProperties).toHaveBeenCalledWith({ pageName: "Ada", properties });
+
+    await callText(ops, "update_block", { uuid: UUID, properties });
+    expect(ops.updateBlock).toHaveBeenCalledWith({ uuid: UUID, properties });
+
+    await callText(ops, "create_block", { content: "hi", pageName: "Ada", properties });
+    expect(ops.createBlock).toHaveBeenCalledWith({ content: "hi", pageName: "Ada", properties });
+  });
+
+  it("reports unusable property values as an error", async () => {
+    const ops = makeStubOps();
+    ops.updatePageProperties.mockRejectedValue(
+      new LogseqValidationError(
+        "Nothing was written - these property values could not be used: memberOf: no page " +
+          'titled "Nope" - create it first (values never create pages).',
+        "properties"
+      )
+    );
+    const result = await handleToolCall(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { memberOf: "Nope" },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('memberOf: no page titled "Nope"');
+  });
+
+  it("rejects an object as a property value before calling core", async () => {
+    const ops = makeStubOps();
+    const result = await handleToolCall(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { memberOf: { title: "MLOps" } },
+    });
+    expect(result.isError).toBe(true);
+    expect(ops.updatePageProperties).not.toHaveBeenCalled();
+  });
+
+  it("reports an ambiguous property title instead of writing", async () => {
+    const ops = makeStubOps();
+    ops.updatePageProperties.mockRejectedValue(
+      new LogseqValidationError(
+        'Property "Team" is ambiguous: 2 properties share that title ' +
+          "(:user.property/team-Ab3k9QpZ, :user.property/team-Cd4m0RsT). Pass the :db/ident instead.",
+        "properties",
+        "Team"
+      )
+    );
+    const result = await handleToolCall(ops, "update_page_properties", {
+      pageName: "Ada",
+      properties: { Team: "Platform" },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain(":user.property/team-Ab3k9QpZ");
+    expect(result.content[0]?.text).toContain("Pass the :db/ident instead");
   });
 
   it("rejects an empty property map", async () => {
@@ -905,6 +969,316 @@ describe("Template handlers", () => {
     });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("heading is required");
+  });
+});
+
+describe("Schema handlers", () => {
+  it("lists tags with uuid, ident, parents, properties, description and count", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "list_tags", {});
+
+    expect(ops.listTags).toHaveBeenCalledWith({
+      includeBuiltIn: undefined,
+      includePlugin: undefined,
+    });
+    expect(text).toContain("🏷️ 1 tags:");
+    expect(text).toContain("**Person** — 3 tagged");
+    expect(text).toContain(`uuid: ${TAG.uuid}, ident: ${TAG.ident} (user)`);
+    expect(text).toContain("extends: Agent");
+    expect(text).toContain("properties: memberOf");
+    expect(text).toContain("description: People I work with");
+  });
+
+  it("passes the listing filters through", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "list_tags", { includeBuiltIn: true, includePlugin: true });
+    await callText(ops, "list_properties", { includeBuiltIn: true });
+
+    expect(ops.listTags).toHaveBeenCalledWith({ includeBuiltIn: true, includePlugin: true });
+    expect(ops.listProperties).toHaveBeenCalledWith({
+      includeBuiltIn: true,
+      includePlugin: undefined,
+    });
+  });
+
+  it("says which filters hid things when a listing is empty", async () => {
+    const ops = makeStubOps();
+    ops.listTags.mockResolvedValue([]);
+    ops.listProperties.mockResolvedValue([]);
+
+    expect(await callText(ops, "list_tags", {})).toBe(
+      "No tags found. Built-in and plugin ones are hidden; pass includeBuiltIn or includePlugin."
+    );
+    expect(
+      await callText(ops, "list_properties", { includeBuiltIn: true, includePlugin: true })
+    ).toBe("No properties found.");
+  });
+
+  it("lists properties with type, cardinality, usage and allowed tags", async () => {
+    const ops = makeStubOps();
+    ops.listProperties.mockResolvedValue([
+      { ...PROPERTY, usageCount: 2 },
+      { ...PROPERTY, title: "Nickname", type: "default", cardinality: "one", allowedTags: [] },
+    ]);
+    const text = await callText(ops, "list_properties", {});
+
+    expect(text).toContain("🔧 2 properties:");
+    expect(text).toContain("**memberOf** — node, many — used by 2");
+    expect(text).toContain("allowed tags: Team");
+    // Logseq stores text as "default"; the UI and the tools call it text.
+    expect(text).toContain("**Nickname** — text, one");
+  });
+
+  it("maps create_tag arguments", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "create_tag", {
+      title: " Person ",
+      parents: ["Agent"],
+      properties: ["memberOf"],
+      description: "People I work with",
+    });
+
+    expect(ops.createTag).toHaveBeenCalledWith({
+      title: "Person",
+      parents: ["Agent"],
+      properties: ["memberOf"],
+      description: "People I work with",
+    });
+    expect(text).toContain('✅ Created tag "Person"');
+    expect(text).toContain(TAG.uuid);
+  });
+
+  it("maps update_tag arguments, passing an empty description through to clear it", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "update_tag", {
+      title: "Person",
+      addParents: ["Human"],
+      removeParents: ["Agent"],
+      removeProperties: ["memberOf"],
+      description: "",
+    });
+
+    expect(ops.updateTag).toHaveBeenCalledWith({
+      title: "Person",
+      addParents: ["Human"],
+      removeParents: ["Agent"],
+      removeProperties: ["memberOf"],
+      description: "",
+    });
+  });
+
+  it("refuses an update_tag with nothing to change", async () => {
+    const ops = makeStubOps();
+    const result = await handleToolCall(ops, "update_tag", { title: "Person" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("Nothing to change");
+    expect(ops.updateTag).not.toHaveBeenCalled();
+  });
+
+  it("maps create_property arguments", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "create_property", {
+      title: "memberOf",
+      type: "node",
+      cardinality: "many",
+      allowedTags: ["Team"],
+    });
+
+    expect(ops.createProperty).toHaveBeenCalledWith({
+      title: "memberOf",
+      type: "node",
+      cardinality: "many",
+      allowedTags: ["Team"],
+    });
+    expect(text).toContain('✅ Created property "memberOf"');
+    expect(text).toContain("allowed tags: Team");
+  });
+
+  it("maps update_property arguments", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "update_property", {
+      title: "memberOf",
+      allowedTags: { add: ["Group"], remove: ["Team"] },
+      type: "text",
+    });
+
+    expect(ops.updateProperty).toHaveBeenCalledWith({
+      title: "memberOf",
+      allowedTags: { add: ["Group"], remove: ["Team"] },
+      type: "text",
+    });
+  });
+
+  it("reports a replaced property and its notes", async () => {
+    const ops = makeStubOps();
+    ops.updateProperty.mockResolvedValue({
+      property: { ...PROPERTY, cardinality: "one" },
+      replaced: {
+        uuid: "88888888-8888-4888-8888-888888888888",
+        ident: ":user.property/memberof-Old00000",
+        title: "memberOf (replaced 2026-12-09 14-49-24-123)",
+      },
+      notes: ['Dropped the allowed tags "Team": only node properties have them.'],
+    });
+    const text = await callText(ops, "update_property", { title: "memberOf", cardinality: "one" });
+
+    expect(text).toContain('✅ Updated property "memberOf"');
+    expect(text).toContain(
+      'was renamed "memberOf (replaced 2026-12-09 14-49-24-123)" and deleted. Use the new uuid'
+    );
+    expect(text).toContain("⚠️ Dropped the allowed tags");
+  });
+
+  it("surfaces core's refusal of a type change", async () => {
+    const ops = makeStubOps();
+    ops.updateProperty.mockRejectedValue(
+      new LogseqValidationError('Property "memberOf" has values on 3 node(s)')
+    );
+    const result = await handleToolCall(ops, "update_property", { title: "memberOf", type: "url" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("has values on 3 node(s)");
+  });
+
+  it("maps delete_property arguments and says the title stays reserved", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "delete_property", { title: " memberOf ", force: true });
+
+    expect(ops.deleteProperty).toHaveBeenCalledWith({ title: "memberOf", force: true });
+    expect(text).toContain(
+      `🗑️ Deleted property "memberOf" (uuid ${PROPERTY.uuid}, ${PROPERTY.ident})`
+    );
+    expect(text).toContain("Detached it from tags: Person");
+    expect(text).toContain('the title "memberOf" stays reserved until it is restored');
+    expect(text).not.toContain("Removed its values");
+  });
+
+  it("leaves force out unless given", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "delete_property", { title: "memberOf" });
+
+    expect(ops.deleteProperty).toHaveBeenCalledWith({ title: "memberOf" });
+  });
+
+  it("reports removed values, an erased property and notes", async () => {
+    const ops = makeStubOps();
+    ops.deleteProperty.mockResolvedValue({
+      property: PROPERTY,
+      outcome: "erased",
+      removedValues: 4,
+      detachedFrom: [],
+      notes: ['The built-in tag "Task" still lists the deleted property.'],
+    });
+    const text = await callText(ops, "delete_property", { title: "memberOf", force: true });
+
+    expect(text).toContain("Removed its values from 4 node(s).");
+    expect(text).toContain('so the title "memberOf" is free again');
+    expect(text).not.toContain("Detached it from tags");
+    expect(text).toContain('⚠️ The built-in tag "Task" still lists');
+  });
+
+  it("surfaces core's refusal while values remain", async () => {
+    const ops = makeStubOps();
+    ops.deleteProperty.mockRejectedValue(
+      new LogseqValidationError('Property "memberOf" still has values on 2 node(s)')
+    );
+    const result = await handleToolCall(ops, "delete_property", { title: "memberOf" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("still has values on 2 node(s)");
+  });
+
+  it("refuses a delete_property without a title or with a non-boolean force", async () => {
+    const ops = makeStubOps();
+    const missing = await handleToolCall(ops, "delete_property", {});
+    const badForce = await handleToolCall(ops, "delete_property", {
+      title: "memberOf",
+      force: "yes",
+    });
+
+    expect(missing.isError).toBe(true);
+    expect(badForce.isError).toBe(true);
+    expect(ops.deleteProperty).not.toHaveBeenCalled();
+  });
+
+  it("maps add_tags arguments and reports the tags added", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "add_tags", {
+      target: " Meeting Notes ",
+      tags: [" Person "],
+    });
+
+    expect(ops.addTags).toHaveBeenCalledWith({ target: "Meeting Notes", tags: ["Person"] });
+    expect(text).toBe(
+      `✅ Added Person to page "Meeting Notes" (uuid ${PAGE.uuid})\nTags now: Person`
+    );
+  });
+
+  it("names a block by uuid and lists tags it already had", async () => {
+    const ops = makeStubOps();
+    ops.addTags.mockResolvedValue({
+      ...NODE_TAGS,
+      node: { uuid: BLOCK.uuid, title: "a block", kind: "block" },
+      changed: [],
+      unchanged: [{ uuid: TAG.uuid, ident: TAG.ident, title: "Person" }],
+    });
+    const text = await callText(ops, "add_tags", { target: BLOCK.uuid, tags: ["Person"] });
+
+    expect(text).toBe(
+      `ℹ️ Nothing changed on block ${BLOCK.uuid}\nAlready tagged: Person\nTags now: Person`
+    );
+  });
+
+  it("maps remove_tags and reports removed, missing and inline tags", async () => {
+    const ops = makeStubOps();
+    ops.removeTags.mockResolvedValue({
+      node: { uuid: BLOCK.uuid, title: "a block", kind: "block" },
+      changed: [{ uuid: TAG.uuid, ident: TAG.ident, title: "Person" }],
+      unchanged: [{ uuid: "u", ident: ":user.class/Team-x", title: "Team" }],
+      tags: [],
+      notes: ["The block's text still contains the inline tag #Person."],
+    });
+    const text = await callText(ops, "remove_tags", {
+      target: BLOCK.uuid,
+      tags: ["Person", "Team"],
+    });
+
+    expect(ops.removeTags).toHaveBeenCalledWith({ target: BLOCK.uuid, tags: ["Person", "Team"] });
+    expect(text).toContain(`✅ Removed Person from block ${BLOCK.uuid}`);
+    expect(text).toContain("Not tagged with: Team");
+    expect(text).toContain("Tags now: (none)");
+    expect(text).toContain("⚠️ The block's text still contains the inline tag #Person.");
+  });
+
+  it.each(["add_tags", "remove_tags"])(
+    "refuses %s without a target or with no tags",
+    async (name) => {
+      const ops = makeStubOps();
+      const results = await Promise.all([
+        handleToolCall(ops, name, { tags: ["Person"] }),
+        handleToolCall(ops, name, { target: "  ", tags: ["Person"] }),
+        handleToolCall(ops, name, { target: "Meeting Notes", tags: [] }),
+        handleToolCall(ops, name, { target: "Meeting Notes", tags: "Person" }),
+        handleToolCall(ops, name, { target: "Meeting Notes", tags: [""] }),
+      ]);
+
+      expect(results.every((result) => result.isError)).toBe(true);
+      expect(ops.addTags).not.toHaveBeenCalled();
+      expect(ops.removeTags).not.toHaveBeenCalled();
+    }
+  );
+
+  it("surfaces core's refusal of an unknown tag", async () => {
+    const ops = makeStubOps();
+    ops.addTags.mockRejectedValue(new LogseqNotFoundError("tag", '"Persn"'));
+    const result = await handleToolCall(ops, "add_tags", {
+      target: "Meeting Notes",
+      tags: ["Persn"],
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain('tag not found: "Persn"');
   });
 });
 

@@ -13,6 +13,9 @@ export {
   escapeQueryString,
   MOVE_BLOCK_POSITIONS,
 } from "./operations/index.js";
+export { propertyNamespace } from "./operations/properties.js";
+export type { PropertyNamespace } from "./operations/properties.js";
+export { tagNamespace } from "./operations/schema.js";
 
 // DB graph vocabulary
 export {
@@ -31,6 +34,18 @@ export {
   PRIORITY_PROPERTY_IDENT,
   DEADLINE_PROPERTY_IDENT,
   SCHEDULED_PROPERTY_IDENT,
+  PROPERTY_CLASS_IDENT,
+  TAG_CLASS_IDENT,
+  ROOT_TAG_IDENT,
+  INTERNAL_TAG_IDENTS,
+  STRUCTURAL_TAG_IDENTS,
+  TAG_EXTENDS_PROPERTY_IDENT,
+  TAG_PROPERTIES_PROPERTY_IDENT,
+  PROPERTY_CLASSES_PROPERTY_IDENT,
+  DESCRIPTION_PROPERTY_IDENT,
+  EMPTY_PLACEHOLDER_IDENT,
+  USER_PROPERTY_TYPES,
+  MANY_CARDINALITY_PROPERTY_TYPES,
   normalizeStatus,
   normalizePriority,
   IdentResolver,
@@ -102,6 +117,29 @@ export type {
   OrphanPage,
   UpdatePagePropertiesOptions,
   UpdatePagePropertiesResult,
+  PropertyValueInput,
+  // Property schema
+  PropertyType,
+  PropertyCardinality,
+  CreatePropertyOptions,
+  PropertyRef,
+  // Tag and property schema tools
+  SchemaNamespace,
+  SchemaEntityRef,
+  TagInfo,
+  PropertyInfo,
+  ListSchemaOptions,
+  CreateTagOptions,
+  UpdateTagOptions,
+  CreateSchemaPropertyOptions,
+  AllowedTagsChange,
+  UpdateSchemaPropertyOptions,
+  UpdateSchemaPropertyResult,
+  DeleteSchemaPropertyOptions,
+  DeleteSchemaPropertyResult,
+  NodeTagsOptions,
+  NodeTagsResult,
+  TaggedNode,
   PageWithContext,
   BacklinkReference,
   DeletedPage,

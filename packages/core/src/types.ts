@@ -3,7 +3,7 @@
  * @module
  */
 
-import type { TASK_STATUSES, TASK_PRIORITIES } from "./db-idents.js";
+import type { TASK_STATUSES, TASK_PRIORITIES, USER_PROPERTY_TYPES } from "./db-idents.js";
 import type { MOVE_BLOCK_POSITIONS } from "./operations/move.js";
 
 /**
@@ -139,7 +139,10 @@ export interface CreateBlockOptions {
   content: string;
   /** Tags to apply, by class ident, uuid, or title */
   tags?: string[];
-  /** Property values keyed by `:db/ident` */
+  /**
+   * Property values keyed by property title or `:db/ident`; see
+   * {@link PropertyValueInput} for how each value is read
+   */
   properties?: Record<string, unknown>;
   /** Insert before the reference block instead of after */
   before?: boolean;
@@ -153,7 +156,10 @@ export interface UpdateBlockOptions {
   uuid: string;
   /** New text */
   content?: string;
-  /** Property values to set, keyed by `:db/ident` */
+  /**
+   * Property values to set, keyed by property title or `:db/ident`; see
+   * {@link PropertyValueInput} for how each value is read
+   */
   properties?: Record<string, unknown>;
 }
 
@@ -663,13 +669,38 @@ export interface FindOrphanPagesResult {
 }
 
 /**
+ * A property value as callers pass it.
+ *
+ * @remarks
+ * How a value is read depends on the property's type:
+ * - `node`: page titles, `[[Title]]`, or page or block uuids - existing ones
+ *   only; nothing is created;
+ * - `date`: `YYYY-MM-DD`, stored as a link to that day's journal page;
+ * - `checkbox`: a boolean, or `"true"` / `"false"`;
+ * - `number`: a number, or a number written as text;
+ * - `datetime`: epoch milliseconds, as a number or as text (Logseq refuses
+ *   anything else, an ISO date included);
+ * - text and url: a string (a number or boolean is stored as its text).
+ *
+ * An array gives the values of a many-valued property; a single-valued one
+ * takes at most one. A string is never split, since titles can contain
+ * commas. An empty string or empty array clears the property.
+ *
+ * The property ends up holding exactly the values given, except for
+ * built-ins with their own schema types, such as Alias (`:block/alias`) and
+ * Tags (`:block/tags`): their values are passed to Logseq as given and added
+ * to the ones already there.
+ */
+export type PropertyValueInput = string | number | boolean | readonly string[];
+
+/**
  * Options for updating page properties.
  */
 export interface UpdatePagePropertiesOptions {
   /** Name of the page to update */
   pageName: string;
   /** Properties to set, keyed by property title or `:db/ident` */
-  properties: Record<string, string>;
+  properties: Record<string, PropertyValueInput>;
 }
 
 /**
@@ -686,7 +717,9 @@ export interface UpdatePagePropertiesResult {
    *
    * Logseq accepts a property write and reports success even when it stores
    * nothing, so this is read back from the page rather than inferred from the
-   * request. A non-empty list means those writes did not take.
+   * request. A node value counts as stored when the property links the page
+   * it was resolved to, whichever way the caller named it (title, `[[Title]]`
+   * or uuid). A non-empty list means those writes did not take.
    */
   unwritten: string[];
 }
@@ -710,6 +743,288 @@ export interface RenamedPage extends Page {
   kind: PageKind;
   /** The title it had before the rename */
   previousTitle: string;
+}
+
+/**
+ * Value type of a user property. `default` is plain text.
+ */
+export type PropertyType = (typeof USER_PROPERTY_TYPES)[number];
+
+/**
+ * Whether a property holds one value or many.
+ */
+export type PropertyCardinality = "one" | "many";
+
+/**
+ * Options for creating a user property.
+ */
+export interface CreatePropertyOptions {
+  /** Value type (default: `default`, i.e. text) */
+  type?: PropertyType | undefined;
+  /** One value or many (default: `one`) */
+  cardinality?: PropertyCardinality | undefined;
+}
+
+/**
+ * A property entity as read back from the graph.
+ */
+export interface PropertyRef {
+  /**
+   * Numeric entity id (`:db/id`). Schema writes that point at a property need
+   * it, but it is not stable across sessions - prefer {@link uuid} for storage.
+   */
+  id: number;
+  /** Stable identifier */
+  uuid: string;
+  /** `:db/ident` with the leading colon, e.g. `:user.property/nickname-Xb3k9QpZ` */
+  ident: string;
+  /** Display title */
+  title: string;
+  /** Value type */
+  type: string;
+  /** One value or many */
+  cardinality: PropertyCardinality;
+}
+
+// =============================================================================
+// Schema: tags and properties
+// =============================================================================
+
+/**
+ * Who owns a tag or property, judging by its `:db/ident` namespace: `user`
+ * (`:user.class/...`, `:user.property/...`), `built-in` (`:logseq.*`,
+ * `:block/...`), `plugin` (`:plugin.class.*`, `:plugin.property.*`; over HTTP
+ * that is `_test_plugin`), or `other`.
+ */
+export type SchemaNamespace = "user" | "built-in" | "plugin" | "other";
+
+/**
+ * A tag or property as it appears in another schema entity's lists.
+ */
+export interface SchemaEntityRef {
+  /** Stable identifier */
+  uuid: string;
+  /** `:db/ident` with the leading colon */
+  ident: string;
+  /** Display title */
+  title: string;
+}
+
+/**
+ * A tag (class) and its schema.
+ */
+export interface TagInfo extends SchemaEntityRef {
+  /** Numeric entity id. Not stable across sessions - prefer {@link uuid}. */
+  id: number;
+  namespace: SchemaNamespace;
+  /**
+   * Direct parents (`:logseq.property.class/extends`). A tag with no parent of
+   * its own extends the built-in Root tag.
+   */
+  parents: SchemaEntityRef[];
+  /** Properties attached to the tag (`:logseq.property.class/properties`) */
+  properties: SchemaEntityRef[];
+  description?: string | undefined;
+  /** Live nodes carrying the tag directly; only filled in by listings */
+  taggedCount?: number | undefined;
+}
+
+/**
+ * A property and its schema.
+ */
+export interface PropertyInfo extends SchemaEntityRef {
+  /** Numeric entity id. Not stable across sessions - prefer {@link uuid}. */
+  id: number;
+  namespace: SchemaNamespace;
+  /** Value type as Logseq names it; `default` is text */
+  type: string;
+  cardinality: PropertyCardinality;
+  /**
+   * Tags a value must carry (`:logseq.property/classes`). Only meaningful for
+   * `node` properties.
+   */
+  allowedTags: SchemaEntityRef[];
+  description?: string | undefined;
+  /**
+   * Live nodes holding a value; only filled in by listings, and left out for
+   * `:block/*` attributes, which nearly every node has
+   */
+  usageCount?: number | undefined;
+}
+
+/**
+ * Filters for listing tags or properties. User ones are always included.
+ */
+export interface ListSchemaOptions {
+  /** Include Logseq's built-in ones (default: false) */
+  includeBuiltIn?: boolean | undefined;
+  /** Include plugin-namespace ones (default: false) */
+  includePlugin?: boolean | undefined;
+}
+
+/**
+ * Options for creating a tag.
+ */
+export interface CreateTagOptions {
+  /** Tag title */
+  title: string;
+  /** Parent tags, by title or uuid */
+  parents?: string[] | undefined;
+  /** Existing properties to attach, by title, ident or uuid */
+  properties?: string[] | undefined;
+  /** Description shown on the tag page */
+  description?: string | undefined;
+}
+
+/**
+ * Changes to an existing tag. At least one field besides `title` must be set.
+ */
+export interface UpdateTagOptions {
+  /** The tag to change, by title or uuid */
+  title: string;
+  addParents?: string[] | undefined;
+  removeParents?: string[] | undefined;
+  addProperties?: string[] | undefined;
+  removeProperties?: string[] | undefined;
+  /** New description; an empty string clears it */
+  description?: string | undefined;
+}
+
+/**
+ * Options for creating a property with its full schema.
+ */
+export interface CreateSchemaPropertyOptions {
+  /** Property title */
+  title: string;
+  /** Value type; `text` is accepted as another name for `default` */
+  type: PropertyType | "text";
+  /** One value or many (default: `one`) */
+  cardinality?: PropertyCardinality | undefined;
+  /** Tags a value must carry, by title or uuid (node properties only) */
+  allowedTags?: string[] | undefined;
+  description?: string | undefined;
+}
+
+/**
+ * A change to a node property's allowed tags: either `set` the whole list,
+ * or `add` and/or `remove` tags.
+ */
+export interface AllowedTagsChange {
+  set?: string[] | undefined;
+  add?: string[] | undefined;
+  remove?: string[] | undefined;
+}
+
+/**
+ * Changes to an existing property. At least one field besides `title` must be
+ * set.
+ */
+export interface UpdateSchemaPropertyOptions {
+  /** The property to change, by title, ident or uuid */
+  title: string;
+  /** New description; an empty string clears it */
+  description?: string | undefined;
+  allowedTags?: AllowedTagsChange | undefined;
+  /** New cardinality; only possible while the property has no values */
+  cardinality?: PropertyCardinality | undefined;
+  /** New type; only possible while the property has no values */
+  type?: PropertyType | "text" | undefined;
+}
+
+/**
+ * Result of updating a property.
+ */
+export interface UpdateSchemaPropertyResult {
+  /** The property after the update */
+  property: PropertyInfo;
+  /**
+   * Set when a type or cardinality change replaced the property: the old
+   * property, renamed and deleted
+   */
+  replaced?: SchemaEntityRef | undefined;
+  /** Things the caller should know, e.g. allowed tags dropped with a type change */
+  notes: string[];
+}
+
+/**
+ * Options for deleting a property.
+ */
+export interface DeleteSchemaPropertyOptions {
+  /** The property to delete, by title, ident or uuid */
+  title: string;
+  /**
+   * Remove every value nodes hold for the property first, then delete it.
+   * Without it a property that still has values is refused. Default: false.
+   */
+  force?: boolean | undefined;
+}
+
+/**
+ * Result of deleting a property.
+ */
+export interface DeleteSchemaPropertyResult {
+  /** The property as it was before the delete */
+  property: PropertyInfo;
+  /**
+   * What Logseq did with it: `recycled` - it sits in the recycle bin and its
+   * title stays reserved until it is restored or permanently deleted;
+   * `erased` - it is gone and the title is free
+   */
+  outcome: "recycled" | "erased";
+  /** Nodes whose values were removed first (only with `force`) */
+  removedValues: number;
+  /** Tags that listed the property and no longer do */
+  detachedFrom: SchemaEntityRef[];
+  /** Things the caller should know */
+  notes: string[];
+}
+
+/**
+ * Options for adding tags to, or removing them from, a page or block.
+ */
+export interface NodeTagsOptions {
+  /**
+   * The page, by title (case-insensitive) or uuid, or the block, by uuid.
+   * `[[Title]]` and `((uuid))` are accepted too.
+   */
+  target: string;
+  /**
+   * Tags by title (case-insensitive), ident or uuid; a leading `#` is
+   * ignored. They must already exist.
+   */
+  tags: string[];
+}
+
+/**
+ * The page or block whose tags were changed.
+ */
+export interface TaggedNode {
+  /** Stable identifier */
+  uuid: string;
+  /** Page title, or block text as stored (references as `[[uuid]]`) */
+  title: string;
+  kind: "page" | "block";
+}
+
+/**
+ * Result of adding or removing tags.
+ */
+export interface NodeTagsResult {
+  node: TaggedNode;
+  /** Tags this call added (`add_tags`) or removed (`remove_tags`) */
+  changed: SchemaEntityRef[];
+  /**
+   * Requested tags that needed nothing: already on the node when adding, not
+   * on it when removing
+   */
+  unchanged: SchemaEntityRef[];
+  /**
+   * The node's tags as read back, sorted by title, without the built-in ones
+   * Logseq hides (Page, Tag, Property, Root, Asset)
+   */
+  tags: SchemaEntityRef[];
+  /** Things the caller should know */
+  notes: string[];
 }
 
 /**
@@ -844,7 +1159,10 @@ export interface CreatePageOptions {
   content?: string | undefined;
   /** Tags to apply to the page, by title, ident, or uuid */
   tags?: string[] | undefined;
-  /** Property values keyed by property title or `:db/ident` */
+  /**
+   * Property values keyed by property title or `:db/ident`; see
+   * {@link PropertyValueInput} for how each value is read
+   */
   properties?: Record<string, unknown> | undefined;
   /** Blocks to add after the initial content */
   blocks?: BlockNode[] | undefined;

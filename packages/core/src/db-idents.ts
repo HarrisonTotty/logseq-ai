@@ -52,6 +52,98 @@ export const USED_TEMPLATE_PROPERTY_IDENT = ":logseq.property/used-template";
 export const TEMPLATE_APPLIED_TO_PROPERTY_IDENT = ":logseq.property/template-applied-to";
 
 // =============================================================================
+// Property schema
+// =============================================================================
+
+/** `:db/ident` of the built-in Property class. Every property entity carries it. */
+export const PROPERTY_CLASS_IDENT = ":logseq.class/Property";
+
+/** `:db/ident` of the built-in Tag class. Every tag (class) entity carries it. */
+export const TAG_CLASS_IDENT = ":logseq.class/Tag";
+
+/** `:db/ident` of the Root tag, which a tag extends until it is given a parent. */
+export const ROOT_TAG_IDENT = ":logseq.class/Root";
+
+/**
+ * Built-in tags Logseq hides when it shows a node's tags (its
+ * `internal-tags`): the ones that only say what kind of entity a node is.
+ */
+export const INTERNAL_TAG_IDENTS: readonly string[] = [
+  ":logseq.class/Page",
+  ":logseq.class/Property",
+  ":logseq.class/Tag",
+  ":logseq.class/Root",
+  ":logseq.class/Asset",
+];
+
+/**
+ * Built-in tags that decide what kind of node something is, and that the
+ * tag tools therefore never add or remove.
+ *
+ * @remarks
+ * Logseq's `internal-tags` plus its `private-tags` (Journal, Whiteboard,
+ * Pdf-annotation). Per the 2.0.4 source, Logseq refuses most of them as a
+ * node's tag ("Can't set tag with built-in #Journal"), and treats adding or
+ * removing #Page as turning a block into a page or a page into a block.
+ */
+export const STRUCTURAL_TAG_IDENTS: readonly string[] = [
+  ...INTERNAL_TAG_IDENTS,
+  ":logseq.class/Journal",
+  ":logseq.class/Whiteboard",
+  ":logseq.class/Pdf-annotation",
+];
+
+/** A tag's parent tags (many-valued). */
+export const TAG_EXTENDS_PROPERTY_IDENT = ":logseq.property.class/extends";
+
+/** The properties attached to a tag (many-valued, numeric property ids). */
+export const TAG_PROPERTIES_PROPERTY_IDENT = ":logseq.property.class/properties";
+
+/** The tags a node property's values must carry (many-valued, numeric tag ids). */
+export const PROPERTY_CLASSES_PROPERTY_IDENT = ":logseq.property/classes";
+
+/** Description of a node, tag or property; a text value. */
+export const DESCRIPTION_PROPERTY_IDENT = ":logseq.property/description";
+
+/**
+ * What a ref-valued property holds when a node shows it without a value
+ * (added in the UI and left empty). It stands for "no value".
+ */
+export const EMPTY_PLACEHOLDER_IDENT = ":logseq.property/empty-placeholder";
+
+/**
+ * Value types a user property can be created with, as Logseq names them.
+ *
+ * @remarks
+ * Mirrors Logseq's `user-built-in-property-types` minus `asset`, which the
+ * HTTP API has no way to fill. `default` is plain text.
+ */
+export const USER_PROPERTY_TYPES = [
+  "default",
+  "number",
+  "date",
+  "datetime",
+  "checkbox",
+  "url",
+  "node",
+] as const;
+
+/**
+ * Property types that may hold many values.
+ *
+ * @remarks
+ * Mirrors Logseq's `cardinality-property-types`. `checkbox` and `datetime`
+ * are single-valued only.
+ */
+export const MANY_CARDINALITY_PROPERTY_TYPES: readonly string[] = [
+  "default",
+  "number",
+  "url",
+  "date",
+  "node",
+];
+
+// =============================================================================
 // Task status
 // =============================================================================
 

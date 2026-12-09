@@ -8,7 +8,15 @@
 
 import { vi } from "vitest";
 import type { Mock } from "vitest";
-import type { LogseqOperations, Page, Block, Task } from "@logseq-ai/core";
+import type {
+  LogseqOperations,
+  Page,
+  Block,
+  Task,
+  TagInfo,
+  PropertyInfo,
+  NodeTagsResult,
+} from "@logseq-ai/core";
 
 export const PAGE: Page = {
   id: 1,
@@ -30,6 +38,56 @@ export const TASK: Task = {
   priority: "High",
   deadline: "2026-08-15",
   pageName: "Meeting Notes",
+};
+
+export const TAG: TagInfo = {
+  id: 10,
+  uuid: "44444444-4444-4444-8444-444444444444",
+  ident: ":user.class/Person-Ab3k9QpZ",
+  title: "Person",
+  namespace: "user",
+  parents: [
+    {
+      uuid: "55555555-5555-4555-8555-555555555555",
+      ident: ":user.class/Agent-Cd4m0RsT",
+      title: "Agent",
+    },
+  ],
+  properties: [
+    {
+      uuid: "66666666-6666-4666-8666-666666666666",
+      ident: ":user.property/memberof-Ef5n1StU",
+      title: "memberOf",
+    },
+  ],
+  description: "People I work with",
+};
+
+/** What add_tags returns for tagging {@link PAGE} with {@link TAG}. */
+export const NODE_TAGS: NodeTagsResult = {
+  node: { uuid: PAGE.uuid, title: PAGE.title, kind: "page" },
+  changed: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
+  unchanged: [],
+  tags: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
+  notes: [],
+};
+
+export const PROPERTY: PropertyInfo = {
+  id: 50,
+  uuid: "66666666-6666-4666-8666-666666666666",
+  ident: ":user.property/memberof-Ef5n1StU",
+  title: "memberOf",
+  namespace: "user",
+  type: "node",
+  cardinality: "many",
+  allowedTags: [
+    {
+      uuid: "77777777-7777-4777-8777-777777777777",
+      ident: ":user.class/Team-Gh6p2TuV",
+      title: "Team",
+    },
+  ],
+  description: "Teams this person belongs to",
 };
 
 /**
@@ -152,6 +210,23 @@ export function makeStubOps(): StubOps {
       unfilledVariables: ["name"],
       rootBlockUuids: [BLOCK.uuid],
     }),
+
+    // Schema
+    listTags: vi.fn().mockResolvedValue([{ ...TAG, taggedCount: 3 }]),
+    listProperties: vi.fn().mockResolvedValue([{ ...PROPERTY, usageCount: 2 }]),
+    createTag: vi.fn().mockResolvedValue(TAG),
+    updateTag: vi.fn().mockResolvedValue(TAG),
+    createProperty: vi.fn().mockResolvedValue(PROPERTY),
+    updateProperty: vi.fn().mockResolvedValue({ property: PROPERTY, notes: [] }),
+    deleteProperty: vi.fn().mockResolvedValue({
+      property: PROPERTY,
+      outcome: "recycled",
+      removedValues: 0,
+      detachedFrom: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
+      notes: [],
+    }),
+    addTags: vi.fn().mockResolvedValue(NODE_TAGS),
+    removeTags: vi.fn().mockResolvedValue({ ...NODE_TAGS, tags: [] }),
   };
 
   return stub as unknown as StubOps;

@@ -7,12 +7,18 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { TASK_STATUSES, TASK_PRIORITIES, MOVE_BLOCK_POSITIONS } from "@logseq-ai/core";
+import {
+  TASK_STATUSES,
+  TASK_PRIORITIES,
+  MOVE_BLOCK_POSITIONS,
+  USER_PROPERTY_TYPES,
+} from "@logseq-ai/core";
 import { tools } from "../tools/index.js";
 import { pageTools } from "../tools/page-tools.js";
 import { taskTools } from "../tools/task-tools.js";
 import { journalTools } from "../tools/journal-tools.js";
 import { templateTools } from "../tools/template-tools.js";
+import { schemaTools } from "../tools/schema-tools.js";
 import { handleToolCall } from "../handlers/index.js";
 import { makeStubOps } from "./stub-ops.js";
 
@@ -32,7 +38,11 @@ const schemaOf = (name: string): InputSchema => {
 describe("Tool registry", () => {
   it("aggregates every domain's tools", () => {
     expect(tools).toHaveLength(
-      pageTools.length + taskTools.length + journalTools.length + templateTools.length
+      pageTools.length +
+        taskTools.length +
+        journalTools.length +
+        templateTools.length +
+        schemaTools.length
     );
   });
 
@@ -95,6 +105,49 @@ describe("Tool routing", () => {
     const result = await handleToolCall(makeStubOps(), "no_such_tool", {});
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toBe("Unknown tool: no_such_tool");
+  });
+});
+
+describe("Property creation in descriptions", () => {
+  // Unknown property titles create a property, so a typo leaves a stray one
+  // behind. Clients need to know that, and where the new property lands.
+  it.each(["create_page", "create_block", "update_block"])(
+    "says %s creates unknown properties in the user namespace",
+    (name) => {
+      const description = schemaOf(name).properties?.properties?.description;
+      expect(description).toMatch(/unknown title creates a new text property/i);
+      expect(description).toContain("user namespace");
+    }
+  );
+
+  it.each(["create_page", "create_block", "update_block", "update_page_properties"])(
+    "lets %s take typed values and explains how they are read",
+    (name) => {
+      const schema = schemaOf(name).properties?.properties as {
+        description?: string;
+        additionalProperties?: { anyOf?: Array<{ type?: string; items?: { type?: string } }> };
+      };
+      expect(schema.additionalProperties?.anyOf).toEqual([
+        { type: "string" },
+        { type: "number" },
+        { type: "boolean" },
+        { type: "array", items: { type: "string" } },
+      ]);
+      expect(schema.description).toMatch(/page titles, '\[\[Title\]\]' or uuids of EXISTING/);
+      expect(schema.description).toContain("never created");
+      expect(schema.description).toContain("allowed tags");
+      expect(schema.description).toContain("YYYY-MM-DD");
+      expect(schema.description).toMatch(/datetime takes epoch milliseconds \(not an ISO date\)/);
+      expect(schema.description).toMatch(/never split on commas/);
+      // Built-ins with their own schema types are added to, not replaced.
+      expect(schema.description).toMatch(/except built-ins such as Alias and Tags/);
+    }
+  );
+
+  it("says update_page_properties creates user properties and prefers them", () => {
+    const description = tools.find((t) => t.name === "update_page_properties")?.description;
+    expect(description).toContain("user namespace");
+    expect(description).toMatch(/user one is used/);
   });
 });
 
@@ -255,5 +308,68 @@ describe("move_block schema", () => {
 
   it("requires only the block, since the destination is one of two keys", () => {
     expect(schemaOf("move_block").required).toEqual(["uuid"]);
+  });
+});
+
+describe("Schema tools", () => {
+  it("offers the tag and property tools", () => {
+    expect(schemaTools.map((t) => t.name)).toEqual([
+      "list_tags",
+      "list_properties",
+      "create_tag",
+      "update_tag",
+      "create_property",
+      "update_property",
+      "delete_property",
+      "add_tags",
+      "remove_tags",
+    ]);
+  });
+
+  it.each(["add_tags", "remove_tags"])(
+    "requires a target and tags for %s and says tags are never created",
+    (name) => {
+      const schema = schemaOf(name);
+      expect(schema.required).toEqual(["target", "tags"]);
+      expect(schema.properties?.tags?.type).toBe("array");
+      expect(schema.properties?.tags?.description).toMatch(/never created \(use create_tag\)/);
+      expect(schema.properties?.target?.description).toMatch(/by uuid/);
+    }
+  );
+
+  it("warns in remove_tags that an inline tag can come back", () => {
+    const description = tools.find((t) => t.name === "remove_tags")?.description;
+    expect(description).toMatch(/may add the tag back/);
+  });
+
+  it.each(["create_property", "update_property"])(
+    "exposes core's property types, plus text, in %s",
+    (name) => {
+      expect(schemaOf(name).properties?.type?.enum).toEqual([...USER_PROPERTY_TYPES, "text"]);
+    }
+  );
+
+  it("requires a type to create a property", () => {
+    expect(schemaOf("create_property").required).toEqual(["title", "type"]);
+  });
+
+  it("says create_tag does not create parents or properties", () => {
+    expect(tools.find((t) => t.name === "create_tag")?.description).toMatch(/must already exist/);
+  });
+
+  it("explains delete_property's force option and the reserved title", () => {
+    const schema = schemaOf("delete_property");
+    expect(schema.required).toEqual(["title"]);
+    expect(schema.properties?.force?.type).toBe("boolean");
+    const description = tools.find((t) => t.name === "delete_property")?.description;
+    expect(description).toMatch(/unless force is true/);
+    expect(description).toMatch(/title stays reserved/);
+    expect(description).toMatch(/detached from every tag/);
+  });
+
+  it("warns that a type change replaces the property and needs it to be unused", () => {
+    const description = tools.find((t) => t.name === "update_property")?.description;
+    expect(description).toMatch(/replaces the property/);
+    expect(description).toMatch(/refused while any node holds a value/);
   });
 });

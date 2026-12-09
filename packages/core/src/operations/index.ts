@@ -8,6 +8,8 @@
  * - Link discovery (findRelatedPages, getBlockBacklinks)
  * - Templates (listTemplates, createPageFromTemplate, ...)
  * - Moving blocks (moveBlock)
+ * - Schema (listTags, createTag, listProperties, createProperty, deleteProperty, ...)
+ * - Tagging pages and blocks (addTags, removeTags)
  *
  * @module
  */
@@ -38,6 +40,18 @@ import type {
   CreateBlocksFromTemplateResult,
   MoveBlockOptions,
   MoveBlockResult,
+  TagInfo,
+  PropertyInfo,
+  ListSchemaOptions,
+  CreateTagOptions,
+  UpdateTagOptions,
+  CreateSchemaPropertyOptions,
+  UpdateSchemaPropertyOptions,
+  UpdateSchemaPropertyResult,
+  DeleteSchemaPropertyOptions,
+  DeleteSchemaPropertyResult,
+  NodeTagsOptions,
+  NodeTagsResult,
 } from "../types.js";
 
 import { LogseqOperations as BaseOperations } from "./base.js";
@@ -75,6 +89,18 @@ import {
 import { moveBlock as _moveBlock } from "./move.js";
 
 export { MOVE_BLOCK_POSITIONS } from "./move.js";
+
+import {
+  listTags as _listTags,
+  listProperties as _listProperties,
+  createTag as _createTag,
+  updateTag as _updateTag,
+  createProperty as _createProperty,
+  updateProperty as _updateProperty,
+  deleteProperty as _deleteProperty,
+} from "./schema.js";
+
+import { addTags as _addTags, removeTags as _removeTags } from "./node-tags.js";
 
 export {
   formatJournalTitle,
@@ -292,5 +318,86 @@ export class LogseqOperations extends BaseOperations {
     options: CreateBlocksFromTemplateOptions
   ): Promise<CreateBlocksFromTemplateResult> {
     return _createBlocksFromTemplate(this, options);
+  }
+
+  // ===========================================================================
+  // Schema: tags and properties
+  // ===========================================================================
+
+  /**
+   * Lists tags with their parents, attached properties, description and
+   * tagged-node count. Built-in and plugin-namespace tags only on request.
+   */
+  async listTags(options?: ListSchemaOptions): Promise<TagInfo[]> {
+    return _listTags(this, options);
+  }
+
+  /**
+   * Lists properties with their type, cardinality, allowed tags, description
+   * and usage count. Built-in and plugin-namespace ones only on request.
+   */
+  async listProperties(options?: ListSchemaOptions): Promise<PropertyInfo[]> {
+    return _listProperties(this, options);
+  }
+
+  /**
+   * Creates a user tag with optional parents, attached properties and
+   * description.
+   */
+  async createTag(options: CreateTagOptions): Promise<TagInfo> {
+    return _createTag(this, options);
+  }
+
+  /**
+   * Adds or removes a tag's parents and attached properties, or changes its
+   * description.
+   */
+  async updateTag(options: UpdateTagOptions): Promise<TagInfo> {
+    return _updateTag(this, options);
+  }
+
+  /**
+   * Creates a user property with its type, cardinality, allowed tags and
+   * description.
+   */
+  async createProperty(options: CreateSchemaPropertyOptions): Promise<PropertyInfo> {
+    return _createProperty(this, options);
+  }
+
+  /**
+   * Changes a property's description or allowed tags, or - while it has no
+   * values - its type or cardinality.
+   */
+  async updateProperty(options: UpdateSchemaPropertyOptions): Promise<UpdateSchemaPropertyResult> {
+    return _updateProperty(this, options);
+  }
+
+  /**
+   * Deletes a user or plugin-namespace property after detaching it from its
+   * tags. Refused while nodes hold values for it, unless `force` removes them
+   * first.
+   */
+  async deleteProperty(options: DeleteSchemaPropertyOptions): Promise<DeleteSchemaPropertyResult> {
+    return _deleteProperty(this, options);
+  }
+
+  // ===========================================================================
+  // Tagging pages and blocks
+  // ===========================================================================
+
+  /**
+   * Adds existing tags to a page (by title or uuid) or block (by uuid).
+   * Unknown tags are refused, never created; the node's tags are read back.
+   */
+  async addTags(options: NodeTagsOptions): Promise<NodeTagsResult> {
+    return _addTags(this, options);
+  }
+
+  /**
+   * Removes tags from a page (by title or uuid) or block (by uuid). Tags the
+   * node does not have are skipped; the node's tags are read back.
+   */
+  async removeTags(options: NodeTagsOptions): Promise<NodeTagsResult> {
+    return _removeTags(this, options);
   }
 }

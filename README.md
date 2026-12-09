@@ -310,19 +310,19 @@ the `minRequestIntervalMs` option.
 | `get_pages` | Get multiple pages in a batch (more efficient); properties keyed by title |
 | `get_page_with_context` | Get page with its properties, backlinks and forward links |
 | `list_pages` | List all pages in the graph |
-| `create_page` | Create a new page (optionally with blocks) |
+| `create_page` | Create a new page (optionally with tags, typed properties and blocks) |
 | `delete_page` | Delete a page (moves it to the recycle bin) |
 | `rename_page` | Rename a page, tag or property (by title or uuid); references and values follow automatically |
 | `list_deleted_pages` | List pages in the recycle bin |
 | `restore_page` | Restore a page from the recycle bin |
 | `purge_page` | Permanently erase a page already in the recycle bin, freeing its title (needs `confirm: true`; cannot be undone; refuses and names any pages nested under it unless `includeNestedPages: true`) |
-| `create_block` | Create a single block |
+| `create_block` | Create a single block (optionally with tags and typed properties) |
 | `create_blocks` | Create multiple blocks with hierarchy, on a page or under a block |
-| `update_block` | Update a block's content |
+| `update_block` | Update a block's content and/or typed properties |
 | `delete_block` | Delete a block |
 | `move_block` | Move a block and its children before/after another block, under it (first or last child), or to the end of a page |
 | `query_logseq` | Run Datalog queries |
-| `update_page_properties` | Update properties on an existing page |
+| `update_page_properties` | Set properties on an existing page - node values by page title or uuid, dates as `YYYY-MM-DD`, lists for many-valued properties - and read them back; unknown titles become new user properties |
 
 **Graph Discovery**
 | Tool | Description |
@@ -356,6 +356,41 @@ the `minRequestIntervalMs` option.
 | `set_task_priority` | Set task priority (Low/Medium/High/Urgent) |
 | `set_task_deadline` | Set task deadline |
 | `set_task_scheduled` | Set task scheduled date |
+
+**Tags & Properties (schema)**
+| Tool | Description |
+|------|-------------|
+| `list_tags` | List tags with uuid/ident, parents, attached properties, description and tagged-node count (user tags unless `includeBuiltIn`/`includePlugin`) |
+| `list_properties` | List properties with ident namespace, type, cardinality, allowed tags, description and usage count (user properties unless `includeBuiltIn`/`includePlugin`) |
+| `create_tag` | Create a user tag (`:user.class/...`) with parents, attached properties and a description; parents and properties must already exist |
+| `update_tag` | Add or remove a tag's parents and attached properties, or change its description |
+| `create_property` | Create a user property with type, cardinality, allowed tags (node properties) and a description |
+| `update_property` | Change a property's description or allowed tags (`set`, or `add`/`remove`); change its type or cardinality only while no node holds a value |
+| `delete_property` | Delete a user or plugin-namespace property, detaching it from its tags first; refused for built-ins, and while any node holds a value unless `force` removes the values first |
+| `add_tags` | Add existing tags to a page (by title or uuid) or block (by uuid); unknown tags are refused, never created |
+| `remove_tags` | Remove tags from a page or block; tags it doesn't have are skipped, and an inline `#Tag` left in a block's text is reported |
+
+Tags and properties are resolved by title (case-insensitive), ident or uuid;
+an ambiguous title is refused, and when a user and a plugin-namespace entity
+share a title the user one is used. Nothing is created implicitly, built-in
+tags and properties are read-only, and every write is read back. Logseq's API
+cannot change an existing user property's type or cardinality, so
+`update_property` does it by replacing the property - same title,
+description, allowed tags and tag attachments, but a new ident and uuid - and
+refuses while any node (recycled ones included) holds a value for it.
+`delete_property` reports whether Logseq moved the property to the recycle
+bin or erased it; while it sits in the bin, its title stays reserved. Built-in
+tags such as Task are not rewritten to detach it: Logseq's delete drops their
+entry, and the result says if one was left behind.
+
+`add_tags` and `remove_tags` take a page title (an ambiguous one is refused)
+or a page or block uuid, and tags by title, `#Tag`, ident or uuid. All tags
+are resolved before anything is written, so one unknown tag fails the whole
+call. The built-in tags that decide what a node is (Page, Journal, Tag,
+Property, ...) are never added or removed; other built-ins such as Task are
+fine. Removing a tag does not edit a block's text: if the text still holds
+the tag inline, Logseq may restore it the next time the block is saved, and
+the result says so.
 
 #### Example: Creating Structured Content
 
@@ -547,6 +582,41 @@ names them, and erases them only with `includeNestedPages: true`, listing each
 one in its reply. Logseq will not delete such a nested page on its own, so
 asking `purge_page` for one names the recycled page above it to purge or restore
 instead.
+
+#### Properties
+
+A property title that does not exist yet (in `update_page_properties`, or the
+`properties` of `create_page`, `create_block` and `update_block`) is created as
+a text property in the user namespace (`:user.property/...`), the same as one
+added in the Logseq UI - never under the API's plugin namespace. Titles match
+case-insensitively; when a user property and a plugin-namespace one share a
+title, the user property is written, and a title shared by two user
+properties is refused rather than guessed (pass the `:db/ident` instead).
+
+Values are read by the property's type:
+
+| Type | Accepts | Stored as |
+|------|---------|-----------|
+| node | page titles, `[[Title]]`, page or block uuids (`((uuid))` too) | links to those existing pages or blocks; none are created |
+| date | `YYYY-MM-DD` | a link to that day's journal page, created if missing |
+| checkbox | `true`/`false`, or the strings `"true"`/`"false"` | a boolean |
+| number | a number, or a number written as text | a number |
+| datetime | epoch milliseconds, as a number or as text (not an ISO date) | a number |
+| text, url | a string (a number or boolean is stored as its text) | text |
+
+A list gives the values of a many-valued property, and the property ends up
+holding exactly those; a single-valued property refuses more than one. The
+exception is built-ins with their own schema types, such as Alias and Tags:
+their values are passed on as given and added to the ones already there. A
+string is never split, so titles with commas are safe. An empty string clears
+a property. When a node property has allowed tags, each page must carry one
+of them or a tag that extends one; a title shared by several pages is narrowed
+by those tags, then by preferring a content page over a tag or property, and
+is otherwise refused (pass the uuid). Every value is checked before anything is
+written - on `create_page` and `create_block` before the page or block exists -
+and one error names every value that could not be used. `update_page_properties`
+then reads each property back by ident, comparing node and date values by the
+page they were resolved to.
 
 ### logseq-lain
 
