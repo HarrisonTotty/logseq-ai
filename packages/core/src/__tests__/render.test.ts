@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { Block, QueryResult } from "../types.js";
 import {
   BLOCK_PROPERTY_MARKER,
+  describeChoices,
   describeProperties,
   flattenBlocks,
   formatRenderedPage,
@@ -65,6 +66,21 @@ describe("isDisplayedProperty", () => {
     ]) {
       expect(isDisplayedProperty(ident), ident).toBe(false);
     }
+  });
+
+  // The API keeps these keys whole and strips them only from maps that have
+  // both a uuid and a title, so they can reach a read.
+  it("hides sub-namespaces of Logseq's own namespaces", () => {
+    for (const ident of [
+      ":block.temp/has-children?",
+      ":block.temp/property-keys",
+      ":db.fn/retractEntity",
+      ":file.meta/x",
+    ]) {
+      expect(isDisplayedProperty(ident), ident).toBe(false);
+    }
+    // A namespace that merely starts with the same letters is somebody's data.
+    expect(isDisplayedProperty(":blocker/x")).toBe(true);
   });
 });
 
@@ -296,8 +312,9 @@ describe("describeProperties", () => {
       title: "x",
       properties: { ":user.property/count-c1": 7, ":user.property/when-w1": Date.UTC(2026, 0, 2) },
     };
-    // The schema lookup knows neither property; the entity lookup succeeds.
-    const { run, queries } = fakeQueries([], []);
+    // The schema lookup knows neither property. Datascript's pull always
+    // fills in :db/id, so the id nothing has comes back as a bare {id}.
+    const { run, queries } = fakeQueries([], [[{ id: 7 }]]);
 
     const described = await describeProperties(run, [holder], new Map());
 
@@ -317,6 +334,53 @@ describe("describeProperties", () => {
 
     expect(queries[0]).toContain(":user.property/ok-1");
     expect(queries[0]).not.toContain("bad]");
+  });
+});
+
+describe("describeChoices", () => {
+  it("lists a property page's choices in page order, ignoring other values", () => {
+    const CLOSED = ":block/closed-value-property";
+    const values = new Map<number, Block>([
+      [
+        2,
+        {
+          id: 2,
+          uuid: "c2",
+          title: "Todo",
+          properties: { [FROM]: { id: 1 }, [CLOSED]: { id: 1 } },
+        },
+      ],
+      [
+        3,
+        {
+          id: 3,
+          uuid: "c3",
+          title: "Backlog",
+          properties: { [FROM]: { id: 1 }, [CLOSED]: { id: 1 } },
+        },
+      ],
+      // A number property's choice keeps its number in :logseq.property/value.
+      [
+        4,
+        {
+          id: 4,
+          uuid: "c4",
+          title: "",
+          properties: { [FROM]: { id: 1 }, [CLOSED]: { id: 1 }, ":logseq.property/value": 3 },
+        },
+      ],
+      [5, { id: 5, uuid: "v5", title: "a plain value", properties: { [FROM]: { id: 9 } } }],
+    ]);
+
+    expect(describeChoices(values)).toEqual({
+      title: "Choices",
+      ident: ":block/_closed-value-property",
+      values: ["Todo", "Backlog", "3"],
+    });
+  });
+
+  it("returns nothing when there are no choices", () => {
+    expect(describeChoices(new Map())).toBeUndefined();
   });
 });
 

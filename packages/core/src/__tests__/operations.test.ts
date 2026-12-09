@@ -697,7 +697,7 @@ describe("LogseqOperations", () => {
     });
 
     // A property's closed-value choices are value entities on its own page.
-    it("does not list a property's choices as its page's blocks", async () => {
+    it("lists a property's choices as a property of its page, not as blocks", async () => {
       const { fetchImpl } = stubFetch({
         "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u", title: "Stage" }, [
           { id: 2, uuid: "c1", title: "Draft", [FROM]: { id: 1 }, closedValueProperty: { id: 1 } },
@@ -706,7 +706,9 @@ describe("LogseqOperations", () => {
       });
       global.fetch = fetchImpl as typeof fetch;
 
-      expect(await ops.getPageContent("Stage")).toBe("");
+      expect(await ops.getPageContent("Stage")).toBe(
+        ["Properties:", "  Choices: Draft, Final", "", "Blocks:", "(none)"].join("\n")
+      );
     });
 
     it("still renders the page when the lookups fail", async () => {

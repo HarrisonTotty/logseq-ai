@@ -13,10 +13,11 @@
  * properties as if they were its children.
  *
  * This module splits value blocks out of a block tree and renders the tags and
- * properties of pages and blocks as labeled `Title: value` lines instead.
- * Logseq's own bookkeeping (creator, timestamps, order, embeddings, view
- * settings) is left out; user and plugin properties, and the built-ins a user
- * edits (tags, alias, task status and dates, description, ...), are kept.
+ * properties of pages and blocks as labeled `Title: value` lines instead; a
+ * property page's choices become its `Choices` line. Logseq's own bookkeeping
+ * (creator, timestamps, order, embeddings, view settings) is left out; user
+ * and plugin properties, and the built-ins a user edits (tags, alias, task
+ * status and dates, description, ...), are kept.
  *
  * Naming the values costs at most two queries per render, each skipped when
  * there is nothing to look up: one for the titles and types of the
@@ -34,6 +35,18 @@ export const CREATED_FROM_PROPERTY = ":logseq.property/created-from-property";
 
 /** Where a `number` value block keeps its number. */
 const PROPERTY_VALUE = ":logseq.property/value";
+
+/** Attribute that marks a value block as one of a property's choices. */
+export const CLOSED_VALUE_PROPERTY = ":block/closed-value-property";
+
+/**
+ * Ident under which a property page's choices are rendered.
+ *
+ * @remarks
+ * Choices are not a property; this is the reverse of the attribute each choice
+ * carries, which is how a query would list them.
+ */
+export const CHOICES_IDENT = ":block/_closed-value-property";
 
 /** Ident under which a node's tags are listed. */
 const TAGS_IDENT = ":block/tags";
@@ -208,6 +221,9 @@ export function flattenBlocks(blocks: readonly Block[]): Block[] {
   return blocks.flatMap((block) => [block, ...flattenBlocks(block.children ?? [])]);
 }
 
+/** Attribute namespaces, sub-namespaces included, that belong to Logseq. */
+const INTERNAL_NAMESPACES = ["logseq", "block", "db", "file"];
+
 /**
  * Reports whether a property is shown to readers.
  *
@@ -216,19 +232,16 @@ export function flattenBlocks(blocks: readonly Block[]): Block[] {
  * @remarks
  * User (`user.*`) and plugin (`plugin.*`) properties are always shown, as is
  * anything in a namespace this code does not know - it is somebody's data.
+ * Logseq's own namespaces and their sub-namespaces are hidden: the API strips
+ * `:block.temp/*` keys (`has-children?`, `property-keys`) only from maps that
+ * have both a uuid and a title, so they can reach a read.
  */
 export function isDisplayedProperty(ident: string): boolean {
   if (DISPLAYED_BUILT_IN_PROPERTIES.has(ident)) return true;
   const slash = ident.indexOf("/");
   if (!ident.startsWith(":") || slash < 0) return false;
   const namespace = ident.slice(1, slash);
-  return !(
-    namespace === "logseq" ||
-    namespace.startsWith("logseq.") ||
-    namespace === "block" ||
-    namespace === "db" ||
-    namespace === "file"
-  );
+  return !INTERNAL_NAMESPACES.some((ns) => namespace === ns || namespace.startsWith(`${ns}.`));
 }
 
 /**
@@ -348,6 +361,32 @@ export function propertiesByTitle(properties: readonly RenderedProperty[]): Reco
     byTitle[key] = property.values.join(", ");
   }
   return byTitle;
+}
+
+/**
+ * Renders a property page's closed-value choices as a `Choices` line.
+ *
+ * @param values - Value blocks from {@link splitPropertyValueBlocks}
+ * @returns The choices in the page's order, or undefined when there are none
+ *
+ * @remarks
+ * A property's choices (Status's Backlog/Todo/..., or a user property's) are
+ * value blocks on the property's own page, so they leave the outline with the
+ * other values. Without this line a property page would lose them.
+ */
+export function describeChoices(values: ReadonlyMap<number, Block>): RenderedProperty | undefined {
+  const choices: string[] = [];
+  for (const block of values.values()) {
+    const marker = block.properties?.[CLOSED_VALUE_PROPERTY];
+    if (marker === undefined || marker === null) continue;
+    const text = block.title.trim()
+      ? block.title
+      : formatScalar(block.properties?.[PROPERTY_VALUE], "");
+    if (text && !choices.includes(text)) choices.push(text);
+  }
+  return choices.length > 0
+    ? { title: "Choices", ident: CHOICES_IDENT, values: choices }
+    : undefined;
 }
 
 // =============================================================================
@@ -606,18 +645,39 @@ async function loadValueEntities(
     const record = raw as Record<string, unknown>;
     const id = record["id"];
     if (typeof id !== "number") continue;
-    const deletedAt = record[":logseq.property/deleted-at"];
-    entities.set(id, {
+    const entity: ValueEntity = {
       uuid: optionalString(record["uuid"]),
       title: optionalString(record["title"]),
       ident: optionalString(record["ident"]),
       name: optionalString(record["name"]),
       value: record[PROPERTY_VALUE],
-      recycled: deletedAt !== undefined && deletedAt !== null,
-      hiddenTag: record[":logseq.property.class/hide-from-node"] === true,
-    });
+    };
+    if (!isKnownEntity(entity)) continue;
+    const deletedAt = record[":logseq.property/deleted-at"];
+    entity.recycled = deletedAt !== undefined && deletedAt !== null;
+    entity.hiddenTag = record[":logseq.property.class/hide-from-node"] === true;
+    entities.set(id, entity);
   }
   return entities;
+}
+
+/**
+ * Whether a pulled entity exists.
+ *
+ * @remarks
+ * Datascript's pull always fills in `:db/id`, so pulling an id that no entity
+ * has yields `{"id": 7}` rather than nothing. Every entity a value can point
+ * at has at least a uuid; a pull with none of the attributes asked for is an
+ * id with no datoms, which lets a number of unknown meaning show as a number.
+ */
+function isKnownEntity(entity: ValueEntity): boolean {
+  return (
+    entity.uuid !== undefined ||
+    entity.title !== undefined ||
+    entity.ident !== undefined ||
+    entity.name !== undefined ||
+    (entity.value !== undefined && entity.value !== null)
+  );
 }
 
 /** A string field, or undefined when absent. */

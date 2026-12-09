@@ -210,6 +210,12 @@ export function normalizePage(raw: Record<string, unknown>): Page {
   return page;
 }
 
+/** Block-namespaced attributes {@link extractProperties} keeps: API key, ident. */
+const BLOCK_ATTRIBUTES_KEPT: ReadonlyArray<readonly [string, string]> = [
+  ["alias", ":block/alias"],
+  ["closedValueProperty", ":block/closed-value-property"],
+];
+
 /**
  * Collects a raw entity's property values, keyed by `:db/ident`.
  *
@@ -218,8 +224,11 @@ export function normalizePage(raw: Record<string, unknown>): Page {
  * their namespace (`title`, `uuid`, `tags`) and every other attribute under its
  * full ident, leading colon included (`":user.property/team-x"`,
  * `":logseq.property/status"`), so the colon is what marks a property.
- * `:block/alias` is the one block-namespaced attribute users treat as a
- * property; it arrives as `alias` and is filed under its ident.
+ * Two block-namespaced attributes matter to reads and are filed under their
+ * idents: `:block/alias` (arrives as `alias`), the one users treat as a
+ * property, and `:block/closed-value-property` (arrives as
+ * `closedValueProperty`), which marks a value block as one of a property's
+ * choices.
  *
  * Values are kept as sent. Their shape depends on the endpoint: entity refs
  * come back as `{id}` maps from `getPageBlocksTree`, as bare ids from
@@ -234,8 +243,9 @@ function extractProperties(raw: Record<string, unknown>): Record<string, unknown
       properties[key] = value;
     }
   }
-  if (raw["alias"] !== undefined && raw["alias"] !== null) {
-    properties[":block/alias"] = raw["alias"];
+  for (const [key, ident] of BLOCK_ATTRIBUTES_KEPT) {
+    const value = raw[key];
+    if (value !== undefined && value !== null) properties[ident] = value;
   }
   return Object.keys(properties).length > 0 ? properties : undefined;
 }

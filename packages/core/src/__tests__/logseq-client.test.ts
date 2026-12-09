@@ -190,6 +190,34 @@ describe("LogseqClient", () => {
       });
     });
 
+    // A closed-value choice says so with :block/closed-value-property, which
+    // loses its namespace on the way out like every :block/* attribute.
+    it("files a choice's closed-value-property marker under its ident", async () => {
+      const responses = new Map<string, unknown>([
+        ["logseq.Editor.getPage", { id: 1, uuid: "u", name: "stage", title: "Stage" }],
+        [
+          "logseq.Editor.getPageBlocksTree",
+          [
+            {
+              id: 2,
+              uuid: "c1",
+              title: "Draft",
+              closedValueProperty: { id: 1 },
+              ":logseq.property/created-from-property": { id: 1 },
+            },
+          ],
+        ],
+      ]);
+      global.fetch = createMockFetch(responses) as typeof fetch;
+
+      const result = await client.getPageData("Stage");
+
+      expect(result.data?.blocks[0]?.properties).toEqual({
+        ":block/closed-value-property": { id: 1 },
+        ":logseq.property/created-from-property": { id: 1 },
+      });
+    });
+
     it("leaves properties unset on an entity without any", async () => {
       const responses = new Map<string, unknown>([
         ["logseq.Editor.getPage", { id: 1, uuid: "u", name: "plain", title: "Plain" }],

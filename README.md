@@ -324,9 +324,9 @@ the fix is to repair the page rather than write it again.
 **Journal Operations**
 | Tool | Description |
 |------|-------------|
-| `get_today` | Get today's journal page |
+| `get_today` | Get today's journal page; properties keyed by title |
 | `append_to_today` | Add content to today's journal |
-| `get_recent_journals` | Get recent journal entries |
+| `get_recent_journals` | Get recent journal entries; with `includeContent`, properties keyed by title |
 
 **Task Management**
 | Tool | Description |
@@ -456,13 +456,18 @@ Blocks:
 Page properties come first under `Properties:` (a page with none renders as
 the outline alone, as before). A block's own properties follow its line,
 prefixed with `·` and never bulleted, so they cannot be mistaken for child
-blocks. Links to pages and other nodes render as `[[Title]]`, dates as
-`YYYY-MM-DD`. User and plugin properties are always shown, along with the
+blocks. Links to pages and other nodes render as `[[Title]]`, and `date`
+properties as links to their journal page (`[[Dec 9th, 2026]]`); deadlines and
+scheduled dates show as `YYYY-MM-DD`, or UTC `YYYY-MM-DDTHH:MMZ` when a time is
+set. A property's page lists its choices (Status's Backlog, Todo, ...) as
+`Choices:`. User and plugin properties are always shown, along with the
 built-ins people edit (tags, alias, status, priority, deadline, scheduled,
 assignee, description, a query block's query, and a tag's parents and
 properties); Logseq's bookkeeping - who created a node and when, ordering,
-embeddings, view settings - is left out. `get_page`, `get_block`, `get_pages`,
-`get_page_with_context` and the journal reads all render this way. Change
+embeddings, view settings - is left out. `get_page` and `get_block` return the
+text above. `get_pages`, `get_page_with_context`, `get_today` and
+`get_recent_journals` (with `includeContent`) return the outline as `content`
+and the page's tags and properties separately, keyed by title. Change
 properties with `update_page_properties` or `update_block`'s `properties`, not
 by editing text.
 

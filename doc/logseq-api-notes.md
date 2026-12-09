@@ -457,7 +457,7 @@ node that has the property. Each value is an entity of its own, built by
 
 A property's closed-value choices (Status's Todo/Doing/..., or a user
 property's choices) are built the same way, with `:block/closed-value-property`
-as well, on the property's own page.
+as well (it arrives as `closedValueProperty`), on the property's own page.
 
 Different read paths treat these differently:
 
@@ -497,11 +497,25 @@ kind tags such as `Page`/`Journal` and tags with
 `:logseq.property.class/hide-from-node`), alias, status, priority, deadline,
 scheduled, assignee, description, a query block's query, page tags, a tag's
 `extends` and `properties`; the rest of `logseq.*` is bookkeeping and hidden.
+A property page's choices are listed as its `Choices` line, in page order.
 Naming the values costs up to two queries per read: titles and types of the
 user properties involved (`[?p :db/ident ?i] [(contains? #{...} ?i)]`), and
 the entities the values point at, bound by id with
-`[(ground [123 456]) [?e ...]]` and pulled. Everything in this section comes
-from the 2.0.4 bundle source; it has not yet been checked against a live graph.
+`[(ground [123 456]) [?e ...]]` and pulled.
+
+Two details of the serialization matter here:
+
+- Datascript's pull always fills in `:db/id`, so pulling an id with no datoms
+  gives `{"id": 7}`, not a missing row. A pulled map with nothing but `id` is
+  treated as "no such entity".
+- `:block.temp/*` attributes (`has-children?`, `property-keys`) keep their
+  full ident in the JSON (only `block`, `db` and `file` lose their namespace),
+  and the API's `remove-hidden-properties` strips them only from maps with both
+  a uuid and a title. Every Logseq namespace and sub-namespace (`logseq.*`,
+  `block.*`, `db.*`, `file.*`) is hidden from reads for that reason.
+
+Everything in this section comes from the 2.0.4 bundle source; it has not yet
+been checked against a live graph.
 
 ## Batch writes: `upsertNodes`
 

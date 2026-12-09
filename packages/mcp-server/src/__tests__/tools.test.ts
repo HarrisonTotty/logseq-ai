@@ -159,6 +159,15 @@ describe("Read tool descriptions", () => {
     }
   );
 
+  // Journals return JSON; their page properties sit beside the outline.
+  it.each(["get_today", "get_recent_journals"])(
+    "tells %s callers that page properties come keyed by title",
+    (name) => {
+      const tool = tools.find((t) => t.name === name);
+      expect(JSON.stringify(tool)).toMatch(/'properties',? keyed by (property )?title/);
+    }
+  );
+
   it("tells get_page callers where page properties go and how to change them", () => {
     const description = tools.find((t) => t.name === "get_page")?.description ?? "";
     expect(description).toContain("'Properties:'");

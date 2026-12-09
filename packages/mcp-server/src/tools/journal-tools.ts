@@ -9,7 +9,10 @@ import { CONTENT_RULES } from "./content-rules.js";
 export const journalTools: Tool[] = [
   {
     name: "get_today",
-    description: "Get or create today's journal page",
+    description:
+      "Get or create today's journal page. Returns the page, its block outline as 'content' " +
+      "(a block's own properties on '·' lines under it, not child blocks) and its tags and " +
+      "page properties as 'properties', keyed by property title.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -45,7 +48,9 @@ export const journalTools: Tool[] = [
         },
         includeContent: {
           type: "boolean",
-          description: "Include page content in response (default: false)",
+          description:
+            "Include each journal's block outline as 'content' and its tags and page " +
+            "properties as 'properties', keyed by property title (default: false)",
         },
       },
     },

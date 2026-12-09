@@ -99,6 +99,45 @@ function pageData(page: Record<string, unknown>, blocks: Array<Record<string, un
   return { entity: page, blocks };
 }
 
+/**
+ * A journal with a page-level text property, as the API returns it: getPage
+ * holds the value as a bare value-block id beside Logseq's bookkeeping, and
+ * the block tree holds the value block among the content.
+ */
+const MOOD = ":user.property/mood-x1";
+const journalWithMood = pageData(
+  {
+    id: 1,
+    uuid: "journal-uuid",
+    title: "Jul 27th, 2026",
+    tags: [5],
+    ":logseq.property/created-by-ref": 77,
+    [MOOD]: 501,
+  },
+  [
+    {
+      id: 501,
+      uuid: "v501",
+      title: "Happy",
+      ":logseq.property/created-from-property": { id: 900 },
+    },
+    { id: 2, uuid: "b", title: "Morning" },
+  ]
+);
+
+/** Answers the journal lookup, then the property schema and entity lookups. */
+function journalQueries(journalRows: unknown[][]) {
+  return (args: unknown[]) => {
+    const query = String(args[0]);
+    if (query.includes(":block/journal-day")) return journalRows;
+    if (query.includes(":logseq.property/type")) return [[MOOD, "Mood", "default"]];
+    if (query.includes("ground")) {
+      return [[{ id: 5, uuid: "t5", ident: ":logseq.class/Journal", title: "Journal" }]];
+    }
+    return [];
+  };
+}
+
 describe("LogseqOperations - journals and discovery", () => {
   let ops: LogseqOperations;
   let originalFetch: typeof global.fetch;
@@ -153,6 +192,24 @@ describe("LogseqOperations - journals and discovery", () => {
 
       expect(calls.some((c) => c.method === "logseq.Editor.createJournalPage")).toBe(true);
       expect(today.page.uuid).toBe("journal-uuid");
+    });
+
+    it("shows page properties by title and keeps their values out of the outline", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": journalQueries([["Jul 27th, 2026", "journal-uuid"]]),
+        "logseq.Editor.getPageData": journalWithMood,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const today = await ops.getToday();
+
+      expect(today.content).toBe("- Morning");
+      // The kind tag (Journal) and Logseq's bookkeeping are left out.
+      expect(today.properties).toEqual({ Mood: "Happy" });
+      // Raw ident-keyed attributes (bare value-block ids, created-by) stay out
+      // of the page object the tools serialize.
+      expect(today.page.properties).toBeUndefined();
+      expect(JSON.stringify(today)).not.toContain("created-by-ref");
     });
 
     it("looks journals up by journal-day, not by title", async () => {
@@ -216,6 +273,21 @@ describe("LogseqOperations - journals and discovery", () => {
 
       expect(journals[0]?.content).toBe("- Daily note");
       expect(calls.some((c) => c.method === "logseq.Editor.getPageBlocksTree")).toBe(true);
+    });
+
+    it("shows each journal's page properties by title when fetching content", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": journalQueries([[20260727, "Jul 27th, 2026", "journal-uuid"]]),
+        "logseq.Editor.getPageData": journalWithMood,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const [journal] = await ops.getRecentJournals({ includeContent: true });
+
+      expect(journal?.content).toBe("- Morning");
+      expect(journal?.properties).toEqual({ Mood: "Happy" });
+      expect(journal?.page.properties).toBeUndefined();
+      expect(journal?.page.journalDay).toBe(20260727);
     });
 
     it("bounds the query by the requested window", async () => {

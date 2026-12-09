@@ -208,12 +208,17 @@ export interface PageData {
  *
  * @remarks
  * Values are display strings: links to pages and other nodes as
- * `[[Title]]`, text as written, dates as `YYYY-MM-DD`.
+ * `[[Title]]` (`date` properties link to their journal page, e.g.
+ * `[[Dec 9th, 2026]]`), text as written, deadlines, scheduled dates and other
+ * datetimes as `YYYY-MM-DD`, or UTC `YYYY-MM-DDTHH:MMZ` when a time is set.
  */
 export interface RenderedProperty {
   /** Property title as Logseq shows it, e.g. `"Member of"` or `"Tags"` */
   title: string;
-  /** The property's `:db/ident`, e.g. `":user.property/memberOf-Xk3ab9cd"` */
+  /**
+   * The property's `:db/ident`, e.g. `":user.property/memberOf-Xk3ab9cd"`; a
+   * property page's `Choices` use `":block/_closed-value-property"`
+   */
   ident: string;
   /** One entry per value */
   values: string[];
@@ -389,12 +394,20 @@ export interface MarkTasksResult {
  * A journal page with its date and content.
  */
 export interface JournalPage {
-  /** The page object */
+  /** The page object, without its raw `properties` (see `JournalPage.properties`) */
   page: Page;
   /** ISO date string (YYYY-MM-DD) */
   date: string;
-  /** Plain text content of the journal */
+  /**
+   * The journal's block outline, rendered as in {@link RenderedPage.content};
+   * empty when the content was not fetched
+   */
   content: string;
+  /**
+   * Tags and page properties keyed by property title, values joined with
+   * `", "`; absent when there are none or the content was not fetched
+   */
+  properties?: Record<string, string>;
 }
 
 /**

@@ -69,6 +69,7 @@ import {
 } from "./property-refs.js";
 import {
   BLOCK_PROPERTY_MARKER,
+  describeChoices,
   describeProperties,
   flattenBlocks,
   formatProperty,
@@ -470,8 +471,9 @@ export class LogseqOperations {
    * @remarks
    * Text, url and number property values are stored as value blocks on the
    * page, and the block tree Logseq returns includes them. They are taken out
-   * of the outline and shown as the properties they are. Page and blocks are
-   * described together, so the whole page costs one round of lookups.
+   * of the outline and shown as the properties they are; on a property's
+   * page, its closed-value choices come last, as `Choices`. Page and blocks
+   * are described together, so the whole page costs one round of lookups.
    */
   async renderPage(
     pageData: PageData,
@@ -483,7 +485,8 @@ export class LogseqOperations {
       [pageData.page, ...flattenBlocks(content)],
       values
     );
-    const pageProperties = described.get(pageData.page) ?? [];
+    const choices = describeChoices(values);
+    const pageProperties = [...(described.get(pageData.page) ?? []), ...(choices ? [choices] : [])];
     const outline = this.blocksToText(content, 0, { ...options, properties: described });
 
     // One lookup names every reference, in the outline and the page's values.
