@@ -786,6 +786,39 @@ export interface UpdateSchemaPropertyResult {
 }
 
 /**
+ * Options for deleting a property.
+ */
+export interface DeleteSchemaPropertyOptions {
+  /** The property to delete, by title, ident or uuid */
+  title: string;
+  /**
+   * Remove every value nodes hold for the property first, then delete it.
+   * Without it a property that still has values is refused. Default: false.
+   */
+  force?: boolean | undefined;
+}
+
+/**
+ * Result of deleting a property.
+ */
+export interface DeleteSchemaPropertyResult {
+  /** The property as it was before the delete */
+  property: PropertyInfo;
+  /**
+   * What Logseq did with it: `recycled` - it sits in the recycle bin and its
+   * title stays reserved until it is restored or permanently deleted;
+   * `erased` - it is gone and the title is free
+   */
+  outcome: "recycled" | "erased";
+  /** Nodes whose values were removed first (only with `force`) */
+  removedValues: number;
+  /** Tags that listed the property and no longer do */
+  detachedFrom: SchemaEntityRef[];
+  /** Things the caller should know */
+  notes: string[];
+}
+
+/**
  * A page sitting in Logseq's recycle bin.
  */
 export interface DeletedPage {

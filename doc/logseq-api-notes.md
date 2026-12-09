@@ -204,7 +204,8 @@ checkmark.
 ## Tag and property schema
 
 Behaviour the schema tools (`list_tags`, `create_tag`, `update_tag`,
-`list_properties`, `create_property`, `update_property`) rely on. Verified
+`list_properties`, `create_property`, `update_property`, `delete_property`)
+rely on. Verified
 live on 2.0.4 unless marked **(source)**: read from the 2.0.4 app bundle
 but not yet exercised over HTTP.
 
@@ -304,6 +305,77 @@ like a page (see
 [Deleted content lives in a recycle bin](#deleted-content-lives-in-a-recycle-bin)).
 Renaming before deleting frees the title either way; which one happens still
 needs a live test.
+
+### Deleting a property
+
+There is one call per namespace that Logseq accepts:
+
+- A **user** property: `deletePage(propertyUuid)`. `removeProperty` refuses it
+  ("Plugins can only remove their own properties").
+- A **plugin-namespace** property: `removeProperty(name)`. **(source)** A
+  qualified name such as `plugin.property._test_plugin/rating` is used as the
+  ident as-is (`get-db-ident-from-property-name`); an unqualified one is put
+  in the caller's own namespace, so `delete_property` passes the full ident
+  without the colon. Logseq then only checks that the namespace starts with
+  `plugin.property.`, and deletes through the same page `delete!` as
+  `deletePage`. An unknown name returns nothing and raises nothing.
+
+Both end in the outliner page `delete!`, so the conflict described above
+(hard retraction per the source, recycle bin per the live check) applies.
+`delete_property` handles either. After the delete, the property must be
+gone from the live properties, and
+
+```clojure
+[:find ?deleted
+ :where
+ [?p :block/uuid #uuid "<property uuid>"]
+ [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
+```
+
+tells the two apart: a timestamp means recycled, so the title stays reserved
+until the property is restored or permanently deleted, and no row means
+erased. The result reports which.
+
+Values come first. `delete_property` refuses while any entity, recycled ones
+included, holds a value, unless `force` is set. With `force` it calls
+`removeBlockProperty(nodeUuid, "user.property/<name>-<suffix>")` once per
+holder and checks that none is left before it touches anything else. Holders
+are found with `[?e :user.property/<name>-<suffix> ?v]`, leaving out the empty
+placeholder:
+
+- **(source)** A node can hold `:logseq.property/empty-placeholder` for a
+  property, meaning "no value": the placeholder entity's id for a ref-valued
+  property, the keyword itself for a scalar one (`empty-placeholder-value?`).
+  Logseq writes it, for example, as the starting value of a new property
+  object, and when a removed value was the property's default.
+  `remove-block-property!` does nothing to a ref placeholder. The placeholder
+  is therefore not counted.
+  The delete deals with it: the source's hard retraction removes every datom
+  that uses the property's ident (`property-pair-tx-data`). If the property is
+  recycled instead, the placeholders stay on their nodes under the recycled
+  ident.
+- It is left out with `[(not= ?v :logseq.property/empty-placeholder)]` (the
+  keyword) and
+  `(not-join [?v] [?ph :db/ident :logseq.property/empty-placeholder] [(= ?v ?ph)])`
+  (the entity) rather than by joining on `?v`, so a graph without a
+  placeholder still reports every holder, and `?v` (a boolean for checkbox, a
+  number for datetime) is never used as an entity.
+
+Tags are dealt with before the delete:
+
+- A user or plugin tag that lists the property gets its `class/properties`
+  written without it: with `reset` when entries remain, with
+  `removeBlockProperty` when none do. It is read back. It must not list the
+  property and must still list its other live properties.
+- Built-in tags (Task, say) are not rewritten. A `reset` write removes the
+  whole list before adding the entries back, and a built-in tag's list holds
+  Logseq's own properties (Task: status, priority, deadline, scheduled).
+  `removeTagProperty` would take off exactly one entry
+  (`class-remove-property!`), but it looks the tag up with `<get-case-page`,
+  the lookup `addTagProperty` fails on ("Not a valid tag"). Under hard
+  retraction the entry goes with the property. Under recycling it stays,
+  pointing at the recycled property, which listings skip, and the result says
+  so in `notes`.
 
 ### Counting
 

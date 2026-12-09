@@ -164,6 +164,7 @@ describe("Schema tools", () => {
       "update_tag",
       "create_property",
       "update_property",
+      "delete_property",
     ]);
   });
 
@@ -180,6 +181,16 @@ describe("Schema tools", () => {
 
   it("says create_tag does not create parents or properties", () => {
     expect(tools.find((t) => t.name === "create_tag")?.description).toMatch(/must already exist/);
+  });
+
+  it("explains delete_property's force option and the reserved title", () => {
+    const schema = schemaOf("delete_property");
+    expect(schema.required).toEqual(["title"]);
+    expect(schema.properties?.force?.type).toBe("boolean");
+    const description = tools.find((t) => t.name === "delete_property")?.description;
+    expect(description).toMatch(/unless force is true/);
+    expect(description).toMatch(/title stays reserved/);
+    expect(description).toMatch(/detached from every tag/);
   });
 
   it("warns that a type change replaces the property and needs it to be unused", () => {

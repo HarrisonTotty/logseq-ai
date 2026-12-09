@@ -108,3 +108,9 @@ export const updatePropertySchema = z
       data.type !== undefined,
     { message: "Nothing to change: pass description, allowedTags, cardinality or type" }
   );
+
+/** delete_property - title required; force removes values first */
+export const deletePropertySchema = z.object({
+  title: z.string().trim().min(1, "Property title, ident or uuid is required"),
+  force: z.boolean().optional(),
+});

@@ -13,6 +13,7 @@ import {
   updateTagSchema,
   createPropertySchema,
   updatePropertySchema,
+  deletePropertySchema,
 } from "../validation/schema-schemas.js";
 
 /** Joins entity titles for display. */
@@ -158,6 +159,27 @@ export async function handleSchemaTools(
                 `was renamed "${result.replaced.title}" and deleted. Use the new uuid from now on.`,
             ]
           : []),
+        ...result.notes.map((note) => `⚠️ ${note}`),
+      ]);
+    }
+
+    case "delete_property": {
+      const { title, force } = validate(deletePropertySchema, args);
+      const result = await ops.deleteProperty({ title, ...(force !== undefined && { force }) });
+      const { property } = result;
+      return text([
+        `🗑️ Deleted property "${property.title}" (uuid ${property.uuid}, ${property.ident})`,
+        ...(result.removedValues > 0
+          ? [`Removed its values from ${result.removedValues} node(s).`]
+          : []),
+        ...(result.detachedFrom.length > 0
+          ? [`Detached it from tags: ${titles(result.detachedFrom)}`]
+          : []),
+        result.outcome === "recycled"
+          ? `It is in the recycle bin, so the title "${property.title}" stays reserved until ` +
+            `it is restored or permanently deleted.`
+          : `Logseq erased it rather than moving it to the recycle bin, so the title ` +
+            `"${property.title}" is free again.`,
         ...result.notes.map((note) => `⚠️ ${note}`),
       ]);
     }

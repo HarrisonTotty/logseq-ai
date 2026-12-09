@@ -36,6 +36,8 @@ interface FakeProperty {
 
 interface FakeNode {
   id: number;
+  /** Title of the page or text of the block (default: none) */
+  title?: string;
   tagIds?: number[];
   /** Property values keyed by ident */
   values?: Record<string, unknown>;
@@ -52,6 +54,9 @@ interface FakePage {
 }
 
 const uuidFor = (id: number): string => `00000000-0000-4000-8000-${String(id).padStart(12, "0")}`;
+
+/** Entity id of Logseq's empty placeholder in the fake graph. */
+const PLACEHOLDER = 3;
 
 const ROOT = 1;
 const rootTag = (): FakeTag => ({
@@ -119,13 +124,16 @@ const cardinalityKeyword = (cardinality: "one" | "many"): string =>
  *   ancestors of it (so Root goes away);
  * - `removeTagExtends` of the last parent leaves Root;
  * - an array written with `upsertBlockProperty` is added to a many-valued
- *   property unless `{reset: true}` is passed.
+ *   property unless `{reset: true}` is passed;
+ * - `removeBlockProperty` leaves an empty placeholder value in place;
+ * - `removeProperty` deletes plugin-namespace properties only.
  *
  * @param options.intercept - Return a Response to answer a call with it, or
  *   `"drop"` to report success without applying the write
  * @param options.deleteMode - What `deletePage` does to a tag or property:
  *   `"recycle"` (default) stamps it deleted, as the live check saw;
- *   `"retract"` erases it and every ref to it, as the 2.0.4 source says
+ *   `"retract"` erases it, every ref to it and every value of a property,
+ *   as the 2.0.4 source says
  */
 function fakeSchema(
   initial: {
@@ -149,6 +157,9 @@ function fakeSchema(
   const answer = (value: unknown) => new Response(JSON.stringify(value ?? null), { status: 200 });
   const entityByUuid = (uuid: unknown) =>
     tags.find((t) => t.uuid === uuid) ?? properties.find((p) => p.uuid === uuid);
+  const nodeByUuid = (uuid: unknown) => nodes.find((n) => uuidFor(n.id) === uuid);
+  const isPlaceholder = (value: unknown) =>
+    Array.isArray(value) ? value.every((v) => v === PLACEHOLDER) : value === PLACEHOLDER;
   const tagByUuid = (uuid: unknown) => tags.find((t) => t.uuid === uuid);
   const ancestors = (id: number): Set<number> => {
     const seen = new Set<number>();
@@ -163,6 +174,25 @@ function fakeSchema(
   const liveNodes = () => nodes.filter((n) => !n.deleted && !n.onRecycledPage);
 
   const runQuery = (query: string): unknown[][] => {
+    if (query.includes("[:find ?e ?uuid ?title")) {
+      // findValueHolders: every node, recycled ones too, minus empty placeholders
+      const ident = /\[\?e (\S+) \?v\]/.exec(query)?.[1] ?? "";
+      const skipPlaceholder = query.includes(":logseq.property/empty-placeholder");
+      return nodes
+        .filter((n) => n.values?.[ident] !== undefined)
+        .filter((n) => !(skipPlaceholder && isPlaceholder(n.values?.[ident])))
+        .map((n) => [n.id, uuidFor(n.id), n.title ?? ""]);
+    }
+    if (query.includes("[:find ?deleted")) {
+      const uuid = /#uuid "([^"]+)"/.exec(query)?.[1];
+      const entity = entityByUuid(uuid) ?? pages.find((p) => p.uuid === uuid);
+      if (!entity) return [];
+      return [[entity.deleted ? 1765000000000 : false]];
+    }
+    if (query.includes("[:find ?ident ?title")) {
+      // getPropertyIndex
+      return properties.filter((p) => !p.deleted).map((p) => [p.ident, p.title]);
+    }
     if (query.includes("(or-join [?e ?ident]")) {
       const idents = [...query.matchAll(/\(ground "([^"]+)"\)/g)].map((m) => m[1] ?? "");
       return idents
@@ -233,6 +263,34 @@ function fakeSchema(
   const setList = (current: number[], value: unknown, reset: boolean): number[] => {
     const list = (Array.isArray(value) ? value : [value]).map(Number);
     return [...new Set(reset ? list : [...current, ...list])];
+  };
+
+  /** What `deletePage` (and `removeProperty`) do to a tag or property. */
+  const deleteEntity = (entity: FakeTag | FakeProperty): void => {
+    if (options.deleteMode !== "retract") {
+      entity.deleted = true;
+      return;
+    }
+    // :db/retractEntity also retracts every datom that refers to it, and a
+    // property's values go with it.
+    const gone = entity.id;
+    for (const list of [tags, properties] as Array<Array<{ id: number }>>) {
+      const index = list.findIndex((e) => e.id === gone);
+      if (index >= 0) list.splice(index, 1);
+    }
+    for (const tag of tags) {
+      tag.propertyIds = tag.propertyIds.filter((id) => id !== gone);
+      if (tag.parentIds.includes(gone)) {
+        const rest = tag.parentIds.filter((id) => id !== gone);
+        tag.parentIds = rest.length > 0 ? rest : [ROOT];
+      }
+    }
+    for (const property of properties) {
+      property.allowedTagIds = property.allowedTagIds.filter((id) => id !== gone);
+    }
+    for (const node of nodes) {
+      if (node.values) delete node.values[entity.ident];
+    }
   };
 
   const fetchImpl = async (_url: string, init?: RequestInit): Promise<Response> => {
@@ -306,6 +364,10 @@ function fakeSchema(
 
       case "logseq.Editor.removeBlockProperty": {
         const [uuid, key] = args as [string, string];
+        const node = nodeByUuid(uuid);
+        if (node?.values && !isPlaceholder(node.values[`:${key}`])) {
+          delete node.values[`:${key}`];
+        }
         const entity = entityByUuid(uuid);
         if (entity && key === "logseq.property.class/properties" && "propertyIds" in entity) {
           entity.propertyIds = [];
@@ -343,27 +405,20 @@ function fakeSchema(
 
       case "logseq.Editor.deletePage": {
         const entity = entityByUuid(args[0]);
-        if (!entity) return answer(null);
-        if (options.deleteMode !== "retract") {
-          entity.deleted = true;
-          return answer(null);
+        if (entity) deleteEntity(entity);
+        return answer(null);
+      }
+
+      case "logseq.Editor.removeProperty": {
+        const property = properties.find((p) => p.ident === `:${String(args[0])}`);
+        if (!property) return answer(null);
+        if (!property.ident.startsWith(":plugin.property.")) {
+          return new Response(
+            JSON.stringify({ error: "Plugins can only remove their own properties" }),
+            { status: 500 }
+          );
         }
-        // :db/retractEntity also retracts every datom that refers to it.
-        const gone = entity.id;
-        for (const list of [tags, properties] as Array<Array<{ id: number }>>) {
-          const index = list.findIndex((e) => e.id === gone);
-          if (index >= 0) list.splice(index, 1);
-        }
-        for (const tag of tags) {
-          tag.propertyIds = tag.propertyIds.filter((id) => id !== gone);
-          if (tag.parentIds.includes(gone)) {
-            const rest = tag.parentIds.filter((id) => id !== gone);
-            tag.parentIds = rest.length > 0 ? rest : [ROOT];
-          }
-        }
-        for (const property of properties) {
-          property.allowedTagIds = property.allowedTagIds.filter((id) => id !== gone);
-        }
+        deleteEntity(property);
         return answer(null);
       }
 
@@ -1458,6 +1513,300 @@ describe("LogseqOperations schema tools", () => {
       });
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // delete_property
+  // ---------------------------------------------------------------------------
+
+  describe("deleteProperty", () => {
+    const MEMBER_OF = ":user.property/memberof-Ab3k9QpZ";
+    const graph = (nodes: FakeNode[] = []) => ({
+      tags: [
+        userTag("Team", 10, { propertyIds: [50] }),
+        userTag("Person", 12, { propertyIds: [50, 51] }),
+        userTag("Tool", 13, { propertyIds: [51] }),
+      ],
+      properties: [userProp("memberOf", 50, { type: "node" }), userProp("Role", 51)],
+      nodes,
+    });
+
+    it("detaches a property without values from its tags, then deletes it", async () => {
+      const fake = use(fakeSchema(graph()));
+
+      const result = await ops.deleteProperty({ title: "memberof" });
+
+      // Person keeps Role (rewritten with reset); Team's list goes entirely.
+      expect(fake.called("upsertBlockProperty").map((c) => c.args)).toEqual([
+        [uuidFor(12), "logseq.property.class/properties", [51], { reset: true }],
+      ]);
+      expect(fake.called("removeBlockProperty").map((c) => c.args)).toEqual([
+        [uuidFor(10), "logseq.property.class/properties"],
+      ]);
+      expect(fake.called("deletePage").map((c) => c.args)).toEqual([[uuidFor(50)]]);
+      expect(fake.called("removeProperty")).toHaveLength(0);
+      // The tags are rewritten before the property goes.
+      const methods = fake.calls.map((c) => c.method);
+      expect(methods.lastIndexOf("logseq.Editor.upsertBlockProperty")).toBeLessThan(
+        methods.indexOf("logseq.Editor.deletePage")
+      );
+
+      expect(result).toMatchObject({
+        property: { id: 50, title: "memberOf", ident: MEMBER_OF, type: "node" },
+        outcome: "recycled",
+        removedValues: 0,
+        detachedFrom: [{ title: "Person" }, { title: "Team" }],
+        notes: [],
+      });
+      expect(fake.properties.find((p) => p.id === 50)?.deleted).toBe(true);
+      expect(fake.tags.find((t) => t.id === 12)?.propertyIds).toEqual([51]);
+      expect(fake.tags.find((t) => t.id === 10)?.propertyIds).toEqual([]);
+      expect(fake.tags.find((t) => t.id === 13)?.propertyIds).toEqual([51]);
+    });
+
+    it("reports an erased property when Logseq retracts it", async () => {
+      use(fakeSchema(graph(), { deleteMode: "retract" }));
+
+      const result = await ops.deleteProperty({ title: "memberOf" });
+
+      expect(result.outcome).toBe("erased");
+      expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Person", "Team"]);
+    });
+
+    it("refuses while nodes hold values, recycled ones included, and writes nothing", async () => {
+      const fake = use(
+        fakeSchema(
+          graph([
+            { id: 70, title: "Alice", values: { [MEMBER_OF]: 10 } },
+            { id: 71, title: "Bob", values: { [MEMBER_OF]: [10, 11] }, deleted: true },
+            { id: 72, title: "Carol", values: { ":user.property/role-Ab3k9QpZ": 5 } },
+          ])
+        )
+      );
+
+      const error = await ops.deleteProperty({ title: "memberOf" }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LogseqValidationError);
+      expect((error as Error).message).toMatch(/still has values on 2 node\(s\)/);
+      expect((error as Error).message).toMatch(/e\.g\. "Alice", "Bob"/);
+      expect((error as Error).message).toMatch(/force: true/);
+      expect(fake.called("upsertBlockProperty")).toHaveLength(0);
+      expect(fake.called("removeBlockProperty")).toHaveLength(0);
+      expect(fake.called("deletePage")).toHaveLength(0);
+    });
+
+    it("with force, removes every value first and says how many", async () => {
+      const fake = use(
+        fakeSchema(
+          graph([
+            { id: 70, title: "Alice", values: { [MEMBER_OF]: 10 } },
+            { id: 71, title: "Bob", values: { [MEMBER_OF]: [10, 11] }, onRecycledPage: true },
+          ])
+        )
+      );
+
+      const result = await ops.deleteProperty({ title: "memberOf", force: true });
+
+      const valueRemovals = fake
+        .called("removeBlockProperty")
+        .filter((c) => c.args[1] === MEMBER_OF.slice(1));
+      expect(valueRemovals.map((c) => c.args[0])).toEqual([uuidFor(70), uuidFor(71)]);
+      const methods = fake.calls.map((c) => c.method);
+      expect(methods.indexOf("logseq.Editor.removeBlockProperty")).toBeLessThan(
+        methods.indexOf("logseq.Editor.upsertBlockProperty")
+      );
+      expect(fake.nodes.every((n) => n.values?.[MEMBER_OF] === undefined)).toBe(true);
+      expect(result.removedValues).toBe(2);
+      expect(result.outcome).toBe("recycled");
+    });
+
+    it("does not count an empty placeholder as a value", async () => {
+      const fake = use(
+        fakeSchema(graph([{ id: 70, title: "Alice", values: { [MEMBER_OF]: PLACEHOLDER } }]))
+      );
+
+      const result = await ops.deleteProperty({ title: "memberOf" });
+
+      const holderQuery = fake.calls
+        .filter((c) => c.method === "logseq.DB.datascriptQuery")
+        .map((c) => String(c.args[0]))
+        .find((q) => q.includes("[:find ?e ?uuid ?title"));
+      expect(holderQuery).toMatch(/\(not-join \[\?v\]/);
+      expect(holderQuery).toContain("[(not= ?v :logseq.property/empty-placeholder)]");
+      expect(holderQuery).toContain(":logseq.property/empty-placeholder");
+      expect(result.removedValues).toBe(0);
+      expect(fake.called("deletePage")).toHaveLength(1);
+    });
+
+    it("stops before detaching or deleting when a value does not come off", async () => {
+      const fake = use(
+        fakeSchema(graph([{ id: 70, title: "Alice", values: { [MEMBER_OF]: 10 } }]), {
+          intercept: (method, args) =>
+            method === "logseq.Editor.removeBlockProperty" && args[0] === uuidFor(70)
+              ? "drop"
+              : undefined,
+        })
+      );
+
+      const error = await ops
+        .deleteProperty({ title: "memberOf", force: true })
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LogseqApiError);
+      expect((error as Error).message).toMatch(/1 node\(s\) still hold one \(e\.g\. "Alice"\)/);
+      expect((error as Error).message).toMatch(/Already done before this failed/);
+      expect(fake.called("upsertBlockProperty")).toHaveLength(0);
+      expect(fake.called("deletePage")).toHaveLength(0);
+    });
+
+    it("refuses a built-in property", async () => {
+      const fake = use(
+        fakeSchema({ properties: [builtinProp(":logseq.property/status", "Status", 60)] })
+      );
+
+      await expect(ops.deleteProperty({ title: "Status" })).rejects.toThrow(
+        /built-in property \(:logseq\.property\/status\); built-in properties can't be deleted/
+      );
+      expect(fake.called("deletePage")).toHaveLength(0);
+      expect(fake.called("removeProperty")).toHaveLength(0);
+    });
+
+    it("refuses a property outside the user and plugin namespaces", async () => {
+      const fake = use(fakeSchema({ properties: [builtinProp(":custom.ns/thing", "Thing", 61)] }));
+
+      await expect(ops.deleteProperty({ title: "Thing" })).rejects.toThrow(
+        /neither a user nor a plugin-namespace property/
+      );
+      expect(fake.called("deletePage")).toHaveLength(0);
+    });
+
+    it("refuses an unknown property", async () => {
+      use(fakeSchema(graph()));
+
+      await expect(ops.deleteProperty({ title: "nope" })).rejects.toBeInstanceOf(
+        LogseqNotFoundError
+      );
+    });
+
+    it("deletes a plugin-namespace property with removeProperty and its full ident", async () => {
+      const fake = use(
+        fakeSchema({
+          tags: [userTag("Tool", 13, { propertyIds: [55] })],
+          properties: [pluginProp("Rating", 55)],
+        })
+      );
+
+      const result = await ops.deleteProperty({ title: "Rating" });
+
+      expect(fake.called("removeProperty").map((c) => c.args)).toEqual([
+        ["plugin.property._test_plugin/Rating"],
+      ]);
+      expect(fake.called("deletePage")).toHaveLength(0);
+      expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Tool"]);
+      expect(fake.properties.find((p) => p.id === 55)?.deleted).toBe(true);
+    });
+
+    it("leaves a built-in tag's list to Logseq and notes an entry the delete kept", async () => {
+      const base = graph();
+      const fake = use(
+        fakeSchema({
+          ...base,
+          properties: [...base.properties, builtinProp(":logseq.property/status", "Status", 60)],
+        })
+      );
+      const task = fake.tags.find((t) => t.ident === ":logseq.class/Task");
+      if (!task) throw new Error("fake has no Task tag");
+      task.propertyIds = [60, 50];
+
+      const result = await ops.deleteProperty({ title: "memberOf" });
+
+      expect(fake.calls.some((c) => c.args[0] === task.uuid)).toBe(false);
+      expect(task.propertyIds).toEqual([60, 50]);
+      expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Person", "Team"]);
+      expect(result.notes.join(" ")).toMatch(
+        /built-in tag "Task" still lists the deleted property/
+      );
+    });
+
+    it("counts a built-in tag as detached when the delete took its entry", async () => {
+      const base = graph();
+      const fake = use(
+        fakeSchema(
+          {
+            ...base,
+            properties: [...base.properties, builtinProp(":logseq.property/status", "Status", 60)],
+          },
+          { deleteMode: "retract" }
+        )
+      );
+      const task = fake.tags.find((t) => t.ident === ":logseq.class/Task");
+      if (!task) throw new Error("fake has no Task tag");
+      task.propertyIds = [60, 50];
+
+      const result = await ops.deleteProperty({ title: "memberOf" });
+
+      expect(task.propertyIds).toEqual([60]);
+      expect(result.detachedFrom.map((tag) => tag.title)).toEqual(["Person", "Task", "Team"]);
+      expect(result.notes).toEqual([]);
+    });
+
+    it("reports a delete that Logseq dropped, with the detaches already done", async () => {
+      use(
+        fakeSchema(graph(), {
+          intercept: (method) => (method === "logseq.Editor.deletePage" ? "drop" : undefined),
+        })
+      );
+
+      const error = await ops.deleteProperty({ title: "memberOf" }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(LogseqApiError);
+      expect((error as Error).message).toMatch(
+        /the property :user\.property\/memberof-Ab3k9QpZ still exists and is not in the recycle bin/
+      );
+      expect((error as Error).message).toMatch(/detached it from tag "Team"/);
+    });
+
+    it("reports a tag whose detach Logseq dropped", async () => {
+      use(
+        fakeSchema(graph(), {
+          intercept: (method) =>
+            method === "logseq.Editor.upsertBlockProperty" ? "drop" : undefined,
+        })
+      );
+
+      await expect(ops.deleteProperty({ title: "memberOf" })).rejects.toThrow(
+        /on tag "Person", it still lists "memberOf"/
+      );
+    });
+
+    it("reports a detach that lost the tag's other properties", async () => {
+      // The reset lands but the list written after it does not.
+      const fake = use(
+        fakeSchema(graph(), {
+          intercept: (method, args) => {
+            if (method === "logseq.Editor.upsertBlockProperty" && args[0] === uuidFor(12)) {
+              const person = fake.tags.find((t) => t.id === 12);
+              if (person) person.propertyIds = [];
+              return "drop";
+            }
+            return undefined;
+          },
+        })
+      );
+
+      await expect(ops.deleteProperty({ title: "memberOf" })).rejects.toThrow(
+        /on tag "Person", the properties "Role" are not attached/
+      );
+    });
+
+    it("stops resolving the deleted property's title", async () => {
+      use(fakeSchema(graph()));
+      expect(await ops.resolvePropertyIdent("memberOf")).toBe(MEMBER_OF);
+
+      await ops.deleteProperty({ title: "memberOf" });
+
+      expect(await ops.resolvePropertyIdent("memberOf")).toBeUndefined();
+    });
+  });
 });
 
 describe("LogseqClient schema calls", () => {
@@ -1486,6 +1835,24 @@ describe("LogseqClient schema calls", () => {
       ["u", "k", [1]],
       ["u", "k", [1], { reset: true }],
     ]);
+  });
+
+  it("calls removeProperty with the name it is given", async () => {
+    const client = new LogseqClient();
+    await client.removeProperty("plugin.property._test_plugin/rating");
+
+    expect(bodies).toEqual([
+      { method: "logseq.Editor.removeProperty", args: ["plugin.property._test_plugin/rating"] },
+    ]);
+  });
+
+  it("refuses to remove a property outside a plugin namespace without calling Logseq", async () => {
+    const ops = new LogseqOperations(new LogseqClient());
+
+    await expect(ops.removePluginProperty(":user.property/team-Ab3k9QpZ")).rejects.toBeInstanceOf(
+      LogseqValidationError
+    );
+    expect(bodies).toEqual([]);
   });
 
   it("calls addTagExtends and removeTagExtends", async () => {

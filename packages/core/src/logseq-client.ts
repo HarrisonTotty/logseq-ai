@@ -914,6 +914,23 @@ export class LogseqClient {
   }
 
   /**
+   * Deletes a plugin-namespace property (`:plugin.property.<id>/...`).
+   *
+   * @param name - The property's ident without the leading colon, e.g.
+   *   `plugin.property._test_plugin/rating`
+   *
+   * @remarks
+   * Logseq uses a qualified name as the ident as-is and puts an unqualified
+   * one in the caller's plugin namespace, so pass the full ident. It refuses
+   * anything outside a plugin namespace ("Plugins can only remove their own
+   * properties") and answers nothing when no property has the name, so check
+   * the result by reading the graph back.
+   */
+  async removeProperty(name: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.removeProperty", [name]);
+  }
+
+  /**
    * Gets all property values on a block.
    */
   async getBlockProperties(

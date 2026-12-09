@@ -77,6 +77,12 @@ export const PROPERTY_CLASSES_PROPERTY_IDENT = ":logseq.property/classes";
 export const DESCRIPTION_PROPERTY_IDENT = ":logseq.property/description";
 
 /**
+ * What a ref-valued property holds when a node shows it without a value
+ * (added in the UI and left empty). It stands for "no value".
+ */
+export const EMPTY_PLACEHOLDER_IDENT = ":logseq.property/empty-placeholder";
+
+/**
  * Value types a user property can be created with, as Logseq names them.
  *
  * @remarks

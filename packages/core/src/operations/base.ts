@@ -672,11 +672,40 @@ export class LogseqOperations {
    * @remarks
    * A page goes to the recycle bin. For tags and properties the live check and
    * the 2.0.4 source disagree (recycle bin vs. hard retraction); see
-   * doc/logseq-api-notes.md.
+   * doc/logseq-api-notes.md. The property lookup cache is dropped either way,
+   * so a deleted property's title stops resolving to it.
    */
   async deleteEntity(uuid: string): Promise<void> {
     const result = await this.client.deletePage(assertUuid(uuid));
+    this.invalidatePropertyCache();
     this.throwOnError(result, `Delete ${uuid}`);
+  }
+
+  /**
+   * Deletes a plugin-namespace property (`removeProperty`).
+   *
+   * @param ident - The property's `:db/ident`, e.g.
+   *   `:plugin.property._test_plugin/rating`
+   * @throws {LogseqValidationError} If the ident is not in a plugin namespace
+   *
+   * @remarks
+   * User properties are deleted with {@link deleteEntity}; `removeProperty`
+   * refuses them. The full ident is passed because Logseq would read a bare
+   * name as one in the caller's own plugin namespace. Logseq answers nothing
+   * when no property has the ident, so callers must read the graph back.
+   */
+  async removePluginProperty(ident: string): Promise<void> {
+    const name = ident.trim().replace(/^:/, "");
+    if (propertyNamespace(name) !== "plugin") {
+      throw new LogseqValidationError(
+        `${ident} is not a plugin-namespace property; removeProperty only deletes those.`,
+        "ident",
+        ident
+      );
+    }
+    const result = await this.client.removeProperty(name);
+    this.invalidatePropertyCache();
+    this.throwOnError(result, `Remove property "${ident}"`);
   }
 
   // ===========================================================================

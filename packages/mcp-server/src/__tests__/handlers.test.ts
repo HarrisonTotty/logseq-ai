@@ -848,6 +848,67 @@ describe("Schema handlers", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("has values on 3 node(s)");
   });
+
+  it("maps delete_property arguments and says the title stays reserved", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "delete_property", { title: " memberOf ", force: true });
+
+    expect(ops.deleteProperty).toHaveBeenCalledWith({ title: "memberOf", force: true });
+    expect(text).toContain(
+      `🗑️ Deleted property "memberOf" (uuid ${PROPERTY.uuid}, ${PROPERTY.ident})`
+    );
+    expect(text).toContain("Detached it from tags: Person");
+    expect(text).toContain('the title "memberOf" stays reserved until it is restored');
+    expect(text).not.toContain("Removed its values");
+  });
+
+  it("leaves force out unless given", async () => {
+    const ops = makeStubOps();
+    await callText(ops, "delete_property", { title: "memberOf" });
+
+    expect(ops.deleteProperty).toHaveBeenCalledWith({ title: "memberOf" });
+  });
+
+  it("reports removed values, an erased property and notes", async () => {
+    const ops = makeStubOps();
+    ops.deleteProperty.mockResolvedValue({
+      property: PROPERTY,
+      outcome: "erased",
+      removedValues: 4,
+      detachedFrom: [],
+      notes: ['The built-in tag "Task" still lists the deleted property.'],
+    });
+    const text = await callText(ops, "delete_property", { title: "memberOf", force: true });
+
+    expect(text).toContain("Removed its values from 4 node(s).");
+    expect(text).toContain('so the title "memberOf" is free again');
+    expect(text).not.toContain("Detached it from tags");
+    expect(text).toContain('⚠️ The built-in tag "Task" still lists');
+  });
+
+  it("surfaces core's refusal while values remain", async () => {
+    const ops = makeStubOps();
+    ops.deleteProperty.mockRejectedValue(
+      new LogseqValidationError('Property "memberOf" still has values on 2 node(s)')
+    );
+    const result = await handleToolCall(ops, "delete_property", { title: "memberOf" });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("still has values on 2 node(s)");
+  });
+
+  it("refuses a delete_property without a title or with a non-boolean force", async () => {
+    const ops = makeStubOps();
+    const missing = await handleToolCall(ops, "delete_property", {});
+    const badForce = await handleToolCall(ops, "delete_property", {
+      title: "memberOf",
+      force: "yes",
+    });
+
+    expect(missing.isError).toBe(true);
+    expect(badForce.isError).toBe(true);
+    expect(ops.deleteProperty).not.toHaveBeenCalled();
+  });
 });
 
 describe("Error handling", () => {

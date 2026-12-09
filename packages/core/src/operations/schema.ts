@@ -19,7 +19,9 @@
  * - properties are created through `upsertNodes` (see
  *   {@link LogseqOperations.createUserProperty}). The API cannot change an
  *   existing user property's type or cardinality, so that is done by
- *   replacing the property, and only while it has no values.
+ *   replacing the property, and only while it has no values;
+ * - properties are deleted with `deletePage(uuid)` (user ones) or
+ *   `removeProperty(ident)` (plugin-namespace ones).
  *
  * Every write is read back: Logseq reports success for writes it drops.
  *
@@ -29,6 +31,8 @@
 import type {
   CreateSchemaPropertyOptions,
   CreateTagOptions,
+  DeleteSchemaPropertyOptions,
+  DeleteSchemaPropertyResult,
   ListSchemaOptions,
   PropertyCardinality,
   PropertyInfo,
@@ -44,6 +48,7 @@ import type {
 import { LogseqApiError, LogseqNotFoundError, LogseqValidationError } from "../errors.js";
 import {
   DESCRIPTION_PROPERTY_IDENT,
+  EMPTY_PLACEHOLDER_IDENT,
   PROPERTY_CLASSES_PROPERTY_IDENT,
   PROPERTY_CLASS_IDENT,
   ROOT_TAG_IDENT,
@@ -52,7 +57,7 @@ import {
   TAG_PROPERTIES_PROPERTY_IDENT,
 } from "../db-idents.js";
 import { LogseqOperations } from "./base.js";
-import { assertUuid, escapeQueryString, isUuid, notRecycled } from "./helpers.js";
+import { assertUuid, escapeQueryString, isUuid, notRecycled, truncate } from "./helpers.js";
 import {
   checkPropertySchema,
   keywordName,
@@ -1537,5 +1542,248 @@ export async function updateProperty(
     return { property: toPropertyInfo(after, fresh), notes };
   } catch (error) {
     annotate(error, done, "Re-read the property with list_properties before retrying.");
+  }
+}
+
+// =============================================================================
+// Deleting properties
+// =============================================================================
+
+/**
+ * A node holding a value for a property.
+ * @internal
+ */
+interface ValueHolder {
+  uuid: string;
+  title: string;
+}
+
+/**
+ * Finds every entity holding a value for a property, recycled ones included.
+ *
+ * @remarks
+ * A node can hold Logseq's empty placeholder, which stands for "no value":
+ * the placeholder entity's id for a ref-valued property, the keyword itself
+ * for a scalar one. Neither is counted, and per the 2.0.4 source
+ * `removeBlockProperty` leaves a ref placeholder in place anyway. The entity
+ * is matched in a `not-join` on its ident rather than joined into the main
+ * clauses, so a graph without one still reports every holder.
+ *
+ * Recycled entities count, as they do for a type change: a recycled block can
+ * be restored, and would come back holding a value for a deleted property.
+ *
+ * @internal
+ */
+async function findValueHolders(
+  ops: LogseqOperations,
+  property: PropertyEntity
+): Promise<ValueHolder[]> {
+  if (!INLINABLE_IDENT.test(property.ident)) {
+    throw new LogseqValidationError(
+      `Cannot check whether property "${property.title}" has values: its ident ` +
+        `${property.ident} cannot be used in a query.`,
+      "title",
+      property.title
+    );
+  }
+  const rows = await ops.query(`
+    [:find ?e ?uuid ?title
+     :where
+     [?e ${property.ident} ?v]
+     [(not= ?v ${EMPTY_PLACEHOLDER_IDENT})]
+     (not-join [?v]
+       [?ph :db/ident ${EMPTY_PLACEHOLDER_IDENT}]
+       [(= ?v ?ph)])
+     [?e :block/uuid ?uuid]
+     [(get-else $ ?e :block/title "") ?title]]
+  `);
+
+  const holders = new Map<number, ValueHolder>();
+  for (const [entity, uuid, title] of rows) {
+    const id = Number(entity);
+    if (!holders.has(id)) holders.set(id, { uuid: String(uuid), title: String(title) });
+  }
+  return [...holders.values()];
+}
+
+/** Names a few holders, so the caller can find them. @internal */
+function describeHolders(holders: readonly ValueHolder[]): string {
+  const shown = holders
+    .slice(0, 5)
+    .map((holder) => `"${truncate(holder.title || holder.uuid, 40)}"`);
+  const more = holders.length - shown.length;
+  return `e.g. ${shown.join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
+/**
+ * Tells whether an entity was recycled or erased.
+ *
+ * @returns `recycled` if it still exists with a deleted-at stamp, `erased` if
+ *   it no longer exists, `live` otherwise
+ * @internal
+ */
+async function deletionState(
+  ops: LogseqOperations,
+  uuid: string
+): Promise<"recycled" | "erased" | "live"> {
+  const rows = await ops.query(`
+    [:find ?deleted
+     :where
+     [?p :block/uuid #uuid "${assertUuid(uuid)}"]
+     [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
+  `);
+  const [row] = rows;
+  if (!row) return "erased";
+  return row[0] === false || row[0] === null || row[0] === undefined ? "live" : "recycled";
+}
+
+/**
+ * Deletes a user or plugin-namespace property.
+ *
+ * @throws {LogseqValidationError} If the property is built-in or in no known
+ *   namespace, or nodes still hold values for it and `force` is not set
+ * @throws {LogseqNotFoundError} If no live property matches
+ * @throws {LogseqApiError} If Logseq rejects a write, or reading back shows
+ *   values left, a tag still listing the property, or the property still live
+ *
+ * @remarks
+ * In order: refuse while nodes (recycled ones included) hold values, unless
+ * `force`, which removes each node's value with `removeBlockProperty` and
+ * checks none is left; detach the property from every tag that lists it;
+ * delete it - `deletePage(uuid)` for a user property, `removeProperty(ident)`
+ * for a plugin-namespace one, which is the only call Logseq accepts for each;
+ * then read back.
+ *
+ * Built-in tags (Task, say) are not rewritten: taking one entry off a list
+ * means writing the whole list with `reset`, and a built-in tag's list holds
+ * the properties Logseq itself relies on (a task's status). Their entry goes
+ * with the delete, which per the 2.0.4 source retracts the property and every
+ * ref to it; if Logseq recycles the property instead, as the live check saw,
+ * the entry stays, pointing at the recycled property, and `notes` says so.
+ *
+ * Whether Logseq recycles or erases the property is reported as `outcome`.
+ * A recycled property keeps its title reserved until it is restored or
+ * permanently deleted.
+ */
+export async function deleteProperty(
+  ops: LogseqOperations,
+  options: DeleteSchemaPropertyOptions
+): Promise<DeleteSchemaPropertyResult> {
+  const graph = await loadSchemaGraph(ops);
+  const property = resolveProperty(graph, options.title, "title");
+  if (property.namespace === "built-in") {
+    throw new LogseqValidationError(
+      `"${property.title}" is a built-in property (${property.ident}); built-in properties ` +
+        `can't be deleted.`,
+      "title",
+      options.title
+    );
+  }
+  if (property.namespace === "other") {
+    throw new LogseqValidationError(
+      `"${property.title}" (${property.ident}) is neither a user nor a plugin-namespace ` +
+        `property, so it is not deleted here.`,
+      "title",
+      options.title
+    );
+  }
+
+  const holders = await findValueHolders(ops, property);
+  if (holders.length > 0 && options.force !== true) {
+    throw new LogseqValidationError(
+      `Property "${property.title}" still has values on ${holders.length} node(s) ` +
+        `(${describeHolders(holders)}); nodes in the recycle bin count too. Pass force: true ` +
+        `to remove those values and delete it.`,
+      "force",
+      options.title
+    );
+  }
+
+  const listing = [...graph.tags.values()].filter((tag) => tag.propertyIds.includes(property.id));
+  const method =
+    property.namespace === "plugin" ? "logseq.Editor.removeProperty" : "logseq.Editor.deletePage";
+
+  let removed = 0;
+  const done: string[] = [];
+  try {
+    for (const holder of holders) {
+      await ops.removeBlockProperty(holder.uuid, property.ident);
+      removed++;
+    }
+    if (holders.length > 0) {
+      const left = await findValueHolders(ops, property);
+      if (left.length > 0) {
+        throw readBackFailure(
+          `Removing the values of "${property.title}"`,
+          [`${left.length} node(s) still hold one (${describeHolders(left)})`],
+          "logseq.Editor.removeBlockProperty"
+        );
+      }
+    }
+
+    for (const tag of listing) {
+      if (tag.namespace === "built-in") continue;
+      const rest = tag.propertyIds.filter((id) => id !== property.id);
+      await writeIdList(ops, tag.uuid, TAG_PROPERTIES, tag.propertyIds, rest);
+      done.push(`detached it from tag "${tag.title}"`);
+    }
+
+    if (property.namespace === "plugin") await ops.removePluginProperty(property.ident);
+    else await ops.deleteEntity(property.uuid);
+
+    const [after, state] = await Promise.all([
+      loadSchemaGraph(ops),
+      deletionState(ops, property.uuid),
+    ]);
+    const problems: string[] = [];
+    if (after.properties.has(property.id) || state === "live") {
+      problems.push(`the property ${property.ident} still exists and is not in the recycle bin`);
+    }
+
+    const detachedFrom: SchemaEntityRef[] = [];
+    const notes: string[] = [];
+    for (const tag of listing) {
+      const now = after.tags.get(tag.id);
+      if (!now) continue;
+      const stillListed = now.propertyIds.includes(property.id);
+      if (tag.namespace === "built-in") {
+        if (stillListed) {
+          notes.push(
+            `The built-in tag "${tag.title}" still lists the deleted property. Built-in tags' ` +
+              `property lists are not rewritten here (that could detach Logseq's own ` +
+              `properties); the entry points at the recycled property, which list_tags does ` +
+              `not show.`
+          );
+        } else {
+          detachedFrom.push(refOf(now));
+        }
+        continue;
+      }
+      const issues = tagProblems(after, now, {
+        parents: { present: [], absent: [] },
+        properties: tag.propertyIds.filter((id) => id !== property.id),
+      });
+      if (stillListed) issues.unshift(`it still lists "${property.title}"`);
+      if (issues.length === 0) detachedFrom.push(refOf(now));
+      problems.push(...issues.map((issue) => `on tag "${tag.title}", ${issue}`));
+    }
+
+    if (problems.length > 0) {
+      throw readBackFailure(`Delete property "${property.title}"`, problems, method);
+    }
+
+    return {
+      property: toPropertyInfo(graph, property),
+      outcome: state === "erased" ? "erased" : "recycled",
+      removedValues: removed,
+      detachedFrom: detachedFrom.sort(byTitle),
+      notes,
+    };
+  } catch (error) {
+    annotate(
+      error,
+      [...(removed > 0 ? [`removed its values from ${removed} node(s)`] : []), ...done],
+      "Check the property with list_properties before retrying; removed values are not restored."
+    );
   }
 }

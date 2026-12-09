@@ -42,6 +42,7 @@ import {
   updateTagSchema,
   createPropertySchema,
   updatePropertySchema,
+  deletePropertySchema,
 } from "../validation/schema-schemas.js";
 
 describe("Validation Utilities", () => {
@@ -747,6 +748,14 @@ describe("Schema Schemas", () => {
     expect(
       updatePropertySchema.parse({ title: "memberOf", allowedTags: { set: [] } }).allowedTags
     ).toEqual({ set: [] });
+  });
+
+  it("requires a title for delete_property and takes a boolean force", () => {
+    expect(() => deletePropertySchema.parse({})).toThrow();
+    expect(() => deletePropertySchema.parse({ title: " " })).toThrow();
+    expect(() => deletePropertySchema.parse({ title: "memberOf", force: "true" })).toThrow();
+    expect(deletePropertySchema.parse({ title: " memberOf " })).toEqual({ title: "memberOf" });
+    expect(deletePropertySchema.parse({ title: "memberOf", force: true }).force).toBe(true);
   });
 });
 

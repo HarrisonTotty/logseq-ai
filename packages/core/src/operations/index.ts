@@ -7,7 +7,7 @@
  * - Journals (getToday, appendToToday, getRecentJournals)
  * - Link discovery (findRelatedPages, getBlockBacklinks)
  * - Templates (listTemplates, createPageFromTemplate, ...)
- * - Schema (listTags, createTag, listProperties, createProperty, ...)
+ * - Schema (listTags, createTag, listProperties, createProperty, deleteProperty, ...)
  *
  * @module
  */
@@ -44,6 +44,8 @@ import type {
   CreateSchemaPropertyOptions,
   UpdateSchemaPropertyOptions,
   UpdateSchemaPropertyResult,
+  DeleteSchemaPropertyOptions,
+  DeleteSchemaPropertyResult,
 } from "../types.js";
 
 import { LogseqOperations as BaseOperations } from "./base.js";
@@ -85,6 +87,7 @@ import {
   updateTag as _updateTag,
   createProperty as _createProperty,
   updateProperty as _updateProperty,
+  deleteProperty as _deleteProperty,
 } from "./schema.js";
 
 export {
@@ -341,5 +344,14 @@ export class LogseqOperations extends BaseOperations {
    */
   async updateProperty(options: UpdateSchemaPropertyOptions): Promise<UpdateSchemaPropertyResult> {
     return _updateProperty(this, options);
+  }
+
+  /**
+   * Deletes a user or plugin-namespace property after detaching it from its
+   * tags. Refused while nodes hold values for it, unless `force` removes them
+   * first.
+   */
+  async deleteProperty(options: DeleteSchemaPropertyOptions): Promise<DeleteSchemaPropertyResult> {
+    return _deleteProperty(this, options);
   }
 }

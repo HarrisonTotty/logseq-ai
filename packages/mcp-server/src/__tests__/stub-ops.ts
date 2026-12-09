@@ -185,6 +185,13 @@ export function makeStubOps(): StubOps {
     updateTag: vi.fn().mockResolvedValue(TAG),
     createProperty: vi.fn().mockResolvedValue(PROPERTY),
     updateProperty: vi.fn().mockResolvedValue({ property: PROPERTY, notes: [] }),
+    deleteProperty: vi.fn().mockResolvedValue({
+      property: PROPERTY,
+      outcome: "recycled",
+      removedValues: 0,
+      detachedFrom: [{ uuid: TAG.uuid, ident: TAG.ident, title: TAG.title }],
+      notes: [],
+    }),
   };
 
   return stub as unknown as StubOps;

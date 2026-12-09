@@ -352,6 +352,7 @@ the fix is to repair the page rather than write it again.
 | `update_tag` | Add or remove a tag's parents and attached properties, or change its description |
 | `create_property` | Create a user property with type, cardinality, allowed tags (node properties) and a description |
 | `update_property` | Change a property's description or allowed tags (`set`, or `add`/`remove`); change its type or cardinality only while no node holds a value |
+| `delete_property` | Delete a user or plugin-namespace property, detaching it from its tags first; refused for built-ins, and while any node holds a value unless `force` removes the values first |
 
 Tags and properties are resolved by title (case-insensitive), ident or uuid;
 an ambiguous title is refused, and when a user and a plugin-namespace entity
@@ -361,6 +362,10 @@ cannot change an existing user property's type or cardinality, so
 `update_property` does it by replacing the property - same title,
 description, allowed tags and tag attachments, but a new ident and uuid - and
 refuses while any node (recycled ones included) holds a value for it.
+`delete_property` reports whether Logseq moved the property to the recycle
+bin or erased it; while it sits in the bin, its title stays reserved. Built-in
+tags such as Task are not rewritten to detach it: Logseq's delete drops their
+entry, and the result says if one was left behind.
 
 #### Example: Creating Structured Content
 
