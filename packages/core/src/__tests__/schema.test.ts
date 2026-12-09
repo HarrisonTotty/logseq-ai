@@ -221,7 +221,11 @@ function fakeSchema(
       return count > 0 ? [[count]] : [];
     }
     if (query.includes("[:find ?t ?uuid ?ident ?title")) {
-      return tags.filter((t) => !t.deleted).map((t) => [t.id, t.uuid, t.ident, t.title]);
+      // Recycled tags are left out only if the query asks for that.
+      const liveOnly = query.includes("[?t :logseq.property/deleted-at _]");
+      return tags
+        .filter((t) => !(liveOnly && t.deleted))
+        .map((t) => [t.id, t.uuid, t.ident, t.title]);
     }
     if (query.includes("[:find ?p ?uuid ?ident ?title ?type ?cardinality")) {
       return properties

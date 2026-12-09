@@ -231,7 +231,7 @@ Shared library for Logseq API interactions. Used by both the MCP server and plug
 MCP server that exposes Logseq operations as tools for AI clients.
 
 **Features:**
-- 50 tools for comprehensive Logseq interaction
+- 52 tools for comprehensive Logseq interaction
 - Input validation with clear error messages (powered by Zod)
 - Proper error handling for Logseq API errors
 

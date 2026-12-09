@@ -399,6 +399,17 @@ Tags are dealt with before the delete:
   caller, so the tools refuse such targets and tags themselves (the built-in
   check is `:logseq.property/built-in?`) and read `:block/tags` back:
   `[:find ?t :where [?n :block/uuid #uuid "<uuid>"] [?n :block/tags ?t]]`.
+- **(source)** Before that write, `addBlockTag` runs a second check that
+  only notifies: `add-tag` → `<valid-tag?` → `:thread-api/validate-block-tag`
+  → `validate-unique-by-name-and-tags`, which refuses a tag that another live
+  page with the same title already has ("Another page named "Apple" already
+  exists for tags: #Fruit"). On failure it shows the notification and
+  returns nil without writing, so this too is caught only by the read-back.
+  For a page, `add_tags`' read-back error mentions it as a possible cause.
+  **Unverified:** the worker looks the node up as `[:block/uuid <db id>]`
+  with the numeric id `add-block-tag` passes, which may find nothing, in
+  which case the check never fires. The integration phase should add a tag
+  to one of two same-titled pages that another already carries.
 - **(source)** `removeBlockTag` retracts the one `:block/tags` datom
   (`batch-delete-property-value!`), after a validation that refuses removing
   tags from built-ins and removing private tags. Removing #Page is refused

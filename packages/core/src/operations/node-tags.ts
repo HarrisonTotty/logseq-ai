@@ -321,7 +321,29 @@ function inlineTagNotes(node: NodeEntity, removed: readonly TagRef[]): string[] 
 }
 
 /**
+ * Added to a page's failed tag read-back.
+ *
+ * @remarks
+ * Per the 2.0.4 source, `addBlockTag` first checks that no other live page
+ * with the same title already carries the new tag (pages may share a title
+ * only under different tags) and, if one does, skips the write and says so
+ * only in Logseq's UI. Whether the check fires for API calls is unverified:
+ * the worker looks the node up as `[:block/uuid <db id>]`, which may find
+ * nothing.
+ *
+ * @internal
+ */
+const TITLE_COLLISION_HINT =
+  "Logseq may skip a tag that another page with the same title already has (pages can " +
+  "share a title only under different tags); look for such a page with search_logseq.";
+
+/**
  * Adds or removes tags, then reads the node's tags back.
+ *
+ * @remarks
+ * When the read-back fails, `done` lists only the writes that read back,
+ * since every write reported success.
+ *
  * @internal
  */
 async function changeTags(
@@ -341,40 +363,34 @@ async function changeTags(
   const unchanged = tags.filter((tag) => before.has(tag.id) === adding);
   const method = adding ? "logseq.Editor.addBlockTag" : "logseq.Editor.removeBlockTag";
 
-  const done: string[] = [];
+  const step = (tag: TagRef): string => `${adding ? "added" : "removed"} "${tag.title}"`;
+  let done: string[] = [];
   try {
     for (const tag of pending) {
       if (adding) await ops.addTag(node.uuid, tag.uuid);
       else await ops.removeTag(node.uuid, tag.uuid);
-      done.push(`${adding ? "added" : "removed"} "${tag.title}"`);
+      done.push(step(tag));
     }
 
     const after = pending.length > 0 ? await readTagIds(ops, node.uuid) : before;
     const wrong = tags.filter((tag) => after.has(tag.id) !== adding);
     if (wrong.length > 0) {
-      throw readBackFailure(
+      done = pending.filter((tag) => after.has(tag.id) === adding).map(step);
+      const error = readBackFailure(
         `${adding ? "Adding" : "Removing"} tags ${adding ? "to" : "from"} ${describeNode(node)}`,
         [`it is ${adding ? "not" : "still"} tagged ${titlesOf(wrong)}`],
         method
       );
+      if (adding && node.kind === "page") error.message += ` ${TITLE_COLLISION_HINT}`;
+      throw error;
     }
-
-    const notes: string[] = [];
-    if (pending.length === 0) {
-      notes.push(
-        adding
-          ? `Nothing needed to change: the ${node.kind} already has every tag asked for.`
-          : `Nothing needed to change: the ${node.kind} has none of the tags asked for.`
-      );
-    }
-    if (!adding) notes.push(...inlineTagNotes(node, pending));
 
     return {
       node: { uuid: node.uuid, title: node.title, kind: node.kind },
       changed: pending.map(refOf),
       unchanged: unchanged.map(refOf),
       tags: visibleTags(after, index),
-      notes,
+      notes: adding ? [] : inlineTagNotes(node, pending),
     };
   } catch (error) {
     annotate(error, done, `Check the ${node.kind}'s tags before retrying.`);

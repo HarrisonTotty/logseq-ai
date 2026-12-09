@@ -930,13 +930,12 @@ describe("Schema handlers", () => {
       node: { uuid: BLOCK.uuid, title: "a block", kind: "block" },
       changed: [],
       unchanged: [{ uuid: TAG.uuid, ident: TAG.ident, title: "Person" }],
-      notes: ["Nothing needed to change: the block already has every tag asked for."],
     });
     const text = await callText(ops, "add_tags", { target: BLOCK.uuid, tags: ["Person"] });
 
-    expect(text).toContain(`ℹ️ Nothing changed on block ${BLOCK.uuid}`);
-    expect(text).toContain("Already tagged: Person");
-    expect(text).toContain("⚠️ Nothing needed to change");
+    expect(text).toBe(
+      `ℹ️ Nothing changed on block ${BLOCK.uuid}\nAlready tagged: Person\nTags now: Person`
+    );
   });
 
   it("maps remove_tags and reports removed, missing and inline tags", async () => {

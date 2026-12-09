@@ -29,7 +29,9 @@ interface FakeNode {
   pageId?: number;
 }
 
-const uuidFor = (id: number): string => `00000000-0000-4000-8000-${String(id).padStart(12, "0")}`;
+// Hex letters in every uuid, so that a test passing one upper-cased checks
+// that it is lower-cased before use.
+const uuidFor = (id: number): string => `aaaaaaaa-bbbb-4ccc-8ddd-${String(id).padStart(12, "0")}`;
 
 const PAGE_CLASS = 1;
 const TAG_CLASS = 2;
@@ -97,39 +99,60 @@ function fakeGraph(
   const tagByUuid = (uuid: unknown) => tags.find((t) => t.uuid === uuid);
   const uuidIn = (query: string) => /#uuid "([^"]+)"/.exec(query)?.[1];
 
+  // The answers below depend on the clauses the query really has, so a test
+  // fails when a recycle-bin or built-in clause goes missing.
+  const binds = (query: string, attribute: string, variable: string) =>
+    query
+      .split("\n")
+      .some(
+        (line) =>
+          line.includes("(get-else $ ") && line.includes(` ${attribute} false) ?${variable}]`)
+      );
+  /** The built-in and deleted columns, each set only if the query binds it. */
+  const flags = (query: string, entity: { builtIn?: boolean; deleted?: boolean }) => [
+    binds(query, ":logseq.property/built-in?", "built-in") ? (entity.builtIn ?? false) : false,
+    binds(query, ":logseq.property/deleted-at", "deleted") && entity.deleted
+      ? 1765000000000
+      : false,
+  ];
+  const tagEntity = (t: FakeTag) => ({
+    builtIn: t.ident.startsWith(":logseq."),
+    deleted: t.deleted ?? false,
+  });
+
   const runQuery = (query: string): unknown[][] => {
     if (query.includes("[:find ?t ?uuid ?ident ?title")) {
-      return tags.filter((t) => !t.deleted).map((t) => [t.id, t.uuid, t.ident, t.title]);
+      const liveOnly = query.includes("[?t :logseq.property/deleted-at _]");
+      return tags
+        .filter((t) => !(liveOnly && t.deleted))
+        .map((t) => [t.id, t.uuid, t.ident, t.title]);
     }
     if (query.includes("[:find ?e ?title ?name ?built-in ?deleted")) {
       const node = nodeByUuid(uuidIn(query));
       const tag = tagByUuid(uuidIn(query));
-      if (tag) return [[tag.id, tag.title, tag.title.toLowerCase(), false, false]];
+      if (tag)
+        return [[tag.id, tag.title, tag.title.toLowerCase(), ...flags(query, tagEntity(tag))]];
       if (!node) return [];
-      return [
-        [
-          node.id,
-          node.title,
-          node.name ?? "",
-          node.builtIn ?? false,
-          node.deleted ? 1765000000000 : false,
-        ],
-      ];
+      return [[node.id, node.title, node.name ?? "", ...flags(query, node)]];
     }
     if (query.includes("[:find ?pg")) {
+      // The block's page; if the query keeps only recycled pages, only when
+      // it is recycled.
       const node = nodeByUuid(uuidIn(query));
       const onPage = nodes.find((n) => n.id === node?.pageId);
-      return onPage?.deleted ? [[onPage.id]] : [];
+      if (!onPage) return [];
+      const recycledOnly = query.includes("[?pg :logseq.property/deleted-at _]");
+      return !recycledOnly || onPage.deleted ? [[onPage.id]] : [];
     }
     if (query.includes("[:find ?p ?uuid ?title ?built-in ?deleted")) {
       const name = /\[\?p :block\/name "((?:[^"\\]|\\.)*)"\]/.exec(query)?.[1];
       return [
         ...nodes
           .filter((n) => n.name !== undefined && n.name === name)
-          .map((n) => [n.id, n.uuid, n.title, n.builtIn ?? false, n.deleted ? 1765 : false]),
+          .map((n) => [n.id, n.uuid, n.title, ...flags(query, n)]),
         ...tags
           .filter((t) => t.title.toLowerCase() === name)
-          .map((t) => [t.id, t.uuid, t.title, t.ident.startsWith(":logseq."), false]),
+          .map((t) => [t.id, t.uuid, t.title, ...flags(query, tagEntity(t))]),
       ];
     }
     if (query.includes("[?n :block/tags ?t]")) {
@@ -264,27 +287,25 @@ describe("LogseqOperations add/remove tags", () => {
     });
 
     it("tags a block by uuid, given in any case or as ((uuid))", async () => {
+      const text = `met [[${uuidFor(100)}]]`;
       const fake = use(
-        fakeGraph({
-          tags: [person],
-          nodes: [
-            page("Notes", 100),
-            block("met [[00000000-0000-4000-8000-000000000100]]", 101, 100),
-          ],
-        })
+        fakeGraph({ tags: [person], nodes: [page("Notes", 100), block(text, 101, 100)] })
       );
+      const upper = uuidFor(101).toUpperCase();
+      expect(upper).not.toBe(uuidFor(101));
 
-      const result = await ops.addTags({
-        target: `((${uuidFor(101).toUpperCase()}))`,
-        tags: ["Person"],
-      });
+      const result = await ops.addTags({ target: `((${upper}))`, tags: ["Person"] });
 
+      // Logseq stores uuids lower-cased and compares them as strings, so the
+      // write and both reads of the node's tags must use the stored form.
       expect(fake.called("addBlockTag")[0]?.args).toEqual([uuidFor(101), person.uuid]);
-      expect(result.node).toEqual({
-        uuid: uuidFor(101),
-        title: "met [[00000000-0000-4000-8000-000000000100]]",
-        kind: "block",
-      });
+      const tagReads = fake.calls
+        .filter((c) => c.method === "logseq.DB.datascriptQuery")
+        .map((c) => String(c.args[0]))
+        .filter((query) => query.includes("[?n :block/tags ?t]"));
+      expect(tagReads).toHaveLength(2);
+      for (const query of tagReads) expect(query).toContain(`#uuid "${uuidFor(101)}"`);
+      expect(result.node).toEqual({ uuid: uuidFor(101), title: text, kind: "block" });
       expect(result.tags.map((t) => t.title)).toEqual(["Person"]);
     });
 
@@ -312,7 +333,7 @@ describe("LogseqOperations add/remove tags", () => {
       expect(result.notes).toEqual([]);
     });
 
-    it("writes nothing and says so when every tag is already there", async () => {
+    it("writes nothing when every tag is already there", async () => {
       const fake = use(
         fakeGraph({
           tags: [person],
@@ -324,9 +345,9 @@ describe("LogseqOperations add/remove tags", () => {
 
       expect(fake.writes()).toEqual([]);
       expect(result.changed).toEqual([]);
-      expect(result.notes).toEqual([
-        "Nothing needed to change: the page already has every tag asked for.",
-      ]);
+      expect(result.unchanged.map((t) => t.title)).toEqual(["Person"]);
+      // An empty `changed` already says it; a note would only repeat it.
+      expect(result.notes).toEqual([]);
     });
 
     it("refuses unknown tags, naming every one, before writing anything", async () => {
@@ -513,9 +534,13 @@ describe("LogseqOperations add/remove tags", () => {
         .addTags({ target: "John Doe", tags: ["Person", "Engineer"] })
         .catch((e: unknown) => e);
 
+      const message = (error as Error).message;
       expect(error).toBeInstanceOf(LogseqApiError);
-      expect((error as Error).message).toContain('it is not tagged "Engineer"');
-      expect((error as Error).message).toContain('Already done before this failed: added "Person"');
+      expect(message).toContain('it is not tagged "Engineer"');
+      expect(message).toContain("another page with the same title already has");
+      // Only the write that read back counts as done.
+      expect(message).toContain('Already done before this failed: added "Person".');
+      expect(message).not.toContain('added "Engineer"');
       expect(fake.nodes[0]?.tagIds).toEqual([PAGE_CLASS, 10]);
     });
 
@@ -572,15 +597,15 @@ describe("LogseqOperations add/remove tags", () => {
       expect(fake.nodes[0]?.tagIds).toEqual([PAGE_CLASS, 11]);
     });
 
-    it("writes nothing and says so when the node has none of the tags", async () => {
+    it("writes nothing when the node has none of the tags", async () => {
       const fake = use(fakeGraph({ tags: [person], nodes: [page("John Doe", 100)] }));
 
       const result = await ops.removeTags({ target: "John Doe", tags: ["Person"] });
 
       expect(fake.writes()).toEqual([]);
-      expect(result.notes).toEqual([
-        "Nothing needed to change: the page has none of the tags asked for.",
-      ]);
+      expect(result.changed).toEqual([]);
+      expect(result.unchanged.map((t) => t.title)).toEqual(["Person"]);
+      expect(result.notes).toEqual([]);
     });
 
     it("refuses to remove a structural tag such as Page", async () => {
@@ -608,6 +633,7 @@ describe("LogseqOperations add/remove tags", () => {
 
     it("warns when a block's text still carries a removed tag inline", async () => {
       const text = `review the plan #[[${person.uuid.toUpperCase()}]] with [[${uuidFor(100)}]]`;
+      expect(text).not.toContain(person.uuid);
       use(
         fakeGraph({
           tags: [person, engineer],
@@ -655,6 +681,8 @@ describe("LogseqOperations add/remove tags", () => {
 
       expect(error).toBeInstanceOf(LogseqApiError);
       expect((error as Error).message).toContain('it is still tagged "Person"');
+      expect((error as Error).message).not.toContain("Already done");
+      expect((error as Error).message).not.toContain("same title");
       expect((error as LogseqApiError).method).toBe("logseq.Editor.removeBlockTag");
     });
   });
