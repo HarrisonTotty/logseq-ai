@@ -18,7 +18,11 @@ describe("LogseqClient", () => {
 
   beforeEach(() => {
     // Zero base delay keeps the retry path exercised without real backoff waits.
-    client = new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 });
+    client = new LogseqClient({
+      baseUrl: "http://localhost:12315",
+      retryBaseDelayMs: 0,
+      minRequestIntervalMs: 0,
+    });
     originalFetch = global.fetch;
   });
 
@@ -374,7 +378,12 @@ describe("retry", () => {
   let originalFetch: typeof global.fetch;
 
   const makeClient = (maxRetries = 2) =>
-    new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0, maxRetries });
+    new LogseqClient({
+      baseUrl: "http://localhost:12315",
+      retryBaseDelayMs: 0,
+      maxRetries,
+      minRequestIntervalMs: 0,
+    });
 
   beforeEach(() => {
     originalFetch = global.fetch;
@@ -479,6 +488,8 @@ describe("retry", () => {
       baseUrl: "http://localhost:12315",
       retryBaseDelayMs: 10,
       retryMaxDelayMs: 15,
+      // Pacing would add its own wait between attempts; measure backoff alone.
+      minRequestIntervalMs: 0,
     });
 
     const start = Date.now();
@@ -495,7 +506,11 @@ describe("retry", () => {
 // may still commit. Everything downstream keys off these two signals.
 describe("timeouts", () => {
   let originalFetch: typeof global.fetch;
-  const client = new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 });
+  const client = new LogseqClient({
+    baseUrl: "http://localhost:12315",
+    retryBaseDelayMs: 0,
+    minRequestIntervalMs: 0,
+  });
 
   beforeEach(() => {
     originalFetch = global.fetch;

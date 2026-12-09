@@ -270,6 +270,7 @@ Add to your MCP configuration:
 | `LOGSEQ_API_URL` | `http://localhost:12315` | Base URL of the Logseq HTTP API server |
 | `LOGSEQ_API_TOKEN` | _(none)_ | Authorization token |
 | `LOGSEQ_MAX_RETRIES` | `2` | Retries for transient failures; `0` disables them |
+| `LOGSEQ_MIN_REQUEST_INTERVAL_MS` | `100` | Minimum milliseconds between the starts of two API requests; `0` disables pacing |
 
 The client retries transient failures with exponential backoff and jitter.
 Connection failures are retried for any call, since the request never reached
@@ -285,6 +286,17 @@ two. Where a cheap read-back exists, the error says what is actually there
 ("a page titled X now exists…", "2 blocks with this exact text are already on
 Y…"). A tree write that fails partway names the blocks that already landed, so
 the fix is to repair the page rather than write it again.
+
+Requests are also paced. Logseq's HTTP server forwards every request straight
+to the app window with no queue of its own, so a burst of tool calls makes
+Logseq sluggish. The client therefore starts requests at least
+`LOGSEQ_MIN_REQUEST_INTERVAL_MS` apart (at most ten a second by default). The
+limit holds across concurrent tool calls, which queue in arrival order, and it
+applies to retries as well: a retry waits out its backoff and then takes its
+turn. Time spent queued does not count towards the request timeout. The limit
+is per server process: several AI clients that each start their own server are
+paced independently. Library users set the same limit, per `LogseqClient`, with
+the `minRequestIntervalMs` option.
 
 #### Available Tools
 

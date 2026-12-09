@@ -9,6 +9,7 @@ import type {
   ApiResponse,
 } from "./types.js";
 import { LogseqConnectionError } from "./errors.js";
+import { RequestGate, normalizeRequestInterval } from "./request-gate.js";
 
 /**
  * Re-wraps a failed response so it can be returned under a different data type.
@@ -249,6 +250,7 @@ export class LogseqClient {
   private maxRetries: number;
   private retryBaseDelayMs: number;
   private retryMaxDelayMs: number;
+  private requestGate: RequestGate;
 
   /**
    * @param config - Configuration options
@@ -258,6 +260,8 @@ export class LogseqClient {
    * @param config.maxRetries - Retries for transient failures (default: 2)
    * @param config.retryBaseDelayMs - Backoff base delay (default: 250)
    * @param config.retryMaxDelayMs - Backoff delay ceiling (default: 4000)
+   * @param config.minRequestIntervalMs - Minimum spacing between request starts
+   *   (default: 100; `0` disables it)
    */
   constructor(config: LogseqClientConfig = {}) {
     this.baseUrl = config.baseUrl ?? "http://localhost:12315";
@@ -265,6 +269,7 @@ export class LogseqClient {
     this.maxRetries = Math.max(0, config.maxRetries ?? 2);
     this.retryBaseDelayMs = config.retryBaseDelayMs ?? 250;
     this.retryMaxDelayMs = config.retryMaxDelayMs ?? 4_000;
+    this.requestGate = new RequestGate(normalizeRequestInterval(config.minRequestIntervalMs));
     if (config.token !== undefined) {
       this.token = config.token;
     }
@@ -289,9 +294,16 @@ export class LogseqClient {
    *
    * When a call does fail, `errorDetails.attempts` records how many attempts it
    * survived.
+   *
+   * Every attempt, retries included, first waits its turn at the client's
+   * request gate (`minRequestIntervalMs`), so concurrent calls and retries
+   * alike start at least that far apart. A retry sleeps its backoff delay and
+   * then queues for a turn like any other request. The wait is not part of
+   * `timeoutMs`, which only starts once the request is sent.
    */
   async call<T>(method: string, args: unknown[] = []): Promise<ApiResponse<T>> {
     for (let attempt = 1; ; attempt++) {
+      await this.requestGate.acquire();
       const result = await this.attempt<T>(method, args);
       if (result.success) return result;
 

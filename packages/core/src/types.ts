@@ -105,6 +105,19 @@ export interface LogseqClientConfig {
   retryBaseDelayMs?: number;
   /** Ceiling for a single backoff delay in milliseconds (default: 4000). */
   retryMaxDelayMs?: number;
+  /**
+   * Minimum time between the starts of two requests, in milliseconds
+   * (default: 100). `0` disables pacing.
+   *
+   * @remarks
+   * Logseq's HTTP server forwards every request straight to the app window
+   * with no queue of its own, so a burst of calls all lands on the app at once
+   * and it slows down. The interval is enforced per client across all
+   * concurrent callers, and applies to retry attempts too. Time spent waiting
+   * for a turn does not count towards `timeoutMs`. A negative value is
+   * treated as `0`; a non-finite one falls back to the default.
+   */
+  minRequestIntervalMs?: number;
 }
 
 /**
