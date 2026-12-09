@@ -9,8 +9,10 @@
 import { describe, it, expect } from "vitest";
 import {
   LogseqApiError,
+  LogseqClient,
   LogseqIndeterminateWriteError,
   LogseqNotFoundError,
+  LogseqOperations,
   LogseqValidationError,
 } from "@logseq-ai/core";
 import { handleToolCall } from "../handlers/index.js";
@@ -56,6 +58,51 @@ describe("Page handlers", () => {
     expect(ops.getBlock).toHaveBeenCalledWith(BLOCK.uuid, { includeChildren: true });
     expect(ops.renderBlocks).toHaveBeenCalledWith([BLOCK], { includeUuids: true });
     expect(text).toContain(`((${BLOCK.uuid}))`);
+  });
+
+  // find_blocks and search_logseq hand out value blocks' uuids. Rendering
+  // runs for real here: the stub's canned text would hide a dropped root.
+  it("renders a property value block and the blocks under it in get_block", async () => {
+    const VALUE_UUID = "6a679000-0000-4000-8000-000000000006";
+    const CHILD_UUID = "6a679000-0000-4000-8000-000000000021";
+    const originalFetch = global.fetch;
+    global.fetch = (async (_url: string, options?: RequestInit) => {
+      const { method } = JSON.parse(options?.body as string) as { method: string };
+      const answers: Record<string, unknown> = {
+        "logseq.Editor.checkCurrentIsDbGraph": true,
+        "logseq.Editor.getBlock": {
+          id: 22,
+          uuid: VALUE_UUID,
+          title: "Room 4",
+          parent: 20,
+          ":logseq.property/created-from-property": {
+            id: 901,
+            title: "Location",
+            ident: ":user.property/location-L1",
+          },
+          children: [{ id: 23, uuid: CHILD_UUID, title: "child of value block", parent: 22 }],
+        },
+      };
+      return new Response(JSON.stringify(answers[method] ?? null), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const ops = new LogseqOperations(
+        new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 })
+      );
+      const result = await handleToolCall(ops, "get_block", { uuid: VALUE_UUID });
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0]?.text).toBe(
+        [
+          'Value of the "Location" property:',
+          `- Room 4 ((${VALUE_UUID}))`,
+          `  - child of value block ((${CHILD_UUID}))`,
+        ].join("\n")
+      );
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 
   it("honours includeChildren=false in get_block", async () => {

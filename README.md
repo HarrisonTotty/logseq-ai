@@ -460,10 +460,16 @@ Page properties come first under `Properties:` (a page with none renders as
 the outline alone, as before). A block's own properties follow its line,
 prefixed with `·` and never bulleted, so they cannot be mistaken for child
 blocks; further lines of a multi-line value start with `|`. A text value can
-have child blocks of its own: they are listed, bulleted and with their uuids
-under `includeUuids`, under the value's `·` line (each value gets its own line
-when several values of one property have some). A page property's value has no
-block line to sit under, so its `·` line and blocks open the outline. Links to
+have child blocks of its own: page reads list them, bulleted and with their
+uuids under `includeUuids`, under the value's `·` line (each value gets its own
+line when several values of one property have some). A page property's value
+has no block line to sit under, so its `·` line and blocks open the outline.
+`get_block` does not return blocks written under its block's values, because
+Logseq's `getBlock` leaves value blocks and what sits under them out of a
+block's children; read them with `get_page`. Given a value's own uuid (which
+`find_blocks` and `search_logseq` can return), `get_block` shows that value as
+a block with the blocks under it, after a line such as
+`Value of the "Location" property:`. Links to
 pages and other nodes render as `[[Title]]`, and `date`
 properties as links to their journal page (`[[Dec 9th, 2026]]`); deadlines and
 scheduled dates show as `YYYY-MM-DD`, or UTC `YYYY-MM-DDTHH:MMZ` when a time is

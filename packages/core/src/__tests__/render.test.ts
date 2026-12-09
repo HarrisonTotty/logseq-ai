@@ -6,6 +6,7 @@ import {
   contentBlocks,
   describeChoices,
   describeProperties,
+  describeValueRoots,
   flattenBlocks,
   formatProperty,
   formatRenderedPage,
@@ -14,6 +15,7 @@ import {
   propertiesByTitle,
   propertyLines,
   splitPropertyValueBlocks,
+  valueBlockAsRoot,
   type PropertyHolder,
 } from "../operations/render.js";
 
@@ -466,6 +468,102 @@ describe("describeChoices", () => {
 
   it("returns nothing when there are no choices", () => {
     expect(describeChoices(new Map())).toBeUndefined();
+  });
+});
+
+// get_block on a value's uuid makes the value block the root of a render.
+describe("valueBlockAsRoot", () => {
+  it("drops the value markers and keeps the rest, without touching the input", () => {
+    const child: Block = { id: 3, uuid: "c", title: "Under the value" };
+    const value: Block = {
+      id: 2,
+      uuid: "v",
+      title: "Room 4",
+      properties: { [FROM]: { id: 9 }, ":user.property/note-N1": "kept" },
+      children: [child],
+    };
+
+    const root = valueBlockAsRoot(value);
+
+    expect(root).toEqual({
+      id: 2,
+      uuid: "v",
+      title: "Room 4",
+      properties: { ":user.property/note-N1": "kept" },
+      children: [child],
+    });
+    expect(isPropertyValueBlock(root)).toBe(false);
+    expect(isPropertyValueBlock(value)).toBe(true);
+  });
+
+  it("gives a number value its number as text and a choice no markers", () => {
+    const root = valueBlockAsRoot({
+      id: 4,
+      uuid: "c4",
+      title: "",
+      properties: {
+        [FROM]: { id: 1 },
+        ":block/closed-value-property": { id: 1 },
+        ":logseq.property/value": 3,
+      },
+    });
+
+    expect(root.title).toBe("3");
+    expect(root.properties).toEqual({ ":logseq.property/value": 3 });
+    expect(isPropertyValueBlock(root)).toBe(false);
+  });
+});
+
+describe("describeValueRoots", () => {
+  const plain: Block = { id: 1, uuid: "p", title: "Not a value" };
+
+  it("names the property from getBlock's summary without a query", async () => {
+    const { run, queries } = fakeQueries([], []);
+    const value: Block = {
+      id: 2,
+      uuid: "v",
+      title: "Room 4",
+      properties: { [FROM]: { id: 9, title: "Location", ident: ":user.property/location-L1" } },
+    };
+
+    const intros = await describeValueRoots(run, [plain, value]);
+
+    expect([...intros]).toEqual([[2, 'Value of the "Location" property:']]);
+    expect(queries).toHaveLength(0);
+  });
+
+  it("looks up properties that arrive as refs, in one query", async () => {
+    const { run, queries } = fakeQueries(
+      [],
+      [
+        [{ id: 9, ident: ":user.property/location-L1", title: "Location" }],
+        // No title: the ident's name part stands in.
+        [{ id: 7, ident: ":logseq.property/status" }],
+      ]
+    );
+    const blocks: Block[] = [
+      { id: 2, uuid: "v", title: "Room 4", properties: { [FROM]: { id: 9 } } },
+      {
+        id: 3,
+        uuid: "c",
+        title: "Todo",
+        properties: { [FROM]: 7, ":block/closed-value-property": { id: 7 } },
+      },
+      { id: 4, uuid: "u", title: "Orphan", properties: { [FROM]: { id: 8 } } },
+    ];
+
+    const intros = await describeValueRoots(run, blocks);
+
+    expect(intros.get(2)).toBe('Value of the "Location" property:');
+    expect(intros.get(3)).toBe('Choice of the "status" property:');
+    expect(intros.get(4)).toBe("Property value:");
+    expect(queries).toHaveLength(1);
+  });
+
+  it("costs nothing when no root is a value", async () => {
+    const { run, queries } = fakeQueries([], []);
+    expect(await describeValueRoots(run, [plain])).toEqual(new Map());
+    expect(queries).toHaveLength(0);
   });
 });
 

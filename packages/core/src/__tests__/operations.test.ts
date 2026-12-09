@@ -696,6 +696,137 @@ describe("LogseqOperations", () => {
       );
     });
 
+    // find_blocks and search_logseq return value blocks' uuids, and get_block
+    // on one hands renderBlocks the value block itself as the root. getBlock
+    // follows :block/_parent, which keeps the content blocks under a value.
+    describe("a value block as the root", () => {
+      const R = {
+        child: "6a679000-0000-4000-8000-000000000021",
+        grandchild: "6a679000-0000-4000-8000-000000000022",
+      };
+      const LOCATION_SUMMARY = {
+        id: 901,
+        uuid: "6a679000-0000-4000-8000-000000000901",
+        title: "Location",
+        ident: LOCATION,
+        name: "location",
+      };
+
+      /** The Location value of the weekly sync, as getBlock sends it. */
+      function roomValue(from: unknown) {
+        return {
+          id: 22,
+          uuid: P.roomValue,
+          title: "Room 4",
+          parent: 20,
+          page: 1,
+          [FROM]: from,
+          children: [
+            {
+              id: 23,
+              uuid: R.child,
+              title: "child of value block",
+              parent: 22,
+              [ATTENDEE]: [{ id: 600, uuid: P.alice, title: "Alice", name: "alice" }],
+              children: [{ id: 25, uuid: R.grandchild, title: "grandchild", parent: 23 }],
+            },
+          ],
+        };
+      }
+
+      const EXPECTED_ROOT = [
+        'Value of the "Location" property:',
+        `- Room 4 ((${P.roomValue}))`,
+        `  - child of value block ((${R.child}))`,
+        "    · Attendee: [[Alice]]",
+        `    - grandchild ((${R.grandchild}))`,
+      ].join("\n");
+
+      /** Renders what getBlock returns for the value block, as get_block does. */
+      async function renderFetched(): Promise<string> {
+        const fetched = await ops.getBlock(P.roomValue, { includeChildren: true });
+        return ops.renderBlocks(fetched ? [fetched] : [], { includeUuids: true });
+      }
+
+      it("prints it as a block with its uuid and children, naming its property", async () => {
+        const { fetchImpl, calls } = stubFetch({
+          "logseq.Editor.getBlock": roomValue(LOCATION_SUMMARY),
+          "logseq.DB.datascriptQuery": propertyQueries(),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        expect(await renderFetched()).toBe(EXPECTED_ROOT);
+        // getBlock's summary names the property; only the child's attendee
+        // needs the usual schema and entity lookups.
+        expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(2);
+      });
+
+      it("looks the property up when it arrives as a bare ref", async () => {
+        const { fetchImpl } = stubFetch({
+          "logseq.Editor.getBlock": roomValue({ id: 901 }),
+          "logseq.DB.datascriptQuery": (args: unknown[]) => {
+            const query = String(args[0]);
+            if (query.includes(":logseq.property/type")) return schemaRows;
+            if (query.includes("ground")) return [...entityRows, [LOCATION_SUMMARY]];
+            return [];
+          },
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        expect(await renderFetched()).toBe(EXPECTED_ROOT);
+      });
+
+      it("still prints it when its property cannot be named", async () => {
+        const { fetchImpl } = stubFetch({
+          "logseq.Editor.getBlock": roomValue({ id: 901 }),
+          "logseq.DB.datascriptQuery": propertyQueries(),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        expect(await renderFetched()).toBe(
+          EXPECTED_ROOT.replace('Value of the "Location" property:', "Property value:")
+        );
+      });
+
+      it("shows a number value's number as its text", async () => {
+        const { fetchImpl } = stubFetch({
+          "logseq.Editor.getBlock": {
+            id: 30,
+            uuid: P.email,
+            title: "",
+            [FROM]: { id: 905, title: "Estimate", ident: ":user.property/estimate-E1" },
+            ":logseq.property/value": 3,
+          },
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const fetched = await ops.getBlock(P.email);
+        expect(await ops.renderBlocks(fetched ? [fetched] : [], { includeUuids: true })).toBe(
+          ['Value of the "Estimate" property:', `- 3 ((${P.email}))`].join("\n")
+        );
+      });
+
+      it("still splits value blocks below the root", async () => {
+        const value = roomValue(LOCATION_SUMMARY);
+        const child = value.children[0] as Record<string, unknown>;
+        child["children"] = [
+          { id: 26, uuid: P.projector, title: "Projector", [FROM]: { id: 901 }, parent: 23 },
+        ];
+        child[LOCATION] = { id: 26 };
+        const { fetchImpl } = stubFetch({
+          "logseq.Editor.getBlock": value,
+          "logseq.DB.datascriptQuery": propertyQueries(),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const text = await renderFetched();
+
+        expect(text).toContain(`  - child of value block ((${R.child}))\n    · Attendee`);
+        expect(text).toContain("    · Location: Projector");
+        expect(text).not.toContain(P.projector);
+      });
+    });
+
     // A property's closed-value choices are value entities on its own page.
     it("lists a property's choices as a property of its page, not as blocks", async () => {
       const { fetchImpl } = stubFetch({

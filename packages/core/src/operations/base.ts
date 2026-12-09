@@ -72,12 +72,14 @@ import {
   contentBlocks,
   describeChoices,
   describeProperties,
+  describeValueRoots,
   formatProperty,
   formatRenderedPage,
   isPropertyValueBlock,
   propertiesByTitle,
   propertyLines,
   splitPropertyValueBlocks,
+  valueBlockAsRoot,
 } from "./render.js";
 
 /**
@@ -545,25 +547,37 @@ export class LogseqOperations {
    *
    * A block's properties follow its line as `· Title: value`, indented like
    * its children but never bulleted, so they cannot be mistaken for child
-   * blocks. Property value blocks in the tree are rendered as those values,
-   * not as blocks; child blocks written under a value are listed under its
-   * `·` line.
+   * blocks. Property value blocks under the roots are rendered as those
+   * values, not as blocks; child blocks written under a value are listed
+   * under its `·` line.
+   *
+   * The roots themselves are always rendered: they are what the caller asked
+   * for. A root that is a value block (`get_block` on a value's uuid, which
+   * `find_blocks` and `search_logseq` return) prints as a block - its text,
+   * uuid and the blocks written under it - after a line naming its property,
+   * e.g. `Value of the "Location" property:`.
    */
   async renderBlocks(blocks: Block[], options?: { includeUuids?: boolean }): Promise<string> {
-    const split = splitPropertyValueBlocks(blocks);
+    const runQuery = (query: string) => this.query(query);
+    const intros = await describeValueRoots(runQuery, blocks);
+    const roots = blocks.map((block) => (intros.has(block.id) ? valueBlockAsRoot(block) : block));
+    const split = splitPropertyValueBlocks(roots);
     const described = await describeProperties(
-      (query) => this.query(query),
+      runQuery,
       contentBlocks(split),
       split.values,
       split.valueChildren
     );
-    return this.resolveRefTitles(
-      this.blocksToText(split.content, 0, {
-        ...options,
-        properties: described,
-        valueChildren: split.valueChildren,
+    const textOptions = { ...options, properties: described, valueChildren: split.valueChildren };
+    const text = split.content
+      .map((root) => {
+        const outline = this.blocksToText([root], 0, textOptions);
+        const intro = intros.get(root.id);
+        return intro === undefined ? outline : [intro, outline].filter(Boolean).join("\n");
       })
-    );
+      .filter(Boolean)
+      .join("\n");
+    return this.resolveRefTitles(text);
   }
 
   /**

@@ -160,15 +160,34 @@ describe("Read tool descriptions", () => {
   );
 
   it.each(["get_page", "get_block", "get_page_with_context"])(
-    "tells callers how %s lays out multi-line values and blocks under a value",
+    "tells callers how %s lays out multi-line values",
     (name) => {
       const description = tools.find((t) => t.name === name)?.description ?? "";
       expect(description).toContain("start with '|'");
+    }
+  );
+
+  it.each(["get_page", "get_page_with_context"])(
+    "tells callers that %s lists blocks under a value",
+    (name) => {
+      const description = tools.find((t) => t.name === name)?.description ?? "";
       expect(description).toMatch(
         /Blocks written under a text value are listed under its '·' line/
       );
     }
   );
+
+  // Logseq's getBlock leaves value blocks and their subtrees out of a block's
+  // children, so get_block must not promise what it never receives.
+  it("tells get_block callers that blocks under a value need get_page", () => {
+    const description = tools.find((t) => t.name === "get_block")?.description ?? "";
+    expect(description).not.toMatch(/listed under its '·' line/);
+    expect(description).toMatch(
+      /Blocks written under one of the block's text values are not returned by get_block; read them with get_page/
+    );
+    expect(description).toContain("uuid of a property value");
+    expect(description).toContain("naming its property");
+  });
 
   // Journals return JSON; their page properties sit beside the outline.
   it.each(["get_today", "get_recent_journals"])(

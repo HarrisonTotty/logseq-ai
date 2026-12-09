@@ -474,8 +474,14 @@ Different read paths treat these differently:
   value have the value block as `:block/parent`, no `created-from-property`,
   and come back from `getPageBlocksTree` nested under the value block. They
   are ordinary, editable content.
-- **`getBlock` with `includeChildren` leaves them out** (`direct-child-blocks`
-  removes them), but the block's own values are still on the block.
+- **`getBlock` with `includeChildren` leaves them out**, and with them every
+  block written under a value: Logseq's child lookups drop anything with
+  `created-from-property` (`direct-child-blocks` in the worker, and
+  `:block/_parent` in `entity-plus`, which `get-block-and-children-aux` and
+  `get-block-children-ids` follow; only `:block/_raw-parent` keeps them). The
+  block's own values are still on the block. `getBlock` on a value block's own
+  uuid returns the value block with the blocks under it, since those carry no
+  `created-from-property`.
 
 The holder carries each value as an attribute keyed by the property's ident.
 How a ref value is serialized depends on the endpoint:
@@ -502,8 +508,13 @@ in a `Properties:` section, a block's under its line as `· Title: value`, with
 continuation lines of a multi-line value marked `|`. Blocks under a value block
 stay in the outline, under the `·` line of the value they belong to (one line
 per value when several of a property's values have some); a page property's
-`·` line and its blocks open the outline. `get_block` has none to show:
-`direct-child-blocks` drops value blocks with their subtrees. User
+`·` line and its blocks open the outline. `get_block` does not receive them,
+as above, so its tool description sends callers to `get_page` for them.
+`renderBlocks` never drops the roots it is given: a root that is a value block
+(`get_block` on a value's uuid, which `find_blocks` and `search_logseq` can
+return) prints as a block with its uuid and the blocks under it, after a line
+naming the property (`Value of the "Location" property:`), read from the
+property summary `getBlock` sends or else looked up by id. User
 and plugin properties are shown, plus the built-ins people edit - tags (minus
 kind tags such as `Page`/`Journal` and tags with
 `:logseq.property.class/hide-from-node`), alias, status, priority, deadline,

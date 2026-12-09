@@ -47,12 +47,35 @@ const propertiesSchema = {
  * Shared so every tool that returns an outline says the same thing. The
  * marker matters: without it a block's properties read as its children.
  */
-const BLOCK_PROPERTIES_NOTE =
+const PROPERTY_LINES_NOTE =
   "A block's own properties (e.g. a meeting's attendees, a task's status and deadline) " +
   "appear on the lines right under it, indented and prefixed with '·' - they belong to that " +
-  "block and are not child blocks; further lines of a multi-line value start with '|'. " +
+  "block and are not child blocks; further lines of a multi-line value start with '|'.";
+
+/** Leaves Logseq's bookkeeping out of every outline. */
+const INTERNAL_PROPERTIES_NOTE = "Logseq's internal bookkeeping properties are left out.";
+
+/** {@link PROPERTY_LINES_NOTE} for the page reads, which see blocks under a value. */
+const BLOCK_PROPERTIES_NOTE =
+  `${PROPERTY_LINES_NOTE} ` +
   "Blocks written under a text value are listed under its '·' line (for a page property, " +
-  "that line opens the outline). Logseq's internal bookkeeping properties are left out.";
+  `that line opens the outline). ${INTERNAL_PROPERTIES_NOTE}`;
+
+/**
+ * {@link PROPERTY_LINES_NOTE} for `get_block`.
+ *
+ * @remarks
+ * Logseq's `getBlock` leaves value blocks, and whatever sits under them, out
+ * of a block's children, so get_block cannot list blocks written under a
+ * value the way the page reads do.
+ */
+const GET_BLOCK_PROPERTIES_NOTE =
+  `${PROPERTY_LINES_NOTE} ` +
+  "Blocks written under one of the block's text values are not returned by get_block; " +
+  "read them with get_page. Given the uuid of a property value itself (find_blocks and " +
+  "search_logseq can return one), get_block shows the value as a block with the blocks " +
+  "under it, after a line naming its property, e.g. 'Value of the \"Location\" property:'. " +
+  INTERNAL_PROPERTIES_NOTE;
 
 export const pageTools: Tool[] = [
   {
@@ -103,7 +126,7 @@ export const pageTools: Tool[] = [
       "Get a single block by uuid, rendered as an indented outline with its children. " +
       "Each block line ends with that block's uuid as ((uuid)), for follow-up update_block, " +
       "delete_block, or create_blocks (parentBlockUuid) calls. " +
-      `${BLOCK_PROPERTIES_NOTE} ` +
+      `${GET_BLOCK_PROPERTIES_NOTE} ` +
       "Cheaper than re-reading the whole page to inspect one subtree.",
     inputSchema: {
       type: "object",

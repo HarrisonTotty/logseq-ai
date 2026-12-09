@@ -16,7 +16,8 @@
  * properties of pages and blocks as labeled `Title: value` lines instead; a
  * property page's choices become its `Choices` line. Child blocks written
  * under a text value are content and stay, printed under the value's line.
- * Logseq's own bookkeeping (creator, timestamps, order, embeddings, view
+ * A value block that is itself the root of a render (`get_block` on its uuid)
+ * prints as a block instead, after a line naming its property. Logseq's own bookkeeping (creator, timestamps, order, embeddings, view
  * settings) is left out; user and plugin properties, and the built-ins a user
  * edits (tags, alias, task status and dates, description, ...), are kept.
  *
@@ -489,6 +490,87 @@ export function describeChoices(values: ReadonlyMap<number, Block>): RenderedPro
   return choices.length > 0
     ? { title: "Choices", ident: CHOICES_IDENT, values: choices }
     : undefined;
+}
+
+/**
+ * Turns a value block that a caller asked for into a block the outline prints.
+ *
+ * @returns A copy without the markers that make it a value; a `number`
+ *   value, which has no title, shows its number as its text
+ *
+ * @remarks
+ * Value block uuids reach callers through `find_blocks`, `search_logseq` and
+ * older `includeUuids` output, and `get_block` on one hands the value block
+ * over as the root to render. Split out like any other value it would leave
+ * nothing to print - not even the blocks written under it, which `getBlock`
+ * returns for a value block as for any other. As a root it keeps its line.
+ */
+export function valueBlockAsRoot(block: Block): Block {
+  const properties = { ...block.properties };
+  delete properties[CREATED_FROM_PROPERTY];
+  delete properties[CLOSED_VALUE_PROPERTY];
+  const title = block.title.trim()
+    ? block.title
+    : (formatScalar(properties[PROPERTY_VALUE], "") ?? block.title);
+  const { properties: _markers, ...rest } = block;
+  return Object.keys(properties).length > 0 ? { ...rest, title, properties } : { ...rest, title };
+}
+
+/**
+ * Writes the line that introduces each value block among the roots of a
+ * render, naming the property it is a value of.
+ *
+ * @param blocks - The roots a caller asked to render
+ * @returns Lines such as `Value of the "Location" property:` (or `Choice of
+ *   ...` for one of a property's choices), keyed by value block id; roots
+ *   that are not values are absent
+ *
+ * @remarks
+ * Printed as a block, a value would otherwise pass for ordinary content.
+ * `getBlock` sends the property as a summary that carries its title, so this
+ * usually costs no query; any other shape (`{id}` from a pull, a bare id) is
+ * named with one entity lookup. A property that cannot be named still gets
+ * a line.
+ */
+export async function describeValueRoots(
+  runQuery: QueryRunner,
+  blocks: readonly Block[]
+): Promise<Map<number, string>> {
+  const roots = blocks.filter(isPropertyValueBlock);
+  const intros = new Map<number, string>();
+  if (roots.length === 0) return intros;
+
+  const titles = new Map<number, string>();
+  const propertyIds = new Map<number, number>();
+  for (const block of roots) {
+    const raw = block.properties?.[CREATED_FROM_PROPERTY];
+    const record = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
+    const title = optionalString(record?.["title"])?.trim();
+    const id = typeof raw === "number" ? raw : record?.["id"];
+    if (title) titles.set(block.id, title);
+    else if (typeof id === "number") propertyIds.set(block.id, id);
+  }
+
+  const entities =
+    propertyIds.size > 0 ? await loadValueEntities(runQuery, [...propertyIds.values()]) : null;
+  for (const [blockId, propertyId] of propertyIds) {
+    const entity = entities?.get(propertyId);
+    const title = entity?.title?.trim() || (entity?.ident && fallbackSchema(entity.ident).title);
+    if (title) titles.set(blockId, title);
+  }
+
+  for (const block of roots) {
+    const marker = block.properties?.[CLOSED_VALUE_PROPERTY];
+    const choice = marker !== undefined && marker !== null;
+    const title = titles.get(block.id);
+    intros.set(
+      block.id,
+      title
+        ? `${choice ? "Choice" : "Value"} of the "${title}" property:`
+        : `${choice ? "Property choice" : "Property value"}:`
+    );
+  }
+  return intros;
 }
 
 // =============================================================================
