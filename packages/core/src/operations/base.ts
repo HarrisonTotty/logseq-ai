@@ -194,7 +194,10 @@ export class LogseqOperations {
   /** Cached result of the DB-graph check. */
   private isDbGraph: boolean | null = null;
 
-  /** Uuids of pages resolved from `[[Title]]` refs, keyed by lowercased title. */
+  /**
+   * Uuids of pages resolved from `[[Title]]` refs, keyed by the lowercased ref
+   * text (for a namespace page, the full path such as "projects/alpha").
+   */
   private refPageCache = new Map<string, string>();
 
   /**
@@ -1177,16 +1180,36 @@ export class LogseqOperations {
    * @throws {LogseqNotFoundError} If nothing, live or recycled, matches
    * @throws {LogseqValidationError} If the match is not in the recycle bin,
    *   or several recycled entities share the title
+   *
+   * @remarks
+   * A page refused for not being in the bin may still sit under a recycled
+   * page. Logseq then treats it as deleted (`ldb/hidden?` walks the parent
+   * chain) and refuses to delete it on its own, so "delete it first" would
+   * lead nowhere; the refusal names the recycled ancestor instead.
+   *
    * @internal
    */
   private async findPurgeTarget(pageName: string): Promise<PageHolder> {
-    const notInBin = (holder: PageHolder): LogseqValidationError =>
-      new LogseqValidationError(
+    const notInBin = async (holder: PageHolder): Promise<LogseqValidationError> => {
+      const ancestor = await this.findRecycledAncestor(holder.uuid);
+      if (ancestor) {
+        return new LogseqValidationError(
+          `Cannot purge ${describeHolder(holder)}: it is not in the recycle bin itself, ` +
+            `but it is nested under ${describeHolder(ancestor)}, which is. Logseq counts ` +
+            `it as deleted along with "${ancestor.title}" and will not delete it on its ` +
+            `own. Purge "${ancestor.title}" (uuid ${ancestor.uuid}) with ` +
+            `includeNestedPages: true to erase both, or restore "${ancestor.title}" to ` +
+            `keep it.`,
+          "pageName"
+        );
+      }
+      return new LogseqValidationError(
         `Cannot purge ${describeHolder(holder)}: it is not in the recycle bin. Purging ` +
           `only erases what has already been deleted - delete it first if you mean to ` +
           `erase it.`,
         "pageName"
       );
+    };
 
     if (isUuid(pageName)) {
       const holder = await this.findPageByUuid(pageName);
@@ -1194,7 +1217,7 @@ export class LogseqOperations {
         throw new LogseqNotFoundError("page", pageName);
       }
       if (!holder.recycled) {
-        throw notInBin(holder);
+        throw await notInBin(holder);
       }
       return holder;
     }
@@ -1205,7 +1228,7 @@ export class LogseqOperations {
     if (!only) {
       const live = holders[0];
       if (live) {
-        throw notInBin(live);
+        throw await notInBin(live);
       }
       throw new LogseqNotFoundError("page", `${pageName} (in the recycle bin)`);
     }
@@ -1218,6 +1241,44 @@ export class LogseqOperations {
       );
     }
     return only;
+  }
+
+  /**
+   * Finds the closest page above this one, through `:block/parent`, that is
+   * in the recycle bin.
+   *
+   * @returns The recycled ancestor, or null if none of its ancestors is
+   *   recycled
+   *
+   * @remarks
+   * Mirrors Logseq's `some-parent` walk in `ldb/recycled?`, closest parent
+   * first, stopping at a parent that is not a page or at a cycle. Costs one
+   * query per level walked. Only the refusal path calls it.
+   *
+   * @internal
+   */
+  private async findRecycledAncestor(uuid: string): Promise<PageHolder | null> {
+    const seen = new Set([uuid]);
+    let current = uuid;
+
+    for (;;) {
+      const rows = await this.query(`
+        [:find (pull ?p ${PAGE_HOLDER_PULL})
+         :where
+         [?c :block/uuid #uuid "${assertUuid(current)}"]
+         [?c :block/parent ?p]
+         [?p :block/name _]]
+      `);
+      const raw = rows[0]?.[0];
+      if (!raw) return null;
+
+      const parent = toPageHolder(raw as Record<string, unknown>);
+      if (parent.recycled) return parent;
+      // A parent cycle would otherwise loop forever.
+      if (seen.has(parent.uuid)) return null;
+      seen.add(parent.uuid);
+      current = parent.uuid;
+    }
   }
 
   /**
@@ -1355,11 +1416,9 @@ export class LogseqOperations {
 
     const result = await this.client.deleteRecycledPagePermanently(target.uuid);
 
-    // A purge that timed out can still land, and a purged title must not keep
-    // resolving to the erased entity.
-    for (const page of [target, ...nested]) {
-      this.refPageCache.delete(page.title.toLowerCase());
-    }
+    // A purge that timed out can still land, and an erased page must not keep
+    // resolving from the cache.
+    this.forgetCachedRefPages([target, ...nested].map((page) => page.uuid));
     this.invalidatePropertyCache();
 
     const operation = `Purge ${target.kind} "${target.title}" (uuid ${target.uuid})`;
@@ -2093,6 +2152,26 @@ export class LogseqOperations {
     }
 
     return rewritePageRefs(nodes, uuidsByTitle);
+  }
+
+  /**
+   * Drops every cached `[[Title]]` lookup that resolves to one of these
+   * pages.
+   *
+   * @remarks
+   * Entries are matched by uuid, not by title: the cache is keyed by the ref
+   * text the caller wrote, and that need not be the page's title. A namespace
+   * page is written `[[Projects/Alpha]]` but titled "Alpha", so dropping the
+   * "alpha" key would leave "projects/alpha" pointing at the erased uuid, and
+   * the next `[[Projects/Alpha]]` would become a dangling `[[uuid]]`.
+   *
+   * @internal
+   */
+  private forgetCachedRefPages(uuids: string[]): void {
+    const gone = new Set(uuids.map((uuid) => uuid.toLowerCase()));
+    for (const [key, uuid] of this.refPageCache) {
+      if (gone.has(uuid.toLowerCase())) this.refPageCache.delete(key);
+    }
   }
 
   /**

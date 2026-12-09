@@ -461,7 +461,9 @@ such as `Projects/Alpha` under `Projects`, or pages outlined under it in the
 Library. Deleting `Projects` does not mark those pages deleted, so `list_pages`
 and `get_page` still show them as live. `purge_page` therefore refuses and
 names them, and erases them only with `includeNestedPages: true`, listing each
-one in its reply.
+one in its reply. Logseq will not delete such a nested page on its own, so
+asking `purge_page` for one names the recycled page above it to purge or restore
+instead.
 
 ### logseq-lain
 

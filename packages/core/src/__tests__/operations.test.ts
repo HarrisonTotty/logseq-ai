@@ -960,14 +960,16 @@ describe("LogseqOperations", () => {
     /**
      * Routes for a purge: title-holder lookups answered from rows keyed by
      * lowercased name or by uuid, nested-page lookups from rows keyed by
-     * parent uuid, and the post-purge existence check answered by whether the
-     * purge has run (unless the entity is meant to survive it).
+     * parent uuid, parent lookups from rows keyed by child uuid, and the
+     * post-purge existence check answered by whether the purge has run
+     * (unless the entity is meant to survive it).
      */
     const purging = (
       opts: {
         byName?: HolderRows;
         byUuid?: HolderRows;
         nested?: HolderRows;
+        parents?: HolderRows;
         survives?: boolean;
         purgeReply?: () => Response;
         extra?: Record<string, (args: unknown[]) => Response>;
@@ -988,6 +990,11 @@ describe("LogseqOperations", () => {
                 .filter((u) => q.includes(`#uuid "${u}"`))
                 .flatMap((u) => nested[u] ?? [])
             );
+          }
+          if (q.includes("pull ?p") && q.includes("[?c :block/parent ?p]")) {
+            const parents = opts.parents ?? {};
+            const child = Object.keys(parents).find((u) => q.includes(`#uuid "${u}"`));
+            return json(child ? parents[child] : []);
           }
           if (q.includes("pull ?p")) {
             const byUuid = opts.byUuid ?? {};
@@ -1071,7 +1078,10 @@ describe("LogseqOperations", () => {
         byUuid: { [LIVE_UUID]: [holderRow(LIVE_UUID, "Old Notes")] },
       });
 
-      await expect(ops.purgePage(pageName)).rejects.toThrow("not in the recycle bin");
+      await expect(ops.purgePage(pageName)).rejects.toThrow(
+        "not in the recycle bin. Purging only erases what has already been deleted - " +
+          "delete it first"
+      );
       expect(purged).toEqual([]);
     });
 
@@ -1214,6 +1224,123 @@ describe("LogseqOperations", () => {
         await ops.createBlock({ pageName: "Journal", content: "See [[Alpha]]" });
 
         expect(titleLookups).toHaveLength(2);
+      });
+
+      /**
+       * Routes `getPage` for ref resolution: the first lookup of a ref text
+       * answers the first page, later ones the second (a page recreated under
+       * the freed title). Records every lookup and every appended content.
+       */
+      const refLookups = (pages: Record<string, Array<Record<string, unknown>>>) => {
+        const lookups: string[] = [];
+        const appended: string[] = [];
+        const extra = {
+          "logseq.Editor.getPage": (args: unknown[]) => {
+            const ref = String(args[0]);
+            lookups.push(ref);
+            const answers = pages[ref] ?? [];
+            const seenBefore = lookups.filter((l) => l === ref).length - 1;
+            return json(answers[Math.min(seenBefore, answers.length - 1)] ?? null);
+          },
+          "logseq.Editor.appendBlockInPage": (args: unknown[]) => {
+            appended.push(String(args[1]));
+            return json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) });
+          },
+        };
+        return { lookups, appended, extra };
+      };
+
+      const RECREATED_UUID = "6a678ba2-0000-4000-8000-0000000000f1";
+      const OTHER_UUID = "6a678ba2-0000-4000-8000-0000000000f2";
+
+      it("drops a nested page's lookup cached under its namespace path", async () => {
+        // "[[Projects/Alpha]]" resolves to the page titled "Alpha", so the
+        // cache key is the path, not the title.
+        const { lookups, appended, extra } = refLookups({
+          "Projects/Alpha": [
+            { id: 2, uuid: CHILD_UUID, name: "alpha", title: "Alpha" },
+            { id: 3, uuid: RECREATED_UUID, name: "alpha", title: "Alpha" },
+          ],
+          Other: [{ id: 4, uuid: OTHER_UUID, name: "other", title: "Other" }],
+        });
+        purging({ ...tree(), extra });
+
+        const content = "See [[Projects/Alpha]] and [[Other]]";
+        await ops.createBlock({ pageName: "Journal", content });
+        await ops.purgePage("Projects", { includeNestedPages: true });
+        await ops.createBlock({ pageName: "Journal", content });
+
+        // The erased page is looked up afresh; the untouched one stays cached.
+        expect(lookups).toEqual(["Projects/Alpha", "Other", "Projects/Alpha"]);
+        expect(appended).toEqual([
+          `See [[${CHILD_UUID}]] and [[${OTHER_UUID}]]`,
+          `See [[${RECREATED_UUID}]] and [[${OTHER_UUID}]]`,
+        ]);
+      });
+
+      it("drops a purged page's lookup cached under a path, not its title", async () => {
+        // "Alpha" itself was deleted and sits in the bin; the caller wrote it
+        // as "[[Projects/Alpha]]".
+        const { lookups, appended, extra } = refLookups({
+          "Projects/Alpha": [
+            { id: 2, uuid: RECYCLED_UUID, name: "alpha", title: "Alpha" },
+            { id: 3, uuid: RECREATED_UUID, name: "alpha", title: "Alpha" },
+          ],
+        });
+        purging({
+          byName: { alpha: [holderRow(RECYCLED_UUID, "Alpha", { deletedAt: DELETED_AT })] },
+          extra,
+        });
+
+        await ops.createBlock({ pageName: "Journal", content: "See [[Projects/Alpha]]" });
+        await ops.purgePage("Alpha");
+        await ops.createBlock({ pageName: "Journal", content: "See [[Projects/Alpha]]" });
+
+        expect(lookups).toEqual(["Projects/Alpha", "Projects/Alpha"]);
+        expect(appended.at(-1)).toBe(`See [[${RECREATED_UUID}]]`);
+      });
+
+      it.each([
+        ["title", "Gamma"],
+        ["uuid", GRANDCHILD_UUID],
+      ])(
+        "refuses a page nested under a recycled one, named by %s, pointing at the ancestor",
+        async (_by, pageName) => {
+          // "Gamma" sits under "Alpha", which sits under the recycled "Projects".
+          const gamma = holderRow(GRANDCHILD_UUID, "Gamma");
+          const { purged } = purging({
+            byName: { gamma: [gamma] },
+            byUuid: { [GRANDCHILD_UUID]: [gamma] },
+            parents: {
+              [GRANDCHILD_UUID]: [holderRow(CHILD_UUID, "Alpha")],
+              [CHILD_UUID]: [holderRow(RECYCLED_UUID, "Projects", { deletedAt: DELETED_AT })],
+            },
+          });
+
+          const error = (await ops.purgePage(pageName).catch((e: unknown) => e)) as Error;
+
+          expect(error).toBeInstanceOf(LogseqValidationError);
+          expect(error.message).toContain(
+            `nested under page "Projects" (uuid ${RECYCLED_UUID}), which is`
+          );
+          expect(error.message).toContain("includeNestedPages: true");
+          expect(error.message).toContain(`restore "Projects"`);
+          expect(error.message).not.toContain("delete it first");
+          expect(purged).toEqual([]);
+        }
+      );
+
+      it("stops on a parent cycle when looking for a recycled ancestor", async () => {
+        const alpha = holderRow(CHILD_UUID, "Alpha");
+        purging({
+          byName: { alpha: [alpha] },
+          parents: {
+            [CHILD_UUID]: [holderRow(SIBLING_UUID, "Beta")],
+            [SIBLING_UUID]: [alpha],
+          },
+        });
+
+        await expect(ops.purgePage("Alpha")).rejects.toThrow("delete it first");
       });
     });
 

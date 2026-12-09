@@ -336,7 +336,14 @@ as ambiguous), refuses anything not in the bin, refuses nested pages unless
 told to include them, passes the uuid, then checks that no entity carries the
 uuid any more. After a timeout it looks again once after the read-back grace
 period before reporting the page as still there, and even then says the purge
-may still be queued.
+may still be queued. A page refused for not being in the bin is checked for a
+recycled ancestor (one query per `:block/parent` level): `deletePage` would
+refuse such a page, so the refusal names the ancestor to purge with
+`includeNestedPages: true` or to restore, instead of saying "delete it first".
+The purge also drops every cached `[[Title]]` lookup whose value is one of the
+erased uuids. That cache is keyed by the ref text the caller wrote, which for a
+namespace page is the full path ("projects/alpha" for the page titled "Alpha"),
+so it has to be cleared by uuid, not by title.
 
 ## Renaming pages, tags and properties
 
