@@ -566,6 +566,185 @@ the wrong thing.
 - Pulled refs become objects: `{"ident": ":logseq.property/status.doing"}`.
 - `:db/ident` → `"ident"`, `:db/id` → `"id"`.
 
+## Property values are references too
+
+A `node` or `date` property value is a ref datom from the entity holding the
+property straight to the target, e.g. `[alice :user.property/memberOf-… team]`
+(many-cardinality properties hold one datom per value). A `date` value points
+at the journal page for that day. Graph analysis that only follows
+`:block/refs` from *blocks* misses these (from Logseq's
+`logseq.outliner.pipeline/block-refs`, read from the 2.0.4 bundle):
+
+- Logseq does copy property values that are pages or tagged blocks into the
+  holder's `:block/refs` (except for private built-ins), but for a
+  **page-level** property the holder is the page, which has no `:block/page`.
+  A query shaped `[?b :block/refs ?p] [?b :block/page ?other]` never sees it.
+- **Alias values are removed** from `:block/refs` ("to avoid recursive display
+  bugs"), so an alias is never a ref edge.
+
+`:block/refs` is derived data either way; the property values are the source
+of truth.
+
+Read the values instead. A property's type is `:logseq.property/type`
+(`:node`, `:date`, `:default`, `:url`, `:number`, `:checkbox`, `:datetime`,
+`:asset`); only `:node` and `:date` values are links to pages (`:default`,
+`:url` and `:number` values are value entities owned by the holder). Built-in
+properties carry `:logseq.property/built-in? true`; many built-ins are
+`node`-typed bookkeeping (recycle-bin origin, linked-reference filters, view
+owners, reactions), so follow only the user-facing ones:
+
+| Built-in                     | Title     | Values            |
+| ---------------------------- | --------- | ----------------- |
+| `:block/alias`               | Alias     | Pages (many)      |
+| `:logseq.property/page-tags` | Page Tags | Pages (many)      |
+| `:logseq.property/assignee`  | Assignee  | Pages (many)      |
+
+Note the alias ident is `:block/alias`, not `:logseq.property/alias`.
+
+Datascript only narrows a pattern to an index when its attribute is a
+constant (or a variable bound to exactly one value), so
+`[?holder ?a ?p]` with several property idents bound to `?a` scans every datom
+in the graph. Look the idents up first, then inline one constant-attribute
+pattern per property:
+
+```clojure
+;; 1. Ref-typed user and plugin properties
+[:find ?ident
+ :where
+ [?prop :logseq.property/type ?type]
+ [(contains? #{:node :date} ?type)]
+ [?prop :db/ident ?ident]
+ (not [?prop :logseq.property/built-in? true])
+ (not [?prop :logseq.property/deleted-at _])]
+
+;; 2. Who references what. The referencing page is the holder itself for a
+;;    page-level property, or the holder's page for a block-level one.
+[:find ?target-uuid ?source-title
+ :where
+ (or [?holder :user.property/memberOf-… ?p]
+     [?holder :block/alias ?p])
+ [?p :block/uuid ?target-uuid]
+ [(get-else $ ?holder :block/page ?holder) ?source]
+ (not [?holder :logseq.property/deleted-at _])
+ (not [?source :logseq.property/deleted-at _])
+ [?source :block/title ?source-title]]
+```
+
+Inlined idents must be valid EDN keywords. Logseq builds them from titles by
+keeping only `[0-9a-zA-Z*+!_'?<>=-]` and prefixing a leading digit with `NUM-`
+(the EDN reader rejects a keyword name starting with a digit), so its own
+idents always qualify; check anyway before inlining.
+
+Journal pages are tagged `:logseq.class/Journal` but, unlike other pages, not
+`:logseq.class/Page` (`outliner.page/build-page-tx` skips the type tag when
+`:block/journal-day` is set), so the "user content pages" filter above never
+matches a journal: a `date` value only matters to queries that also look at
+journals.
+
+`findOrphanPages`, `findMissingPages` and `getGraphStats` in
+`@logseq-ai/core` count these references. `findMissingPages` skips aliases: an
+alias page is meant to stay empty. Everything in this section comes from the
+2.0.4 bundle source; the queries have not yet been run against a live graph.
+
+## Text, URL and number values are blocks in the page tree
+
+`default` (text), `url` and `number` property values are not stored on the
+node that has the property. Each value is an entity of its own, built by
+`build-property-value-block` (2.0.4 bundle):
+
+| Attribute                                | Value                                         |
+| ---------------------------------------- | --------------------------------------------- |
+| `:block/parent`                          | the node holding the property                 |
+| `:block/page`                            | that node's page (the page itself for a page-level property) |
+| `:logseq.property/created-from-property` | the property                                  |
+| `:block/title`                           | the text, for `default` and `url`             |
+| `:logseq.property/value`                 | the number, for `number`                      |
+
+A property's closed-value choices (Status's Todo/Doing/..., or a user
+property's choices) are built the same way, with `:block/closed-value-property`
+as well (it arrives as `closedValueProperty`), on the property's own page.
+
+Different read paths treat these differently:
+
+- **`getPageBlocksTree` returns them as blocks.** It pulls `[*]` for every
+  entity whose `:block/page` is the page and builds the tree by
+  `:block/parent`, so a page-level value comes back as a top-level block and a
+  block-level value as a child of its block - an unlabeled bullet among the
+  content. Logseq's own child lookup (`:block/_parent` in `entity-plus`) drops
+  anything with `created-from-property`; this endpoint does not.
+- **A text value block can have child blocks.** Only url values and a
+  property's default value are leaves (`leaf-property-value?`); the property
+  editor renders a `default` value through the block container and hides its
+  children only for `:logseq.property/default-value`. Blocks written under a
+  value have the value block as `:block/parent`, no `created-from-property`,
+  and come back from `getPageBlocksTree` nested under the value block. They
+  are ordinary, editable content.
+- **`getBlock` with `includeChildren` leaves them out**, and with them every
+  block written under a value: Logseq's child lookups drop anything with
+  `created-from-property` (`direct-child-blocks` in the worker, and
+  `:block/_parent` in `entity-plus`, which `get-block-and-children-aux` and
+  `get-block-children-ids` follow; only `:block/_raw-parent` keeps them). The
+  block's own values are still on the block. `getBlock` on a value block's own
+  uuid returns the value block with the blocks under it, since those carry no
+  `created-from-property`.
+
+The holder carries each value as an attribute keyed by the property's ident.
+How a ref value is serialized depends on the endpoint:
+
+| Endpoint                          | Ref value                                       |
+| --------------------------------- | ----------------------------------------------- |
+| `getPageBlocksTree`               | `{"id": 123}` (a pull)                          |
+| `getPage`                         | `123` (`result->js` flattens refs to ids)       |
+| `getBlock`                        | `{"id", "uuid", "title", "ident", ...}` summary |
+| `datascriptQuery` with `pull`     | `{"id": 123}`                                   |
+
+Keys follow the usual rule: `:block/*`, `:db/*` and `:file/*` attributes lose
+their namespace (`:block/alias` arrives as `alias`), every other ident keeps it
+and its leading colon (`":user.property/team-x"`). Scalar values (`checkbox`,
+`datetime` epoch ms) are stored on the holder directly, which is why a bare
+number from `getPage` is only an id when the property is ref-typed. A `node`
+value can also be a hidden value block whose title is the target's uuid
+(`node-property-target-id` in the worker).
+
+`renderPage` / `renderBlocks` in `@logseq-ai/core` (used by `get_page`,
+`get_block`, `get_pages`, `get_page_with_context` and the journal reads) take
+value blocks out of the outline and print properties instead: page properties
+in a `Properties:` section, a block's under its line as `· Title: value`, with
+continuation lines of a multi-line value marked `|`. Blocks under a value block
+stay in the outline, under the `·` line of the value they belong to (one line
+per value when several of a property's values have some); a page property's
+`·` line and its blocks open the outline. `get_block` does not receive them,
+as above, so its tool description sends callers to `get_page` for them.
+`renderBlocks` never drops the roots it is given: a root that is a value block
+(`get_block` on a value's uuid, which `find_blocks` and `search_logseq` can
+return) prints as a block with its uuid and the blocks under it, after a line
+naming the property (`Value of the "Location" property:`), read from the
+property summary `getBlock` sends or else looked up by id. User
+and plugin properties are shown, plus the built-ins people edit - tags (minus
+kind tags such as `Page`/`Journal` and tags with
+`:logseq.property.class/hide-from-node`), alias, status, priority, deadline,
+scheduled, assignee, description, a query block's query, page tags, a tag's
+`extends` and `properties`; the rest of `logseq.*` is bookkeeping and hidden.
+A property page's choices are listed as its `Choices` line, in page order.
+Naming the values costs up to two queries per read: titles and types of the
+user properties involved (`[?p :db/ident ?i] [(contains? #{...} ?i)]`), and
+the entities the values point at, bound by id with
+`[(ground [123 456]) [?e ...]]` and pulled.
+
+Two details of the serialization matter here:
+
+- Datascript's pull always fills in `:db/id`, so pulling an id with no datoms
+  gives `{"id": 7}`, not a missing row. A pulled map with nothing but `id` is
+  treated as "no such entity".
+- `:block.temp/*` attributes (`has-children?`, `property-keys`) keep their
+  full ident in the JSON (only `block`, `db` and `file` lose their namespace),
+  and the API's `remove-hidden-properties` strips them only from maps with both
+  a uuid and a title. Every Logseq namespace and sub-namespace (`logseq.*`,
+  `block.*`, `db.*`, `file.*`) is hidden from reads for that reason.
+
+Everything in this section comes from the 2.0.4 bundle source; it has not yet
+been checked against a live graph.
+
 ## Batch writes: `upsertNodes`
 
 `logseq.Editor.upsertNodes(operations, opts)` creates pages, blocks, tags and

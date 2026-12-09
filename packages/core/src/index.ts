@@ -54,6 +54,8 @@ export type {
   Block,
   Page,
   PageData,
+  RenderedProperty,
+  RenderedPage,
   SearchResult,
   LogseqClientConfig,
   CreateBlockOptions,

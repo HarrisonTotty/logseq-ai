@@ -43,6 +43,8 @@ import type {
   FindBlocksOptions,
   FindBlocksResult,
   FoundBlock,
+  RenderedPage,
+  RenderedProperty,
 } from "../types.js";
 import {
   LogseqApiError,
@@ -61,6 +63,29 @@ import {
   replaceRefUuids,
   rewritePageRefs,
 } from "./refs.js";
+import {
+  ALIAS_PROPERTY_IDENT,
+  BUILT_IN_PAGE_REF_PROPERTIES,
+  REF_PROPERTY_IDENTS_QUERY,
+  parsePropertyReferences,
+  parseRefPropertyIdents,
+  propertyReferencesQuery,
+  type PropertyReference,
+} from "./property-refs.js";
+import {
+  BLOCK_PROPERTY_MARKER,
+  contentBlocks,
+  describeChoices,
+  describeProperties,
+  describeValueRoots,
+  formatProperty,
+  formatRenderedPage,
+  isPropertyValueBlock,
+  propertiesByTitle,
+  propertyLines,
+  splitPropertyValueBlocks,
+  valueBlockAsRoot,
+} from "./render.js";
 
 /**
  * Where-clauses shared by page queries.
@@ -82,6 +107,20 @@ const USER_PAGE_CLAUSES = `
 
 /** Excludes recycled blocks from a block query bound to `?b`. @internal */
 const LIVE_BLOCK_CLAUSE = `(not [?b :logseq.property/deleted-at _])`;
+
+/** How {@link LogseqOperations.blocksToText} lays an outline out. */
+export interface OutlineOptions {
+  /** Append each block's uuid to its line as `((uuid))` */
+  includeUuids?: boolean;
+  /**
+   * Rendered properties per block, printed under each block's line; the
+   * `valueIds` of a `DescribedProperty` place the blocks written under each
+   * value
+   */
+  properties?: { get(block: Block): readonly RenderedProperty[] | undefined };
+  /** Content blocks under value blocks, keyed by the value block's id */
+  valueChildren?: ReadonlyMap<number, readonly Block[]>;
+}
 
 /**
  * Excludes blocks that are themselves recycled *or* sit on a recycled page.
@@ -482,17 +521,27 @@ export class LogseqOperations {
   }
 
   /**
-   * Retrieves page content as indented plain text.
+   * Retrieves a page as plain text: its tags and properties, then its blocks.
    *
    * @param pageName - Page title or uuid
    * @param options.includeUuids - Append each block's uuid to its line as `((uuid))`
-   * @returns Indented bullet list, or null if the page doesn't exist
+   * @returns The rendered page, or null if the page doesn't exist
+   *
+   * @remarks
+   * A page with tags or properties gets a `Properties:` section ahead of a
+   * `Blocks:` outline (see {@link renderPage}); a page with neither renders
+   * as the outline alone.
    *
    * @example
    * ```typescript
-   * await ops.getPageContent("Meeting Notes");
-   * // - First block
-   * // - Second block
+   * await ops.getPageContent("Weekly Sync");
+   * // Properties:
+   * //   Tags: [[Meeting]]
+   * //   Code repository: https://github.com/acme/app
+   * //
+   * // Blocks:
+   * // - Agenda
+   * //   · Attendee: [[Alice]], [[Bob]]
    * //   - Nested block
    * ```
    */
@@ -501,12 +550,68 @@ export class LogseqOperations {
     options?: { includeUuids?: boolean }
   ): Promise<string | null> {
     const pageData = await this.getPage(pageName);
-    return pageData ? this.renderBlocks(pageData.blocks, options) : null;
+    return pageData ? formatRenderedPage(await this.renderPage(pageData, options)) : null;
+  }
+
+  /**
+   * Renders a page's tags and properties, and its blocks.
+   *
+   * @param pageData - Page and block tree from {@link getPage}
+   * @param options.includeUuids - Append each block's uuid to its line as `((uuid))`
+   * @returns The page's properties (values as display strings, links as
+   *   `[[Title]]`) and its block outline as {@link renderBlocks} renders it
+   *
+   * @remarks
+   * Text, url and number property values are stored as value blocks on the
+   * page, and the block tree Logseq returns includes them. They are taken out
+   * of the outline and shown as the properties they are; on a property's
+   * page, its closed-value choices come last, as `Choices`. Page and blocks
+   * are described together, so the whole page costs one round of lookups.
+   *
+   * A text value can have child blocks of its own. A block's go under the
+   * value's `·` line; a page property's have no block line to sit under, so
+   * the outline opens with that property's `·` line and its blocks.
+   */
+  async renderPage(
+    pageData: PageData,
+    options?: { includeUuids?: boolean }
+  ): Promise<RenderedPage> {
+    const split = splitPropertyValueBlocks(pageData.blocks);
+    const described = await describeProperties(
+      (query) => this.query(query),
+      [pageData.page, ...contentBlocks(split)],
+      split.values,
+      split.valueChildren
+    );
+    const ownProperties = described.get(pageData.page) ?? [];
+    const choices = describeChoices(split.values);
+    const pageProperties = [...ownProperties, ...(choices ? [choices] : [])];
+    const textOptions = { ...options, properties: described, valueChildren: split.valueChildren };
+    const outline = [
+      ...this.propertyLinesToText(ownProperties, 0, textOptions, { withChildrenOnly: true }),
+      this.blocksToText(split.content, 0, textOptions),
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    // One lookup names every reference, in the outline and the page's values.
+    const titles = await this.lookupRefTitles(
+      collectRefUuids([outline, ...pageProperties.flatMap((p) => p.values)].join("\n"))
+    );
+
+    return {
+      properties: pageProperties.map(({ title, ident, values }) => ({
+        title,
+        ident,
+        values: values.map((value) => replaceRefUuids(value, titles)),
+      })),
+      content: replaceRefUuids(outline, titles),
+    };
   }
 
   /**
    * Renders a block tree as an indented bullet list, with page references shown
-   * by title.
+   * by title and each block's properties under its line.
    *
    * @param options.includeUuids - Append each block's uuid to its line as
    *   `((uuid))`, so a caller can target follow-up edits without a query
@@ -515,9 +620,40 @@ export class LogseqOperations {
    * Prefer this to {@link blocksToText}. A DB graph stores references as
    * `[[uuid]]`, which is what the raw block text contains; rendering that
    * verbatim gives output nobody can read or verify against the Logseq UI.
+   *
+   * A block's properties follow its line as `· Title: value`, indented like
+   * its children but never bulleted, so they cannot be mistaken for child
+   * blocks. Property value blocks under the roots are rendered as those
+   * values, not as blocks; child blocks written under a value are listed
+   * under its `·` line.
+   *
+   * The roots themselves are always rendered: they are what the caller asked
+   * for. A root that is a value block (`get_block` on a value's uuid, which
+   * `find_blocks` and `search_logseq` return) prints as a block - its text,
+   * uuid and the blocks written under it - after a line naming its property,
+   * e.g. `Value of the "Location" property:`.
    */
   async renderBlocks(blocks: Block[], options?: { includeUuids?: boolean }): Promise<string> {
-    return this.resolveRefTitles(this.blocksToText(blocks, 0, options));
+    const runQuery = (query: string) => this.query(query);
+    const intros = await describeValueRoots(runQuery, blocks);
+    const roots = blocks.map((block) => (intros.has(block.id) ? valueBlockAsRoot(block) : block));
+    const split = splitPropertyValueBlocks(roots);
+    const described = await describeProperties(
+      runQuery,
+      contentBlocks(split),
+      split.values,
+      split.valueChildren
+    );
+    const textOptions = { ...options, properties: described, valueChildren: split.valueChildren };
+    const text = split.content
+      .map((root) => {
+        const outline = this.blocksToText([root], 0, textOptions);
+        const intro = intros.get(root.id);
+        return intro === undefined ? outline : [intro, outline].filter(Boolean).join("\n");
+      })
+      .filter(Boolean)
+      .join("\n");
+    return this.resolveRefTitles(text);
   }
 
   /**
@@ -566,18 +702,32 @@ export class LogseqOperations {
   /**
    * Renders a block tree as an indented bullet list.
    *
+   * @param options.includeUuids - Append each block's uuid to its line
+   * @param options.properties - Rendered properties per block, printed under
+   *   each block's line
+   * @param options.valueChildren - Content blocks under value blocks, from
+   *   `splitPropertyValueBlocks`; each is printed under the property line that
+   *   shows its value
+   *
    * @remarks
-   * Leaves `[[uuid]]` references as stored. {@link renderBlocks} is the
-   * display-facing version.
+   * Leaves `[[uuid]]` references as stored, and shows only the properties it
+   * is handed. {@link renderBlocks} is the display-facing version. Property
+   * value blocks are skipped either way: they are values, not content. Split
+   * them out first and pass `valueChildren`, or blocks written under a value
+   * are skipped with it.
    */
-  blocksToText(blocks: Block[], indent = 0, options?: { includeUuids?: boolean }): string {
+  blocksToText(blocks: Block[], indent = 0, options?: OutlineOptions): string {
     const lines: string[] = [];
     const prefix = "  ".repeat(indent);
 
     for (const block of blocks) {
-      if (block.title) {
+      if (isPropertyValueBlock(block)) continue;
+
+      const properties = options?.properties?.get(block) ?? [];
+      if (block.title || properties.length > 0) {
         const suffix = options?.includeUuids && block.uuid ? ` ((${block.uuid}))` : "";
-        lines.push(`${prefix}- ${block.title}${suffix}`);
+        lines.push(`${prefix}-${block.title ? ` ${block.title}` : ""}${suffix}`);
+        lines.push(...this.propertyLinesToText(properties, indent + 1, options));
       }
       if (block.children && block.children.length > 0) {
         const nested = this.blocksToText(block.children, indent + 1, options);
@@ -586,6 +736,36 @@ export class LogseqOperations {
     }
 
     return lines.join("\n");
+  }
+
+  /**
+   * Renders properties as `· Title: value` outline lines, each followed by the
+   * child blocks of the values it shows.
+   *
+   * @param indent - Outline level of the `·` lines; child blocks go one deeper
+   * @param filter.withChildrenOnly - Only the lines that have child blocks
+   *
+   * @internal
+   */
+  protected propertyLinesToText(
+    properties: readonly RenderedProperty[],
+    indent: number,
+    options: OutlineOptions | undefined,
+    filter?: { withChildrenOnly?: boolean }
+  ): string[] {
+    const prefix = "  ".repeat(indent);
+    const lines: string[] = [];
+    for (const property of properties) {
+      for (const line of propertyLines(property, options?.valueChildren ?? new Map())) {
+        if (filter?.withChildrenOnly && line.children.length === 0) continue;
+        lines.push(
+          `${prefix}${BLOCK_PROPERTY_MARKER} ${formatProperty(line.property, `${prefix}  `)}`
+        );
+        const nested = this.blocksToText(line.children, indent + 1, options);
+        if (nested) lines.push(nested);
+      }
+    }
+    return lines;
   }
 
   /**
@@ -612,12 +792,13 @@ export class LogseqOperations {
             return { name, exists: false };
           }
 
-          const properties = await this.readPageProperties(pageData.page.uuid);
+          const rendered = await this.renderPage(pageData);
+          const properties = propertiesByTitle(rendered.properties);
 
           return {
             name,
             exists: true,
-            content: await this.renderBlocks(pageData.blocks),
+            content: rendered.content,
             properties: Object.keys(properties).length > 0 ? properties : undefined,
           };
         } catch {
@@ -1595,11 +1776,13 @@ export class LogseqOperations {
 
     const forwardLinks = [...new Set(forwardRows.map((row) => String(row[0])))].sort();
 
+    const rendered = await this.renderPage(pageData);
+
     return {
       page: {
         name: title,
-        content: await this.renderBlocks(pageData.blocks),
-        properties: await this.readPageProperties(pageData.page.uuid),
+        content: rendered.content,
+        properties: propertiesByTitle(rendered.properties),
       },
       backlinks,
       forwardLinks,
@@ -1611,12 +1794,53 @@ export class LogseqOperations {
   // ===========================================================================
 
   /**
+   * Loads the idents of the properties whose values link to pages.
+   *
+   * @returns User and plugin properties typed `node` or `date`, followed by
+   *   {@link BUILT_IN_PAGE_REF_PROPERTIES}
+   *
+   * @remarks
+   * Not cached: properties are created and retyped often enough that a stale
+   * list would quietly misreport orphans, and the query is cheap.
+   *
+   * @internal
+   */
+  protected async loadPageRefPropertyIdents(): Promise<string[]> {
+    const rows = await this.query(REF_PROPERTY_IDENTS_QUERY);
+    return [...parseRefPropertyIdents(rows), ...BUILT_IN_PAGE_REF_PROPERTIES];
+  }
+
+  /**
+   * Lists references to pages made through property values.
+   *
+   * @param idents - Properties to follow, from {@link loadPageRefPropertyIdents}
+   * @param targetClauses - Where-clauses constraining the referenced page `?p`
+   * @returns One entry per (referenced page, referencing page) pair, without
+   *   self-references
+   *
+   * @internal
+   */
+  protected async findPropertyReferences(
+    idents: readonly string[],
+    targetClauses: string
+  ): Promise<PropertyReference[]> {
+    if (idents.length === 0) return [];
+    const rows = await this.query(propertyReferencesQuery(idents, targetClauses));
+    return parsePropertyReferences(rows);
+  }
+
+  /**
    * Summarizes the graph: page counts, tags, orphans, empty pages and tasks.
+   *
+   * @remarks
+   * The orphan and empty-page counts follow property references as well as
+   * text links (see {@link findOrphanPages}); the list of ref-typed properties
+   * is loaded once and shared between the two.
    */
   async getGraphStats(): Promise<GraphStats> {
     await this.ensureDbGraph();
 
-    const [pageRows, journalRows, tagRows, taskRows] = await Promise.all([
+    const [pageRows, journalRows, tagRows, taskRows, refIdents] = await Promise.all([
       this.query(`[:find (count ?p) :where [?p :block/name] ${USER_PAGE_CLAUSES}]`),
       this.query(`
         [:find (count ?p)
@@ -1641,6 +1865,7 @@ export class LogseqOperations {
          [?b :block/page ?task-page]
          ${liveBlockOn("?task-page")}]
       `),
+      this.loadPageRefPropertyIdents(),
     ]);
 
     const pagesByTag: Record<string, number> = {};
@@ -1649,8 +1874,8 @@ export class LogseqOperations {
     }
 
     const [orphans, missing] = await Promise.all([
-      this.findOrphanPages({ limit: Number.MAX_SAFE_INTEGER }),
-      this.findMissingPages(),
+      this.collectOrphanPages({ limit: Number.MAX_SAFE_INTEGER }, refIdents),
+      this.collectMissingPages(1, refIdents),
     ]);
 
     return {
@@ -1673,6 +1898,11 @@ export class LogseqOperations {
    * so there is no such thing as a dangling reference. The useful analogue is a
    * page that is referenced but still empty - a stub someone meant to fill in.
    *
+   * A page counts as referenced by a text link from another page or by another
+   * entity's property value (see {@link findOrphanPages}), except through an
+   * alias: an alias page is meant to stay empty, its content lives on the page
+   * it names.
+   *
    * @example
    * ```typescript
    * const result = await ops.findMissingPages(3);
@@ -1683,8 +1913,19 @@ export class LogseqOperations {
    */
   async findMissingPages(minReferences = 1): Promise<FindMissingPagesResult> {
     await this.ensureDbGraph();
+    return this.collectMissingPages(minReferences, await this.loadPageRefPropertyIdents());
+  }
 
-    const rows = await this.query(`
+  /**
+   * {@link findMissingPages} with the ref-typed property idents already loaded.
+   * @internal
+   */
+  private async collectMissingPages(
+    minReferences: number,
+    refIdents: readonly string[]
+  ): Promise<FindMissingPagesResult> {
+    const [rows, propertyRefs] = await Promise.all([
+      this.query(`
       [:find ?title ?ref-page-title
        :where
        [?b :block/refs ?p]
@@ -1695,15 +1936,22 @@ export class LogseqOperations {
        [?ref-page :block/title ?ref-page-title]
        ${liveBlockOn("?ref-page")}
        [(not= ?ref-page-title ?title)]]
-    `);
+    `),
+      this.findPropertyReferences(
+        refIdents.filter((ident) => ident !== ALIAS_PROPERTY_IDENT),
+        `${USER_PAGE_CLAUSES}
+       (not [?child :block/page ?p])`
+      ),
+    ]);
 
     const pageMap = new Map<string, Set<string>>();
-    for (const row of rows) {
-      const name = String(row[0]);
-      const referencedBy = String(row[1]);
-      if (!pageMap.has(name)) pageMap.set(name, new Set());
-      pageMap.get(name)!.add(referencedBy);
-    }
+    const addReference = (name: string, referencedBy: string): void => {
+      const referrers = pageMap.get(name) ?? new Set<string>();
+      referrers.add(referencedBy);
+      pageMap.set(name, referrers);
+    };
+    for (const row of rows) addReference(String(row[0]), String(row[1]));
+    for (const ref of propertyRefs) addReference(ref.targetTitle, ref.sourceTitle);
 
     const missingPages: MissingPage[] = [];
     for (const [name, referencedBy] of pageMap) {
@@ -1781,6 +2029,14 @@ export class LogseqOperations {
    *
    * @param options - Tag filter, journal inclusion, result limit
    *
+   * @remarks
+   * A page is referenced when a block on another page links to it, or when
+   * another page or block holds it as a property value: a user (or plugin)
+   * property typed `node` or `date`, or one of the built-ins in
+   * {@link BUILT_IN_PAGE_REF_PROPERTIES} such as an alias. So a team page that
+   * people point at through a `memberOf` property is not an orphan, even though
+   * no text links to it. A page referring to itself does not count.
+   *
    * @example
    * ```typescript
    * const result = await ops.findOrphanPages({ tag: "Person" });
@@ -1788,10 +2044,21 @@ export class LogseqOperations {
    */
   async findOrphanPages(options: FindOrphanPagesOptions = {}): Promise<FindOrphanPagesResult> {
     await this.ensureDbGraph();
+    return this.collectOrphanPages(options, await this.loadPageRefPropertyIdents());
+  }
 
+  /**
+   * {@link findOrphanPages} with the ref-typed property idents already loaded.
+   * @internal
+   */
+  private async collectOrphanPages(
+    options: FindOrphanPagesOptions,
+    refIdents: readonly string[]
+  ): Promise<FindOrphanPagesResult> {
     const { tag, includeJournals = false, limit = 100 } = options;
 
-    const rows = await this.query(`
+    const [rows, propertyRefs] = await Promise.all([
+      this.query(`
       [:find ?title ?uuid
        :where
        [?p :block/title ?title]
@@ -1801,7 +2068,11 @@ export class LogseqOperations {
          [?b :block/refs ?p]
          [?b :block/page ?other]
          [(not= ?other ?p)])]
-    `);
+    `),
+      this.findPropertyReferences(refIdents, USER_PAGE_CLAUSES),
+    ]);
+
+    const referencedByProperty = new Set(propertyRefs.map((ref) => ref.targetUuid));
 
     const journalTitles = includeJournals
       ? new Set<string>()
@@ -1837,6 +2108,7 @@ export class LogseqOperations {
 
     for (const row of rows) {
       if (orphanPages.length >= limit) break;
+      if (referencedByProperty.has(String(row[1]))) continue;
 
       const name = String(row[0]);
       const isJournal = journalTitles.has(name);

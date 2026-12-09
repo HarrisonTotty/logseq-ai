@@ -30,7 +30,12 @@ export interface Block {
   children?: Block[];
   /** Tags (classes) applied to this block. */
   tags?: Array<{ id: number; ident?: string; title?: string }>;
-  /** Property values keyed by `:db/ident`. */
+  /**
+   * Raw property values keyed by `:db/ident` (with the leading colon), as the
+   * API sent them; entity refs may be `{id}` maps, summaries, or bare ids. A
+   * block carrying `:logseq.property/created-from-property` is a property
+   * *value*, not content. Render with `LogseqOperations.renderBlocks`.
+   */
   properties?: Record<string, unknown>;
 }
 
@@ -55,6 +60,7 @@ export interface Page {
   createdAt?: number;
   updatedAt?: number;
   tags?: Array<{ id: number; ident?: string; title?: string }>;
+  /** Raw property values keyed by `:db/ident`; see {@link Block.properties}. */
   properties?: Record<string, unknown>;
 }
 
@@ -253,6 +259,43 @@ export interface PageData {
   blocks: Block[];
 }
 
+/**
+ * A property rendered for display.
+ *
+ * @remarks
+ * Values are display strings: links to pages and other nodes as
+ * `[[Title]]` (`date` properties link to their journal page, e.g.
+ * `[[Dec 9th, 2026]]`), text as written, deadlines, scheduled dates and other
+ * datetimes as `YYYY-MM-DD`, or UTC `YYYY-MM-DDTHH:MMZ` when a time is set.
+ */
+export interface RenderedProperty {
+  /** Property title as Logseq shows it, e.g. `"Member of"` or `"Tags"` */
+  title: string;
+  /**
+   * The property's `:db/ident`, e.g. `":user.property/memberOf-Xk3ab9cd"`; a
+   * property page's `Choices` use `":block/_closed-value-property"`
+   */
+  ident: string;
+  /** One entry per value */
+  values: string[];
+}
+
+/**
+ * A page rendered for display: its properties and its block outline.
+ */
+export interface RenderedPage {
+  /** The page's tags and properties, Logseq-internal bookkeeping left out */
+  properties: RenderedProperty[];
+  /**
+   * The blocks as an indented outline. Property values are not blocks and do
+   * not appear as such; a block's own properties follow its line, prefixed
+   * with `·`, and continuation lines of a multi-line value start with `|`.
+   * Blocks written under a text value are listed under that value's `·`
+   * line; for a page property, such a line opens the outline.
+   */
+  content: string;
+}
+
 // =============================================================================
 // Task Management Types
 // =============================================================================
@@ -409,12 +452,20 @@ export interface MarkTasksResult {
  * A journal page with its date and content.
  */
 export interface JournalPage {
-  /** The page object */
+  /** The page object, without its raw `properties` (see `JournalPage.properties`) */
   page: Page;
   /** ISO date string (YYYY-MM-DD) */
   date: string;
-  /** Plain text content of the journal */
+  /**
+   * The journal's block outline, rendered as in {@link RenderedPage.content};
+   * empty when the content was not fetched
+   */
   content: string;
+  /**
+   * Tags and page properties keyed by property title, values joined with
+   * `", "`; absent when there are none or the content was not fetched
+   */
+  properties?: Record<string, string>;
 }
 
 /**
@@ -536,7 +587,7 @@ export interface MissingPage {
   name: string;
   /** Number of distinct pages referencing it */
   referenceCount: number;
-  /** Names of pages that reference it */
+  /** Names of pages that reference it, by text link or property value */
   referencedBy: string[];
 }
 
@@ -580,7 +631,7 @@ export interface FindPagesByPropertiesResult {
 }
 
 /**
- * A page with no incoming links.
+ * A page with no incoming links and no property references from other pages.
  */
 export interface OrphanPage {
   /** Display title of the page */
@@ -754,7 +805,9 @@ export interface BacklinkReference {
 export interface PageWithContext {
   page: {
     name: string;
+    /** Block outline, rendered as in {@link RenderedPage.content} */
     content: string;
+    /** Tags and properties keyed by property title, values joined with `", "` */
     properties: Record<string, string>;
   };
   /** Pages that link TO this page */
@@ -771,7 +824,7 @@ export interface GraphStats {
   totalPages: number;
   /** Count of pages by tag */
   pagesByTag: Record<string, number>;
-  /** Number of pages with no incoming links */
+  /** Number of pages with no incoming links or property references */
   orphanPages: number;
   /** Number of referenced pages that don't exist */
   missingPages: number;

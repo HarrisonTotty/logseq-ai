@@ -41,6 +41,43 @@ const propertiesSchema = {
   additionalProperties: { type: "string" as const },
 };
 
+/**
+ * How reads lay out a block's properties.
+ *
+ * @remarks
+ * Shared so every tool that returns an outline says the same thing. The
+ * marker matters: without it a block's properties read as its children.
+ */
+const PROPERTY_LINES_NOTE =
+  "A block's own properties (e.g. a meeting's attendees, a task's status and deadline) " +
+  "appear on the lines right under it, indented and prefixed with '·' - they belong to that " +
+  "block and are not child blocks; further lines of a multi-line value start with '|'.";
+
+/** Leaves Logseq's bookkeeping out of every outline. */
+const INTERNAL_PROPERTIES_NOTE = "Logseq's internal bookkeeping properties are left out.";
+
+/** {@link PROPERTY_LINES_NOTE} for the page reads, which see blocks under a value. */
+const BLOCK_PROPERTIES_NOTE =
+  `${PROPERTY_LINES_NOTE} ` +
+  "Blocks written under a text value are listed under its '·' line (for a page property, " +
+  `that line opens the outline). ${INTERNAL_PROPERTIES_NOTE}`;
+
+/**
+ * {@link PROPERTY_LINES_NOTE} for `get_block`.
+ *
+ * @remarks
+ * Logseq's `getBlock` leaves value blocks, and whatever sits under them, out
+ * of a block's children, so get_block cannot list blocks written under a
+ * value the way the page reads do.
+ */
+const GET_BLOCK_PROPERTIES_NOTE =
+  `${PROPERTY_LINES_NOTE} ` +
+  "Blocks written under one of the block's text values are not returned by get_block; " +
+  "read them with get_page. Given the uuid of a property value itself (find_blocks and " +
+  "search_logseq can return one), get_block shows the value as a block with the blocks " +
+  "under it, after a line naming its property, e.g. 'Value of the \"Location\" property:'. " +
+  INTERNAL_PROPERTIES_NOTE;
+
 export const pageTools: Tool[] = [
   {
     name: "search_logseq",
@@ -59,9 +96,14 @@ export const pageTools: Tool[] = [
   {
     name: "get_page",
     description:
-      "Get a Logseq page by name or uuid, including its content as plain text. " +
+      "Get a Logseq page by name or uuid as plain text. A page with tags or properties " +
+      "starts with a 'Properties:' section - one 'Title: value' line per property, links to " +
+      "pages and other nodes as [[Title]] - followed by 'Blocks:' and the block outline. " +
+      `${BLOCK_PROPERTIES_NOTE} ` +
       "Set includeUuids when you intend to edit: each block line then ends with its " +
-      "uuid, ready for update_block, delete_block, or create_blocks (parentBlockUuid).",
+      "uuid, ready for update_block, delete_block, or create_blocks (parentBlockUuid). " +
+      "Property lines carry no uuid: change properties with update_page_properties or " +
+      "update_block's 'properties', not by editing block text.",
     inputSchema: {
       type: "object",
       properties: {
@@ -83,8 +125,9 @@ export const pageTools: Tool[] = [
     name: "get_block",
     description:
       "Get a single block by uuid, rendered as an indented outline with its children. " +
-      "Each line ends with that block's uuid as ((uuid)), for follow-up update_block, " +
+      "Each block line ends with that block's uuid as ((uuid)), for follow-up update_block, " +
       "delete_block, or create_blocks (parentBlockUuid) calls. " +
+      `${GET_BLOCK_PROPERTIES_NOTE} ` +
       "Cheaper than re-reading the whole page to inspect one subtree.",
     inputSchema: {
       type: "object",
@@ -137,7 +180,8 @@ export const pageTools: Tool[] = [
     name: "get_pages",
     description:
       "Get multiple pages in a single batch. More efficient than repeated get_page calls. " +
-      "Returns existence, content and properties for each. " +
+      "Returns existence, content (the block outline) and properties (tags and properties " +
+      "keyed by property title) for each. " +
       "Missing pages come back with exists=false rather than erroring.",
     inputSchema: {
       type: "object",
@@ -156,6 +200,8 @@ export const pageTools: Tool[] = [
     description:
       "Get a page along with its backlinks (pages linking TO it) and forward links " +
       "(pages it links TO), plus its content and properties, in a single call. " +
+      "Properties (tags included) are listed by title; the content is the block outline. " +
+      `${BLOCK_PROPERTIES_NOTE} ` +
       "Useful for understanding a page's role in the graph.",
     inputSchema: {
       type: "object",
@@ -458,8 +504,8 @@ export const pageTools: Tool[] = [
     name: "get_graph_stats",
     description:
       "Summarize the graph: total content pages, page counts per tag, journal count, " +
-      "task count, orphan pages (no incoming links) and empty referenced pages. " +
-      "Useful for a health overview.",
+      "task count, orphan pages (nothing links to them or points at them through a property) " +
+      "and empty referenced pages. Useful for a health overview.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -471,7 +517,9 @@ export const pageTools: Tool[] = [
       "Find pages that are referenced but still empty - stubs someone meant to fill in. " +
       "Note that DB graphs create a real page as soon as you write [[Something]], so there are " +
       "no dangling references; an empty referenced page is the equivalent signal. " +
-      "Sorted by reference count.",
+      "A reference is a text link or a property value pointing at the page (node or date " +
+      "properties, page tags, assignees); aliases do not count, since an alias page is " +
+      "meant to stay empty. Sorted by reference count.",
     inputSchema: {
       type: "object",
       properties: {
@@ -511,8 +559,11 @@ export const pageTools: Tool[] = [
   {
     name: "find_orphan_pages",
     description:
-      "Find pages with no incoming links. These exist but nothing references them - " +
-      "often forgotten or disconnected content worth linking or cleaning up.",
+      "Find pages nothing references - often forgotten or disconnected content worth " +
+      "linking or cleaning up. A page is referenced when another page links to it in text, " +
+      "or when another page or block holds it as a property value: a node or date property " +
+      "(e.g. a team page that people's memberOf property points at), an alias, page tags " +
+      "or an assignee. A page referencing itself does not count.",
     inputSchema: {
       type: "object",
       properties: {

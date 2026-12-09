@@ -139,6 +139,102 @@ describe("LogseqClient", () => {
       expect(result.data?.blocks[0]?.parent).toEqual({ id: 1 });
     });
 
+    // Property values travel as attributes on the entity, keyed by ident with
+    // the leading colon; block-namespaced attributes lose their namespace, and
+    // :block/alias is the one of those that is a user-facing property.
+    it("keeps property attributes on the page and its blocks, keyed by ident", async () => {
+      const responses = new Map<string, unknown>([
+        [
+          "logseq.Editor.getPage",
+          {
+            id: 1,
+            uuid: mockPage.uuid,
+            name: "test page",
+            title: "Test Page",
+            tags: [10],
+            alias: [{ id: 601, uuid: "a1", title: "TP" }],
+            ":user.property/owner-Xy9": 600,
+            ":logseq.property/created-by-ref": 700,
+          },
+        ],
+        [
+          "logseq.Editor.getPageBlocksTree",
+          [
+            {
+              id: 5,
+              uuid: "b1",
+              title: "https://github.com/acme/app",
+              ":logseq.property/created-from-property": { id: 900 },
+            },
+            {
+              id: 6,
+              uuid: "b2",
+              title: "Weekly sync",
+              ":user.property/attendee-Q1": [{ id: 600 }],
+              ":logseq.property/heading": null,
+            },
+          ],
+        ],
+      ]);
+      global.fetch = createMockFetch(responses) as typeof fetch;
+
+      const result = await client.getPageData("Test Page");
+
+      expect(result.data?.page.properties).toEqual({
+        ":block/alias": [{ id: 601, uuid: "a1", title: "TP" }],
+        ":user.property/owner-Xy9": 600,
+        ":logseq.property/created-by-ref": 700,
+      });
+      expect(result.data?.blocks[0]?.properties).toEqual({
+        ":logseq.property/created-from-property": { id: 900 },
+      });
+      // Null attributes carry nothing worth keeping.
+      expect(result.data?.blocks[1]?.properties).toEqual({
+        ":user.property/attendee-Q1": [{ id: 600 }],
+      });
+    });
+
+    // A closed-value choice says so with :block/closed-value-property, which
+    // loses its namespace on the way out like every :block/* attribute.
+    it("files a choice's closed-value-property marker under its ident", async () => {
+      const responses = new Map<string, unknown>([
+        ["logseq.Editor.getPage", { id: 1, uuid: "u", name: "stage", title: "Stage" }],
+        [
+          "logseq.Editor.getPageBlocksTree",
+          [
+            {
+              id: 2,
+              uuid: "c1",
+              title: "Draft",
+              closedValueProperty: { id: 1 },
+              ":logseq.property/created-from-property": { id: 1 },
+            },
+          ],
+        ],
+      ]);
+      global.fetch = createMockFetch(responses) as typeof fetch;
+
+      const result = await client.getPageData("Stage");
+
+      expect(result.data?.blocks[0]?.properties).toEqual({
+        ":block/closed-value-property": { id: 1 },
+        ":logseq.property/created-from-property": { id: 1 },
+      });
+    });
+
+    it("leaves properties unset on an entity without any", async () => {
+      const responses = new Map<string, unknown>([
+        ["logseq.Editor.getPage", { id: 1, uuid: "u", name: "plain", title: "Plain" }],
+        ["logseq.Editor.getPageBlocksTree", [{ id: 5, uuid: "b1", title: "text" }]],
+      ]);
+      global.fetch = createMockFetch(responses) as typeof fetch;
+
+      const result = await client.getPageData("Plain");
+
+      expect(result.data?.page.properties).toBeUndefined();
+      expect(result.data?.blocks[0]?.properties).toBeUndefined();
+    });
+
     it("returns null when the page does not exist", async () => {
       const responses = new Map<string, unknown>([["logseq.Editor.getPage", null]]);
       global.fetch = createMockFetch(responses) as typeof fetch;

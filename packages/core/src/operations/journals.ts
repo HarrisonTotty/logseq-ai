@@ -8,10 +8,13 @@ import type {
   JournalPage,
   GetRecentJournalsOptions,
   BlockBacklinks,
+  Page,
+  PageData,
   PageLinks,
 } from "../types.js";
 import { LogseqApiError, LogseqNotFoundError } from "../errors.js";
 import { LogseqOperations } from "./base.js";
+import { propertiesByTitle } from "./render.js";
 import {
   escapeQueryString,
   liveBlockOnLivePage,
@@ -80,11 +83,40 @@ export async function getJournalByDate(
   const pageData = await ops.getPage(String(row[1]));
   if (!pageData) return null;
 
+  return renderJournal(ops, pageData, journalDay, isoDate);
+}
+
+/**
+ * Renders a fetched journal: its page, outline and properties.
+ *
+ * @remarks
+ * Journals carry page-level properties too (daily mood or energy, say), and
+ * their text values are value blocks in the tree, so the page goes through
+ * {@link LogseqOperations.renderPage} like any other read. The page object
+ * drops its raw property attributes: those are keyed by ident and hold bare
+ * value-block ids and Logseq's bookkeeping, which the title-keyed
+ * `properties` replace.
+ */
+async function renderJournal(
+  ops: LogseqOperations,
+  pageData: PageData,
+  journalDay: number,
+  date: string
+): Promise<JournalPage> {
+  const rendered = await ops.renderPage(pageData);
+  const properties = propertiesByTitle(rendered.properties);
   return {
-    page: { ...pageData.page, journalDay, journal: true },
-    date: isoDate,
-    content: await ops.renderBlocks(pageData.blocks),
+    page: journalPageSummary(pageData.page, journalDay),
+    date,
+    content: rendered.content,
+    ...(Object.keys(properties).length > 0 && { properties }),
   };
+}
+
+/** A journal's page object, without its raw property attributes. */
+function journalPageSummary(page: Page, journalDay: number): Page {
+  const { properties: _raw, ...summary } = page;
+  return { ...summary, journalDay, journal: true };
 }
 
 /**
@@ -131,25 +163,24 @@ export async function getRecentJournals(
     const uuid = String(row[2]);
     const date = journalDayToIso(journalDay) ?? "";
 
-    let content = "";
-    let page = {
-      id: 0,
-      uuid,
-      name: String(row[1]).toLowerCase(),
-      title: String(row[1]),
-      journalDay,
-      journal: true,
-    };
-
-    if (includeContent) {
-      const pageData = await ops.getPage(uuid);
-      if (pageData) {
-        page = { ...pageData.page, journalDay, journal: true };
-        content = await ops.renderBlocks(pageData.blocks);
-      }
+    const pageData = includeContent ? await ops.getPage(uuid) : null;
+    if (pageData) {
+      journals.push(await renderJournal(ops, pageData, journalDay, date));
+      continue;
     }
 
-    journals.push({ page, date, content });
+    journals.push({
+      page: {
+        id: 0,
+        uuid,
+        name: String(row[1]).toLowerCase(),
+        title: String(row[1]),
+        journalDay,
+        journal: true,
+      },
+      date,
+      content: "",
+    });
   }
 
   return journals.sort((a, b) => b.date.localeCompare(a.date));
