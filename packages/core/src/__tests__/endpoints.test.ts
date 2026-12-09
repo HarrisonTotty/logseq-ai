@@ -212,6 +212,23 @@ describe("LogseqOperations - journals and discovery", () => {
       expect(JSON.stringify(today)).not.toContain("created-by-ref");
     });
 
+    it("keeps blocks written under a page property's text value in the outline", async () => {
+      const withChild = structuredClone(journalWithMood);
+      (withChild.blocks[0] as Record<string, unknown>)["children"] = [
+        { id: 3, uuid: "c3", title: "Slept well" },
+      ];
+      const { fetchImpl } = stubFetch({
+        "logseq.DB.datascriptQuery": journalQueries([["Jul 27th, 2026", "journal-uuid"]]),
+        "logseq.Editor.getPageData": withChild,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const today = await ops.getToday();
+
+      expect(today.content).toBe("· Mood: Happy\n  - Slept well\n- Morning");
+      expect(today.properties).toEqual({ Mood: "Happy" });
+    });
+
     it("looks journals up by journal-day, not by title", async () => {
       const { fetchImpl, calls } = stubFetch({
         "logseq.DB.datascriptQuery": [["Jul 27th, 2026", "journal-uuid"]],

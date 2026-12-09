@@ -159,6 +159,17 @@ describe("Read tool descriptions", () => {
     }
   );
 
+  it.each(["get_page", "get_block", "get_page_with_context"])(
+    "tells callers how %s lays out multi-line values and blocks under a value",
+    (name) => {
+      const description = tools.find((t) => t.name === name)?.description ?? "";
+      expect(description).toContain("start with '|'");
+      expect(description).toMatch(
+        /Blocks written under a text value are listed under its '·' line/
+      );
+    }
+  );
+
   // Journals return JSON; their page properties sit beside the outline.
   it.each(["get_today", "get_recent_journals"])(
     "tells %s callers that page properties come keyed by title",

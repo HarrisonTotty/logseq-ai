@@ -446,6 +446,9 @@ Properties:
 Blocks:
 - Weekly sync
   · Attendee: [[Alice]], [[Bob]]
+  · Notes: Agreed on the plan
+    | - ship the beta first
+    - Follow-up written under the Notes value
   - Discussed the roadmap
 - Email Carol
   · Tags: [[Task]]
@@ -456,7 +459,12 @@ Blocks:
 Page properties come first under `Properties:` (a page with none renders as
 the outline alone, as before). A block's own properties follow its line,
 prefixed with `·` and never bulleted, so they cannot be mistaken for child
-blocks. Links to pages and other nodes render as `[[Title]]`, and `date`
+blocks; further lines of a multi-line value start with `|`. A text value can
+have child blocks of its own: they are listed, bulleted and with their uuids
+under `includeUuids`, under the value's `·` line (each value gets its own line
+when several values of one property have some). A page property's value has no
+block line to sit under, so its `·` line and blocks open the outline. Links to
+pages and other nodes render as `[[Title]]`, and `date`
 properties as links to their journal page (`[[Dec 9th, 2026]]`); deadlines and
 scheduled dates show as `YYYY-MM-DD`, or UTC `YYYY-MM-DDTHH:MMZ` when a time is
 set. A property's page lists its choices (Status's Backlog, Todo, ...) as

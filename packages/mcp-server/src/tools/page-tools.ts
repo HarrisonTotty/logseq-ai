@@ -50,7 +50,9 @@ const propertiesSchema = {
 const BLOCK_PROPERTIES_NOTE =
   "A block's own properties (e.g. a meeting's attendees, a task's status and deadline) " +
   "appear on the lines right under it, indented and prefixed with '·' - they belong to that " +
-  "block and are not child blocks. Logseq's internal bookkeeping properties are left out.";
+  "block and are not child blocks; further lines of a multi-line value start with '|'. " +
+  "Blocks written under a text value are listed under its '·' line (for a page property, " +
+  "that line opens the outline). Logseq's internal bookkeeping properties are left out.";
 
 export const pageTools: Tool[] = [
   {

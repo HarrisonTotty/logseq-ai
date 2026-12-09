@@ -2,13 +2,17 @@ import { describe, it, expect } from "vitest";
 import type { Block, QueryResult } from "../types.js";
 import {
   BLOCK_PROPERTY_MARKER,
+  VALUE_CONTINUATION_MARKER,
+  contentBlocks,
   describeChoices,
   describeProperties,
   flattenBlocks,
+  formatProperty,
   formatRenderedPage,
   isDisplayedProperty,
   isPropertyValueBlock,
   propertiesByTitle,
+  propertyLines,
   splitPropertyValueBlocks,
   type PropertyHolder,
 } from "../operations/render.js";
@@ -113,6 +117,48 @@ describe("splitPropertyValueBlocks", () => {
     expect(isPropertyValueBlock(child)).toBe(false);
   });
 
+  // Logseq 2.0.4 shows child blocks under a text value (only url values and
+  // a property's default value are leaves), and getPageBlocksTree nests them
+  // under the value block. They are content.
+  it("keeps the child blocks of a value block, keyed by the value block", () => {
+    const deep: Block = { id: 6, uuid: "d", title: "Grandchild" };
+    const nestedValue: Block = {
+      id: 7,
+      uuid: "v3",
+      title: "Low",
+      properties: { [FROM]: { id: 3 } },
+      children: [{ id: 5, uuid: "n", title: "Under a nested value" }],
+    };
+    const underValue: Block = {
+      id: 4,
+      uuid: "u",
+      title: "Child of value",
+      children: [nestedValue, deep],
+    };
+    const value: Block = {
+      id: 8,
+      uuid: "v2",
+      title: "Room 4",
+      properties: { [FROM]: { id: 2 } },
+      children: [underValue],
+    };
+    const parent: Block = { id: 2, uuid: "p", title: "Parent", children: [value] };
+
+    const split = splitPropertyValueBlocks([parent]);
+
+    expect(split.content).toEqual([{ ...parent, children: [] }]);
+    expect([...split.values.keys()].sort()).toEqual([7, 8]);
+    expect(split.valueChildren.get(8)?.map((b) => b.title)).toEqual(["Child of value"]);
+    expect(split.valueChildren.get(8)?.[0]?.children?.map((b) => b.title)).toEqual(["Grandchild"]);
+    expect(split.valueChildren.get(7)?.map((b) => b.title)).toEqual(["Under a nested value"]);
+    // Every content block once, wherever it sits.
+    expect(
+      contentBlocks(split)
+        .map((b) => b.title)
+        .sort()
+    ).toEqual(["Child of value", "Grandchild", "Parent", "Under a nested value"]);
+  });
+
   it("flattens a tree parents-first", () => {
     const tree: Block[] = [
       { id: 1, uuid: "a", title: "A", children: [{ id: 2, uuid: "b", title: "B" }] },
@@ -175,16 +221,27 @@ describe("describeProperties", () => {
 
     expect(described.get(page)).toEqual([
       // Built-ins first; the Page kind tag says nothing and is left out.
-      { title: "Tags", ident: ":block/tags", values: ["[[Project]]"] },
-      { title: "Done", ident: ":user.property/done-d1", values: ["false"] },
-      { title: "Due", ident: ":user.property/due-t1", values: ["2026-12-09T14:30Z"] },
-      { title: "Owner", ident: ":user.property/owner-o1", values: ["[[Alice]]"] },
+      { title: "Tags", ident: ":block/tags", values: ["[[Project]]"], valueIds: [[11]] },
+      { title: "Done", ident: ":user.property/done-d1", values: ["false"], valueIds: [[]] },
+      {
+        title: "Due",
+        ident: ":user.property/due-t1",
+        values: ["2026-12-09T14:30Z"],
+        valueIds: [[]],
+      },
+      {
+        title: "Owner",
+        ident: ":user.property/owner-o1",
+        values: ["[[Alice]]"],
+        valueIds: [[600]],
+      },
       {
         title: "Repository",
         ident: ":user.property/repo-r1",
         values: ["https://github.com/acme/app"],
+        valueIds: [[501]],
       },
-      { title: "Score", ident: ":user.property/score-s1", values: ["42"] },
+      { title: "Score", ident: ":user.property/score-s1", values: ["42"], valueIds: [[502]] },
     ]);
     expect(queries).toHaveLength(2);
     // Values already in the tree are not looked up again; bookkeeping is not
@@ -257,8 +314,8 @@ describe("describeProperties", () => {
     const described = await describeProperties(run, [block], new Map());
 
     expect(described.get(block)).toEqual([
-      { title: "Tags", ident: ":block/tags", values: ["[[Project]]"] },
-      { title: "Owner", ident: ":user.property/owner-o1", values: ["[[Alice]]"] },
+      { title: "Tags", ident: ":block/tags", values: ["[[Project]]"], valueIds: [[22]] },
+      { title: "Owner", ident: ":user.property/owner-o1", values: ["[[Alice]]"], valueIds: [[30]] },
     ]);
   });
 
@@ -303,7 +360,7 @@ describe("describeProperties", () => {
     // The text value survives; the ref cannot be named and is left out rather
     // than shown as an id.
     expect(described.get(holder)).toEqual([
-      { title: "team-t1", ident: ":user.property/team-t1", values: ["Platform"] },
+      { title: "team-t1", ident: ":user.property/team-t1", values: ["Platform"], valueIds: [[]] },
     ]);
   });
 
@@ -321,6 +378,34 @@ describe("describeProperties", () => {
     expect(described.get(holder)?.map((p) => p.values[0])).toEqual(["7", "1767312000000"]);
     // Only the number in entity-id range is tried as an id.
     expect(queries.find((q) => q.includes("ground"))).toContain("[(ground [7]) [?e ...]]");
+  });
+
+  it("keeps a value with child blocks even when its text is empty", async () => {
+    const holder: PropertyHolder = {
+      title: "x",
+      properties: { ":user.property/notes-n1": [{ id: 50 }, { id: 51 }, { id: 52 }] },
+    };
+    const value = (id: number, title: string): Block => ({
+      id,
+      uuid: `v${id}`,
+      title,
+      properties: { [FROM]: { id: 1 } },
+    });
+    const values = new Map([50, 51, 52].map((id) => [id, value(id, id === 52 ? "Text" : "")]));
+    const child: Block = { id: 60, uuid: "c", title: "Written under the empty value" };
+    const { run } = fakeQueries([[":user.property/notes-n1", "Notes", "default"]], []);
+
+    const described = await describeProperties(run, [holder], values, new Map([[50, [child]]]));
+
+    // The empty value with no children is no value at all.
+    expect(described.get(holder)).toEqual([
+      {
+        title: "Notes",
+        ident: ":user.property/notes-n1",
+        values: ["", "Text"],
+        valueIds: [[50], [52]],
+      },
+    ]);
   });
 
   it("never inlines an ident that could break out of the query", async () => {
@@ -389,17 +474,26 @@ describe("formatRenderedPage", () => {
     const text = formatRenderedPage({
       properties: [
         { title: "Tags", ident: ":block/tags", values: ["[[Person]]"] },
-        { title: "Notes", ident: ":user.property/notes-n1", values: ["line one\nline two"] },
+        {
+          title: "Notes",
+          ident: ":user.property/notes-n1",
+          values: ["line one\nline two\n- not a child\n\nlast"],
+        },
       ],
       content: "- First",
     });
 
+    // Continuation lines are marked, so a value line reading "- ..." cannot
+    // pass for a block.
     expect(text).toBe(
       [
         "Properties:",
         "  Tags: [[Person]]",
         "  Notes: line one",
-        "    line two",
+        "    | line two",
+        "    | - not a child",
+        "    |",
+        "    | last",
         "",
         "Blocks:",
         "- First",
@@ -422,6 +516,68 @@ describe("formatRenderedPage", () => {
 
   it("uses a block property marker that is not a list bullet", () => {
     expect(BLOCK_PROPERTY_MARKER).not.toMatch(/^[-*+]$/);
+  });
+});
+
+describe("formatProperty", () => {
+  const notes = { title: "Notes", ident: ":user.property/notes-n1" };
+
+  it("marks continuation lines only when given an indent", () => {
+    const property = { ...notes, values: ["one\n- two"] };
+    expect(formatProperty(property)).toBe("Notes: one\n- two");
+    expect(formatProperty(property, "    ")).toBe(
+      `Notes: one\n    ${VALUE_CONTINUATION_MARKER} - two`
+    );
+  });
+
+  it("prints a value without text as a bare title", () => {
+    expect(formatProperty({ ...notes, values: [""] })).toBe("Notes:");
+    expect(formatProperty({ ...notes, values: ["", "Text"] })).toBe("Notes: Text");
+  });
+
+  it("uses a continuation marker that is not a list bullet", () => {
+    expect(VALUE_CONTINUATION_MARKER).not.toMatch(/^[-*+]$/);
+    expect(VALUE_CONTINUATION_MARKER).not.toBe(BLOCK_PROPERTY_MARKER);
+  });
+});
+
+describe("propertyLines", () => {
+  const child = (id: number): Block => ({ id, uuid: `c${id}`, title: `Child ${id}` });
+  const notes = { title: "Notes", ident: ":user.property/notes-n1" };
+
+  it("keeps a property on one line, its value's child blocks under it", () => {
+    const lines = propertyLines(
+      { ...notes, values: ["Only"], valueIds: [[50]] },
+      new Map([[50, [child(1), child(2)]]])
+    );
+    expect(lines).toEqual([
+      { property: { ...notes, values: ["Only"] }, children: [child(1), child(2)] },
+    ]);
+  });
+
+  it("gives each value its own line when several values and some have child blocks", () => {
+    const lines = propertyLines(
+      { ...notes, values: ["A", "B", "C"], valueIds: [[50], [51], [52]] },
+      new Map([
+        [50, [child(1)]],
+        [52, [child(2)]],
+      ])
+    );
+    expect(lines).toEqual([
+      { property: { ...notes, values: ["A"] }, children: [child(1)] },
+      { property: { ...notes, values: ["B"] }, children: [] },
+      { property: { ...notes, values: ["C"] }, children: [child(2)] },
+    ]);
+  });
+
+  it("keeps several values on one line when none has child blocks", () => {
+    expect(
+      propertyLines({ ...notes, values: ["A", "B"], valueIds: [[50], [51]] }, new Map())
+    ).toEqual([{ property: { ...notes, values: ["A", "B"] }, children: [] }]);
+    // A property without value ids (a Choices line, say) takes one line too.
+    expect(propertyLines({ ...notes, values: ["A"] }, new Map([[50, [child(1)]]]))).toEqual([
+      { property: { ...notes, values: ["A"] }, children: [] },
+    ]);
   });
 });
 

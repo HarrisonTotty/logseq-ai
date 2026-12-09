@@ -69,13 +69,14 @@ import {
 } from "./property-refs.js";
 import {
   BLOCK_PROPERTY_MARKER,
+  contentBlocks,
   describeChoices,
   describeProperties,
-  flattenBlocks,
   formatProperty,
   formatRenderedPage,
   isPropertyValueBlock,
   propertiesByTitle,
+  propertyLines,
   splitPropertyValueBlocks,
 } from "./render.js";
 
@@ -99,6 +100,20 @@ const USER_PAGE_CLAUSES = `
 
 /** Excludes recycled blocks from a block query bound to `?b`. @internal */
 const LIVE_BLOCK_CLAUSE = `(not [?b :logseq.property/deleted-at _])`;
+
+/** How {@link LogseqOperations.blocksToText} lays an outline out. */
+export interface OutlineOptions {
+  /** Append each block's uuid to its line as `((uuid))` */
+  includeUuids?: boolean;
+  /**
+   * Rendered properties per block, printed under each block's line; the
+   * `valueIds` of a `DescribedProperty` place the blocks written under each
+   * value
+   */
+  properties?: { get(block: Block): readonly RenderedProperty[] | undefined };
+  /** Content blocks under value blocks, keyed by the value block's id */
+  valueChildren?: ReadonlyMap<number, readonly Block[]>;
+}
 
 /**
  * Excludes blocks that are themselves recycled *or* sit on a recycled page.
@@ -474,20 +489,32 @@ export class LogseqOperations {
    * of the outline and shown as the properties they are; on a property's
    * page, its closed-value choices come last, as `Choices`. Page and blocks
    * are described together, so the whole page costs one round of lookups.
+   *
+   * A text value can have child blocks of its own. A block's go under the
+   * value's `·` line; a page property's have no block line to sit under, so
+   * the outline opens with that property's `·` line and its blocks.
    */
   async renderPage(
     pageData: PageData,
     options?: { includeUuids?: boolean }
   ): Promise<RenderedPage> {
-    const { content, values } = splitPropertyValueBlocks(pageData.blocks);
+    const split = splitPropertyValueBlocks(pageData.blocks);
     const described = await describeProperties(
       (query) => this.query(query),
-      [pageData.page, ...flattenBlocks(content)],
-      values
+      [pageData.page, ...contentBlocks(split)],
+      split.values,
+      split.valueChildren
     );
-    const choices = describeChoices(values);
-    const pageProperties = [...(described.get(pageData.page) ?? []), ...(choices ? [choices] : [])];
-    const outline = this.blocksToText(content, 0, { ...options, properties: described });
+    const ownProperties = described.get(pageData.page) ?? [];
+    const choices = describeChoices(split.values);
+    const pageProperties = [...ownProperties, ...(choices ? [choices] : [])];
+    const textOptions = { ...options, properties: described, valueChildren: split.valueChildren };
+    const outline = [
+      ...this.propertyLinesToText(ownProperties, 0, textOptions, { withChildrenOnly: true }),
+      this.blocksToText(split.content, 0, textOptions),
+    ]
+      .filter(Boolean)
+      .join("\n");
 
     // One lookup names every reference, in the outline and the page's values.
     const titles = await this.lookupRefTitles(
@@ -495,9 +522,10 @@ export class LogseqOperations {
     );
 
     return {
-      properties: pageProperties.map((property) => ({
-        ...property,
-        values: property.values.map((value) => replaceRefUuids(value, titles)),
+      properties: pageProperties.map(({ title, ident, values }) => ({
+        title,
+        ident,
+        values: values.map((value) => replaceRefUuids(value, titles)),
       })),
       content: replaceRefUuids(outline, titles),
     };
@@ -518,17 +546,23 @@ export class LogseqOperations {
    * A block's properties follow its line as `· Title: value`, indented like
    * its children but never bulleted, so they cannot be mistaken for child
    * blocks. Property value blocks in the tree are rendered as those values,
-   * not as blocks.
+   * not as blocks; child blocks written under a value are listed under its
+   * `·` line.
    */
   async renderBlocks(blocks: Block[], options?: { includeUuids?: boolean }): Promise<string> {
-    const { content, values } = splitPropertyValueBlocks(blocks);
+    const split = splitPropertyValueBlocks(blocks);
     const described = await describeProperties(
       (query) => this.query(query),
-      flattenBlocks(content),
-      values
+      contentBlocks(split),
+      split.values,
+      split.valueChildren
     );
     return this.resolveRefTitles(
-      this.blocksToText(content, 0, { ...options, properties: described })
+      this.blocksToText(split.content, 0, {
+        ...options,
+        properties: described,
+        valueChildren: split.valueChildren,
+      })
     );
   }
 
@@ -581,20 +615,18 @@ export class LogseqOperations {
    * @param options.includeUuids - Append each block's uuid to its line
    * @param options.properties - Rendered properties per block, printed under
    *   each block's line
+   * @param options.valueChildren - Content blocks under value blocks, from
+   *   `splitPropertyValueBlocks`; each is printed under the property line that
+   *   shows its value
    *
    * @remarks
    * Leaves `[[uuid]]` references as stored, and shows only the properties it
    * is handed. {@link renderBlocks} is the display-facing version. Property
-   * value blocks are skipped either way: they are values, not content.
+   * value blocks are skipped either way: they are values, not content. Split
+   * them out first and pass `valueChildren`, or blocks written under a value
+   * are skipped with it.
    */
-  blocksToText(
-    blocks: Block[],
-    indent = 0,
-    options?: {
-      includeUuids?: boolean;
-      properties?: { get(block: Block): RenderedProperty[] | undefined };
-    }
-  ): string {
+  blocksToText(blocks: Block[], indent = 0, options?: OutlineOptions): string {
     const lines: string[] = [];
     const prefix = "  ".repeat(indent);
 
@@ -605,11 +637,7 @@ export class LogseqOperations {
       if (block.title || properties.length > 0) {
         const suffix = options?.includeUuids && block.uuid ? ` ((${block.uuid}))` : "";
         lines.push(`${prefix}-${block.title ? ` ${block.title}` : ""}${suffix}`);
-        for (const property of properties) {
-          lines.push(
-            `${prefix}  ${BLOCK_PROPERTY_MARKER} ${formatProperty(property, `${prefix}    `)}`
-          );
-        }
+        lines.push(...this.propertyLinesToText(properties, indent + 1, options));
       }
       if (block.children && block.children.length > 0) {
         const nested = this.blocksToText(block.children, indent + 1, options);
@@ -618,6 +646,36 @@ export class LogseqOperations {
     }
 
     return lines.join("\n");
+  }
+
+  /**
+   * Renders properties as `· Title: value` outline lines, each followed by the
+   * child blocks of the values it shows.
+   *
+   * @param indent - Outline level of the `·` lines; child blocks go one deeper
+   * @param filter.withChildrenOnly - Only the lines that have child blocks
+   *
+   * @internal
+   */
+  protected propertyLinesToText(
+    properties: readonly RenderedProperty[],
+    indent: number,
+    options: OutlineOptions | undefined,
+    filter?: { withChildrenOnly?: boolean }
+  ): string[] {
+    const prefix = "  ".repeat(indent);
+    const lines: string[] = [];
+    for (const property of properties) {
+      for (const line of propertyLines(property, options?.valueChildren ?? new Map())) {
+        if (filter?.withChildrenOnly && line.children.length === 0) continue;
+        lines.push(
+          `${prefix}${BLOCK_PROPERTY_MARKER} ${formatProperty(line.property, `${prefix}  `)}`
+        );
+        const nested = this.blocksToText(line.children, indent + 1, options);
+        if (nested) lines.push(nested);
+      }
+    }
+    return lines;
   }
 
   /**

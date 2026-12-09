@@ -233,7 +233,9 @@ export interface RenderedPage {
   /**
    * The blocks as an indented outline. Property values are not blocks and do
    * not appear as such; a block's own properties follow its line, prefixed
-   * with `·`.
+   * with `·`, and continuation lines of a multi-line value start with `|`.
+   * Blocks written under a text value are listed under that value's `·`
+   * line; for a page property, such a line opens the outline.
    */
   content: string;
 }

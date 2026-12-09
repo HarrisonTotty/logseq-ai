@@ -772,6 +772,137 @@ describe("LogseqOperations", () => {
       // Properties come from the page entity already fetched, not a second call.
       expect(calls.some((c) => c.method === "logseq.Editor.getPageProperties")).toBe(false);
     });
+
+    // A text value block is a full block: Logseq shows child blocks written
+    // under it, and getPageBlocksTree nests them under the value block. They
+    // carry no created-from-property; they are content.
+    describe("child blocks of a text value", () => {
+      const V = {
+        notesValue: "6a679000-0000-4000-8000-000000000011",
+        notesChild: "6a679000-0000-4000-8000-000000000012",
+        roomChild: "6a679000-0000-4000-8000-000000000013",
+        real: "6a679000-0000-4000-8000-000000000014",
+        deep: "6a679000-0000-4000-8000-000000000015",
+      };
+      const NOTES = ":user.property/notes-N1";
+
+      const withValueChildren = pageData(
+        { id: 1, uuid: P.page, name: "acme app", title: "Acme App", [NOTES]: 40 },
+        [
+          {
+            id: 20,
+            uuid: P.sync,
+            title: "",
+            [LOCATION]: { id: 22 },
+            children: [
+              {
+                id: 22,
+                uuid: P.roomValue,
+                title: "Room 4\n- not a child",
+                [FROM]: { id: 901 },
+                children: [
+                  {
+                    id: 23,
+                    uuid: V.roomChild,
+                    title: "child of value block",
+                    [ATTENDEE]: [{ id: 600 }],
+                    children: [{ id: 25, uuid: V.deep, title: "grandchild" }],
+                  },
+                ],
+              },
+              { id: 24, uuid: V.real, title: "real child" },
+            ],
+          },
+          // The page's own Notes value, with a block under it.
+          {
+            id: 40,
+            uuid: V.notesValue,
+            title: "See below",
+            [FROM]: { id: 902 },
+            children: [{ id: 41, uuid: V.notesChild, title: "page value child" }],
+          },
+        ]
+      );
+
+      function valueChildQueries() {
+        return (args: unknown[]) => {
+          const query = String(args[0]);
+          if (query.includes(":logseq.property/type")) {
+            return [...schemaRows, [NOTES, "Notes", "default"]];
+          }
+          if (query.includes("ground")) return entityRows;
+          return [];
+        };
+      }
+
+      const EXPECTED_OUTLINE = [
+        "· Notes: See below",
+        `  - page value child ((${V.notesChild}))`,
+        `- ((${P.sync}))`,
+        "  · Location: Room 4",
+        "    | - not a child",
+        `    - child of value block ((${V.roomChild}))`,
+        "      · Attendee: [[Alice]]",
+        `      - grandchild ((${V.deep}))`,
+        `  - real child ((${V.real}))`,
+      ].join("\n");
+
+      it("prints them under the value's property line, with uuids and properties", async () => {
+        const { fetchImpl, calls } = stubFetch({
+          "logseq.Editor.getPageData": withValueChildren,
+          "logseq.DB.datascriptQuery": valueChildQueries(),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const text = await ops.getPageContent("Acme App", { includeUuids: true });
+
+        expect(text).toBe(
+          ["Properties:", "  Notes: See below", "", "Blocks:", EXPECTED_OUTLINE].join("\n")
+        );
+        // Still one schema lookup and one entity lookup for the whole page.
+        expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(2);
+      });
+
+      it("keeps them in the content of get_pages and get_page_with_context", async () => {
+        const { fetchImpl } = stubFetch({
+          "logseq.Editor.getPageData": withValueChildren,
+          "logseq.DB.datascriptQuery": valueChildQueries(),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const pages = await ops.getPages(["Acme App"]);
+        const context = await ops.getPageWithContext("Acme App");
+
+        for (const content of [pages.pages[0]?.content, context?.page.content]) {
+          expect(content).toContain("· Notes: See below\n  - page value child");
+          expect(content).toContain("  · Location: Room 4\n    | - not a child\n");
+          expect(content).toContain("    - child of value block\n      · Attendee: [[Alice]]");
+        }
+        expect(pages.pages[0]?.properties).toEqual({ Notes: "See below" });
+      });
+
+      it("prints them under the block's property line in renderBlocks", async () => {
+        const { fetchImpl } = stubFetch({
+          "logseq.Editor.getPageData": withValueChildren,
+          "logseq.DB.datascriptQuery": valueChildQueries(),
+        });
+        global.fetch = fetchImpl as typeof fetch;
+
+        const fetched = await ops.getPage("Acme App");
+
+        expect(await ops.renderBlocks(fetched?.blocks.slice(0, 1) ?? [])).toBe(
+          [
+            "-",
+            "  · Location: Room 4",
+            "    | - not a child",
+            "    - child of value block",
+            "      · Attendee: [[Alice]]",
+            "      - grandchild",
+            "  - real child",
+          ].join("\n")
+        );
+      });
+    });
   });
 
   describe("findBlocks", () => {

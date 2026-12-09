@@ -14,10 +14,11 @@
  *
  * This module splits value blocks out of a block tree and renders the tags and
  * properties of pages and blocks as labeled `Title: value` lines instead; a
- * property page's choices become its `Choices` line. Logseq's own bookkeeping
- * (creator, timestamps, order, embeddings, view settings) is left out; user
- * and plugin properties, and the built-ins a user edits (tags, alias, task
- * status and dates, description, ...), are kept.
+ * property page's choices become its `Choices` line. Child blocks written
+ * under a text value are content and stay, printed under the value's line.
+ * Logseq's own bookkeeping (creator, timestamps, order, embeddings, view
+ * settings) is left out; user and plugin properties, and the built-ins a user
+ * edits (tags, alias, task status and dates, description, ...), are kept.
  *
  * Naming the values costs at most two queries per render, each skipped when
  * there is nothing to look up: one for the titles and types of the
@@ -59,6 +60,28 @@ const TAGS_IDENT = ":block/tags";
  * tell a block's properties from its children.
  */
 export const BLOCK_PROPERTY_MARKER = "·";
+
+/**
+ * Leads each continuation line of a multi-line property value.
+ *
+ * @remarks
+ * Child blocks written under a value print at the indent its continuation
+ * lines would take, so a value line reading `- something` must not pass for
+ * one of them.
+ */
+export const VALUE_CONTINUATION_MARKER = "|";
+
+/**
+ * A rendered property, with the entities behind each value.
+ *
+ * @remarks
+ * What lets a reader print the child blocks of a value block under the line
+ * that shows that value.
+ */
+export interface DescribedProperty extends RenderedProperty {
+  /** Entity ids behind each entry of `values`, index for index; none for scalars */
+  valueIds: number[][];
+}
 
 /** What display needs to know about a property. */
 interface PropertySchema {
@@ -177,35 +200,47 @@ export function isPropertyValueBlock(block: Block): boolean {
   return block.properties?.[CREATED_FROM_PROPERTY] !== undefined;
 }
 
+/** A block tree with its property value blocks taken out. */
+export interface SplitBlocks {
+  /** The content tree without value blocks */
+  content: Block[];
+  /** Value blocks keyed by entity id */
+  values: Map<number, Block>;
+  /**
+   * Content blocks under a value block, keyed by the value block's id; their
+   * own value blocks are split out in turn
+   */
+  valueChildren: Map<number, Block[]>;
+}
+
 /**
  * Separates property value blocks from a block tree.
  *
  * @param blocks - Tree as returned by `getPageBlocksTree` or `getBlock`
  * @returns The content tree without value blocks (the input is not
- *   modified), and the value blocks keyed by entity id so values can be
- *   rendered without another lookup
+ *   modified), the value blocks keyed by entity id so values can be rendered
+ *   without another lookup, and the content blocks found under value blocks
+ *
+ * @remarks
+ * A text value block is a full block in Logseq 2.0.4: the property editor
+ * shows its children (only url values and a property's default value are
+ * leaves, `leaf-property-value?`), and `getPageBlocksTree` nests them under
+ * it. They carry no `created-from-property`, so they are content - they come
+ * back in `valueChildren` for the reader to print under the property line.
  */
-export function splitPropertyValueBlocks(blocks: readonly Block[]): {
-  content: Block[];
-  values: Map<number, Block>;
-} {
+export function splitPropertyValueBlocks(blocks: readonly Block[]): SplitBlocks {
   const values = new Map<number, Block>();
-
-  const collectValues = (list: readonly Block[]): void => {
-    for (const block of list) {
-      if (isPropertyValueBlock(block)) values.set(block.id, block);
-      collectValues(block.children ?? []);
-    }
-  };
+  const valueChildren = new Map<number, Block[]>();
 
   const keepContent = (list: readonly Block[]): Block[] => {
     const kept: Block[] = [];
     for (const block of list) {
       if (isPropertyValueBlock(block)) {
-        // A value block's own properties hang off it in turn; register those
-        // values too, but nothing under a value block is content.
         values.set(block.id, block);
-        collectValues(block.children ?? []);
+        // Under a value block sit its own value blocks and any child blocks
+        // written under the value.
+        const children = keepContent(block.children ?? []);
+        if (children.length > 0) valueChildren.set(block.id, children);
         continue;
       }
       kept.push(block.children ? { ...block, children: keepContent(block.children) } : block);
@@ -213,12 +248,23 @@ export function splitPropertyValueBlocks(blocks: readonly Block[]): {
     return kept;
   };
 
-  return { content: keepContent(blocks), values };
+  return { content: keepContent(blocks), values, valueChildren };
 }
 
 /** Every block in a tree, parents before their children. */
 export function flattenBlocks(blocks: readonly Block[]): Block[] {
   return blocks.flatMap((block) => [block, ...flattenBlocks(block.children ?? [])]);
+}
+
+/**
+ * Every content block of a split tree, those under value blocks included,
+ * each once.
+ */
+export function contentBlocks(split: SplitBlocks): Block[] {
+  return [
+    ...flattenBlocks(split.content),
+    ...[...split.valueChildren.values()].flatMap((children) => flattenBlocks(children)),
+  ];
 }
 
 /** Attribute namespaces, sub-namespaces included, that belong to Logseq. */
@@ -251,6 +297,9 @@ export function isDisplayedProperty(ident: string): boolean {
  * @param holders - Pages and blocks to describe
  * @param valueBlocks - Value blocks already at hand, from
  *   {@link splitPropertyValueBlocks}; values found here need no lookup
+ * @param valueChildren - Content blocks under value blocks, from
+ *   {@link splitPropertyValueBlocks}; a value with child blocks is kept even
+ *   when its own text is empty, so the blocks have a line to sit under
  * @returns Rendered properties per holder, in display order; holders with
  *   nothing to show are absent
  *
@@ -262,8 +311,9 @@ export function isDisplayedProperty(ident: string): boolean {
 export async function describeProperties(
   runQuery: QueryRunner,
   holders: readonly PropertyHolder[],
-  valueBlocks: ReadonlyMap<number, Block> = new Map()
-): Promise<Map<PropertyHolder, RenderedProperty[]>> {
+  valueBlocks: ReadonlyMap<number, Block> = new Map(),
+  valueChildren: ReadonlyMap<number, readonly Block[]> = new Map()
+): Promise<Map<PropertyHolder, DescribedProperty[]>> {
   const entries = new Map<PropertyHolder, Array<[string, unknown]>>();
   const unknownIdents = new Set<string>();
 
@@ -306,13 +356,23 @@ export async function describeProperties(
     complete: entities !== null,
   };
 
-  const result = new Map<PropertyHolder, RenderedProperty[]>();
+  const result = new Map<PropertyHolder, DescribedProperty[]>();
   for (const [holder, list] of parsed) {
-    const rendered: RenderedProperty[] = [];
+    const rendered: DescribedProperty[] = [];
     for (const { ident, items } of list) {
       const schema = schemaOf(ident);
-      const values = renderValues(items, schema, lookup, ident === TAGS_IDENT ? holder : undefined);
-      if (values.length > 0) rendered.push({ title: schema.title, ident, values });
+      const values = renderValues(items, schema, lookup, {
+        tagHolder: ident === TAGS_IDENT ? holder : undefined,
+        valueChildren,
+      });
+      if (values.length > 0) {
+        rendered.push({
+          title: schema.title,
+          ident,
+          values: values.map((value) => value.text),
+          valueIds: values.map((value) => value.ids),
+        });
+      }
     }
     if (rendered.length > 0) result.set(holder, sortProperties(rendered));
   }
@@ -322,11 +382,53 @@ export async function describeProperties(
 /**
  * Formats a property as `Title: value, value`.
  *
- * @param continuation - Indent for the continuation lines of a multi-line value
+ * @param indent - Indent for the continuation lines of a multi-line value,
+ *   which then start with {@link VALUE_CONTINUATION_MARKER}; without it the
+ *   text is returned as is
  */
-export function formatProperty(property: RenderedProperty, continuation = ""): string {
-  const text = `${property.title}: ${property.values.join(", ")}`;
-  return continuation ? text.replace(/\n/g, `\n${continuation}`) : text;
+export function formatProperty(property: RenderedProperty, indent?: string): string {
+  const joined = property.values.filter((value) => value !== "").join(", ");
+  const text = joined ? `${property.title}: ${joined}` : `${property.title}:`;
+  if (indent === undefined) return text;
+  const [first = "", ...rest] = text.split("\n");
+  const marker = `${indent}${VALUE_CONTINUATION_MARKER}`;
+  return [first, ...rest.map((line) => (line ? `${marker} ${line}` : marker))].join("\n");
+}
+
+/** One outline line for a property, and the blocks that go under it. */
+export interface PropertyLine {
+  property: RenderedProperty;
+  /** Child blocks of the value block(s) the line shows */
+  children: Block[];
+}
+
+/**
+ * Lays a property out as outline lines, each with the child blocks of the
+ * values it shows.
+ *
+ * @param valueChildren - Content blocks under value blocks, from
+ *   {@link splitPropertyValueBlocks}
+ *
+ * @remarks
+ * A property takes one line. When several of its values exist and any of
+ * them has child blocks, each value takes a line of its own, so every child
+ * block sits under the value it belongs to.
+ */
+export function propertyLines(
+  property: RenderedProperty & { valueIds?: readonly (readonly number[])[] },
+  valueChildren: ReadonlyMap<number, readonly Block[]>
+): PropertyLine[] {
+  const { title, ident, values } = property;
+  const childrenOf = values.map((_, i) =>
+    uniqueBlocks((property.valueIds?.[i] ?? []).flatMap((id) => valueChildren.get(id) ?? []))
+  );
+  if (values.length <= 1 || childrenOf.every((children) => children.length === 0)) {
+    return [{ property: { title, ident, values }, children: childrenOf.flat() }];
+  }
+  return values.map((value, i) => ({
+    property: { title, ident, values: [value] },
+    children: childrenOf[i] ?? [],
+  }));
 }
 
 /**
@@ -358,7 +460,7 @@ export function propertiesByTitle(properties: readonly RenderedProperty[]): Reco
   for (const property of properties) {
     const key =
       property.title in byTitle ? `${property.title} (${property.ident})` : property.title;
-    byTitle[key] = property.values.join(", ");
+    byTitle[key] = property.values.filter((value) => value !== "").join(", ");
   }
   return byTitle;
 }
@@ -452,35 +554,63 @@ interface EntityLookup {
   complete: boolean;
 }
 
-/** Renders a property's items, dropping values that cannot be named. */
+/** A rendered value and the entities it came from. */
+interface RenderedValue {
+  text: string;
+  ids: number[];
+}
+
+/**
+ * Renders a property's items, dropping values that cannot be named.
+ *
+ * @param context.tagHolder - Set for a `Tags` line: the holder whose tags
+ *   these are
+ * @param context.valueChildren - Content blocks under value blocks; a value
+ *   with some is kept even when its text is empty
+ * @returns Values sorted by text; items that render alike are merged
+ */
 function renderValues(
   items: readonly ValueItem[],
   schema: PropertySchema,
   lookup: EntityLookup,
-  tagHolder: PropertyHolder | undefined
-): string[] {
-  const values = new Set<string>();
+  context: {
+    tagHolder: PropertyHolder | undefined;
+    valueChildren: ReadonlyMap<number, readonly Block[]>;
+  }
+): RenderedValue[] {
+  const values = new Map<string, number[]>();
   for (const item of items) {
     let text: string | undefined;
+    let id: number | undefined;
     if ("scalar" in item) {
       text = formatScalar(item.scalar, schema.type);
     } else {
-      const id = "ref" in item ? item.ref : item.maybeRef;
+      id = "ref" in item ? item.ref : item.maybeRef;
       const entity = lookup.get(id);
       if (entity) {
         if (entity.recycled) continue;
-        if (tagHolder && !showTag(entity, tagHolder)) continue;
+        if (context.tagHolder && !showTag(entity, context.tagHolder)) continue;
         text = formatEntity(entity, schema.type);
       } else if ("maybeRef" in item && lookup.complete) {
         // Nothing has that id, so it was a number after all. Had the lookup
         // failed there would be no telling, and an id shown as a value is
         // worse than no value.
         text = formatScalar(id, schema.type);
+        id = undefined;
       }
     }
-    if (text !== undefined && text !== "") values.add(text);
+    // A value with child blocks keeps its line even with no text, so the
+    // blocks have somewhere to sit.
+    const hasChildren = id !== undefined && context.valueChildren.has(id);
+    if (!text && !hasChildren) continue;
+    const key = text ?? "";
+    const ids = values.get(key) ?? [];
+    if (id !== undefined && !ids.includes(id)) ids.push(id);
+    values.set(key, ids);
   }
-  return [...values].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  return [...values]
+    .map(([text, ids]) => ({ text, ids }))
+    .sort((a, b) => a.text.localeCompare(b.text, undefined, { numeric: true }));
 }
 
 /**
@@ -542,7 +672,7 @@ function formatDateTime(epochMs: number): string {
 }
 
 /** Built-ins in their fixed order, then user properties by title. */
-function sortProperties(properties: RenderedProperty[]): RenderedProperty[] {
+function sortProperties<T extends RenderedProperty>(properties: T[]): T[] {
   const rank = (p: RenderedProperty): number => BUILT_IN_ORDER.get(p.ident) ?? BUILT_IN_ORDER.size;
   return properties.sort(
     (a, b) =>
@@ -561,6 +691,16 @@ function sortProperties(properties: RenderedProperty[]): RenderedProperty[] {
  */
 function fallbackSchema(ident: string): PropertySchema {
   return { title: ident.slice(ident.indexOf("/") + 1), type: "" };
+}
+
+/** Blocks without repeats, first occurrence kept. */
+function uniqueBlocks(blocks: readonly Block[]): Block[] {
+  const seen = new Set<number>();
+  return blocks.filter((block) => {
+    if (seen.has(block.id)) return false;
+    seen.add(block.id);
+    return true;
+  });
 }
 
 /** Reads what display needs off a value block in the tree. */

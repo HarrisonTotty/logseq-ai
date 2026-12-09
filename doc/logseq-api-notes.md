@@ -467,6 +467,13 @@ Different read paths treat these differently:
   block-level value as a child of its block - an unlabeled bullet among the
   content. Logseq's own child lookup (`:block/_parent` in `entity-plus`) drops
   anything with `created-from-property`; this endpoint does not.
+- **A text value block can have child blocks.** Only url values and a
+  property's default value are leaves (`leaf-property-value?`); the property
+  editor renders a `default` value through the block container and hides its
+  children only for `:logseq.property/default-value`. Blocks written under a
+  value have the value block as `:block/parent`, no `created-from-property`,
+  and come back from `getPageBlocksTree` nested under the value block. They
+  are ordinary, editable content.
 - **`getBlock` with `includeChildren` leaves them out** (`direct-child-blocks`
   removes them), but the block's own values are still on the block.
 
@@ -491,7 +498,12 @@ value can also be a hidden value block whose title is the target's uuid
 `renderPage` / `renderBlocks` in `@logseq-ai/core` (used by `get_page`,
 `get_block`, `get_pages`, `get_page_with_context` and the journal reads) take
 value blocks out of the outline and print properties instead: page properties
-in a `Properties:` section, a block's under its line as `· Title: value`. User
+in a `Properties:` section, a block's under its line as `· Title: value`, with
+continuation lines of a multi-line value marked `|`. Blocks under a value block
+stay in the outline, under the `·` line of the value they belong to (one line
+per value when several of a property's values have some); a page property's
+`·` line and its blocks open the outline. `get_block` has none to show:
+`direct-child-blocks` drops value blocks with their subtrees. User
 and plugin properties are shown, plus the built-ins people edit - tags (minus
 kind tags such as `Page`/`Journal` and tags with
 `:logseq.property.class/hide-from-node`), alias, status, priority, deadline,
