@@ -3233,3 +3233,62 @@ describe("LogseqOperations", () => {
     });
   });
 });
+
+// Schema edits (feat/mcp-schema) rename and delete tags and properties through
+// renameEntity/deleteEntity rather than renamePage/purgePage. Both have to keep
+// the [[Title]] lookup cache honest the same way, or a later reference links to
+// a renamed entity or to a hard-retracted uuid.
+describe("schema entity writes and the [[Title]] lookup cache", () => {
+  const PROPERTY_UUID = "6a678ba2-0000-4000-8000-0000000000e1";
+  const NEW_PAGE_UUID = "6a678ba2-0000-4000-8000-0000000000e2";
+  let ops: LogseqOperations;
+  let originalFetch: typeof global.fetch;
+  let lookups: string[];
+  let appended: string[];
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+    lookups = [];
+    appended = [];
+    global.fetch = routeFetch({
+      // The first lookup finds the property page; once it is gone, the
+      // title belongs to a page created for the reference.
+      "logseq.Editor.getPage": (args) => {
+        lookups.push(String(args[0]));
+        return json(
+          lookups.length === 1
+            ? { id: 1, uuid: PROPERTY_UUID, name: "memberof", title: "memberOf" }
+            : { id: 2, uuid: NEW_PAGE_UUID, name: "memberof", title: "memberOf" }
+        );
+      },
+      "logseq.Editor.appendBlockInPage": (args) => {
+        appended.push(String(args[1]));
+        return json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) });
+      },
+    }).fetchImpl as typeof fetch;
+    ops = new LogseqOperations(
+      new LogseqClient({
+        baseUrl: "http://localhost:12315",
+        retryBaseDelayMs: 0,
+        minRequestIntervalMs: 0,
+      }),
+      { readBackGraceMs: 0 }
+    );
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+  });
+
+  it.each([
+    ["deleteEntity", (o: LogseqOperations) => o.deleteEntity(PROPERTY_UUID)],
+    ["renameEntity", (o: LogseqOperations) => o.renameEntity(PROPERTY_UUID, "memberOf (old)")],
+  ])("%s drops cached lookups that resolve to the entity", async (_name, write) => {
+    await ops.createBlock({ pageName: "Journal", content: "See [[memberOf]]" });
+    await write(ops);
+    await ops.createBlock({ pageName: "Journal", content: "See [[memberOf]]" });
+
+    expect(lookups).toEqual(["memberOf", "memberOf"]);
+    expect(appended).toEqual([`See [[${PROPERTY_UUID}]]`, `See [[${NEW_PAGE_UUID}]]`]);
+  });
+});

@@ -788,9 +788,17 @@ export class LogseqOperations {
    * @remarks
    * Schema edits use this on entities they have already resolved; for content
    * pages prefer {@link renamePage}, which checks both titles first.
+   *
+   * Cached `[[Title]]` lookups that resolve to the entity are dropped, as
+   * {@link renamePage} and {@link purgePage} do: the old title no longer names
+   * it, so a later `[[Old Title]]` has to be looked up afresh rather than link
+   * to the renamed entity.
    */
   async renameEntity(uuid: string, newTitle: string): Promise<void> {
     const result = await this.client.renamePage(assertUuid(uuid), newTitle);
+    this.forgetCachedRefPages([uuid]);
+    this.refPageCache.delete(newTitle.toLowerCase());
+    this.invalidatePropertyCache();
     this.throwOnError(result, `Rename ${uuid} to "${newTitle}"`);
   }
 
@@ -801,10 +809,14 @@ export class LogseqOperations {
    * A page goes to the recycle bin. For tags and properties the live check and
    * the 2.0.4 source disagree (recycle bin vs. hard retraction); see
    * doc/logseq-api-notes.md. The property lookup cache is dropped either way,
-   * so a deleted property's title stops resolving to it.
+   * so a deleted property's title stops resolving to it, and so is every
+   * cached `[[Title]]` lookup that resolves to the entity: a hard-retracted
+   * uuid would otherwise be written into later references as a dangling
+   * `[[uuid]]`.
    */
   async deleteEntity(uuid: string): Promise<void> {
     const result = await this.client.deletePage(assertUuid(uuid));
+    this.forgetCachedRefPages([uuid]);
     this.invalidatePropertyCache();
     this.throwOnError(result, `Delete ${uuid}`);
   }
