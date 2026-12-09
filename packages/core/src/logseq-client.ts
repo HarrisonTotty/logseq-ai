@@ -836,6 +836,34 @@ export class LogseqClient {
     return this.call<void>("logseq.Editor.removeBlock", [uuid]);
   }
 
+  /**
+   * Moves a block, with its children, relative to a target.
+   *
+   * @param srcBlockUuid - Block to move
+   * @param targetUuid - Block to move relative to; with `children`, a page
+   *   works too
+   * @param options.children - Make the block the target's **first** child
+   * @param options.before - Make the block the first child of the target's
+   *   *parent*: the top of the target's sibling list, not the slot directly
+   *   before the target
+   *
+   * @remarks
+   * With neither flag the block becomes the target's next sibling. `before`
+   * wins if both are set.
+   *
+   * Logseq does nothing, and reports no error, when either uuid is unknown,
+   * when the target is inside the moved block's subtree, or when the block is
+   * already in place. Check both ends first and read the result back, as
+   * `LogseqOperations.moveBlock` does.
+   */
+  async moveBlock(
+    srcBlockUuid: string,
+    targetUuid: string,
+    options?: { before?: boolean; children?: boolean }
+  ): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.moveBlock", [srcBlockUuid, targetUuid, options ?? {}]);
+  }
+
   // ===========================================================================
   // Tags (classes)
   // ===========================================================================

@@ -313,6 +313,26 @@ describe("LogseqClient", () => {
 
       expect((await client.removeBlock("block-uuid")).success).toBe(true);
     });
+
+    it("moves a block, passing the placement flags through", async () => {
+      const sent: unknown[][] = [];
+      global.fetch = (async (_url: string, options?: RequestInit) => {
+        const body = JSON.parse(options?.body as string) as { method: string; args: unknown[] };
+        expect(body.method).toBe("logseq.Editor.moveBlock");
+        sent.push(body.args);
+        return new Response("null", { status: 200 });
+      }) as typeof fetch;
+
+      expect((await client.moveBlock("src", "target", { children: true })).success).toBe(true);
+      await client.moveBlock("src", "target");
+
+      // No flags means "next sibling"; it is sent as an empty options object,
+      // the same way insertBlock sends its options.
+      expect(sent).toEqual([
+        ["src", "target", { children: true }],
+        ["src", "target", {}],
+      ]);
+    });
   });
 
   describe("search", () => {
@@ -628,6 +648,7 @@ describe("isReadOnlyMethod", () => {
     "logseq.Editor.deletePage",
     "logseq.Editor.upsertNodes",
     "logseq.Editor.removeBlock",
+    "logseq.Editor.moveBlock",
     "logseq.UI.showMsg",
   ])("treats %s as a mutation", (method) => {
     expect(isReadOnlyMethod(method)).toBe(false);

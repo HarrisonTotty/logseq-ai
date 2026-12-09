@@ -320,6 +320,7 @@ the `minRequestIntervalMs` option.
 | `create_blocks` | Create multiple blocks with hierarchy, on a page or under a block |
 | `update_block` | Update a block's content |
 | `delete_block` | Delete a block |
+| `move_block` | Move a block and its children before/after another block, under it (first or last child), or to the end of a page |
 | `query_logseq` | Run Datalog queries |
 | `update_page_properties` | Update properties on an existing page |
 
@@ -438,6 +439,11 @@ timeout cannot leave a half-built page behind. If a title cannot be resolved,
 that tree falls back to one insert per block, which resolves references itself
 at the cost of atomicity.
 
+Block references are written as `((block-uuid))`. Logseq's single-block inserts
+store them without the reference edge, so the referenced block would show no
+backlink; every block holding one is saved a second time right after it is
+created, which adds the edge (`get_block_backlinks` then finds it).
+
 Reads go the other way: `get_page` and friends render `[[uuid]]` back as
 `[[Page Title]]`, resolving every reference on the page in one query. A uuid
 whose page cannot be named is left as-is rather than dropped.
@@ -446,11 +452,20 @@ whose page cannot be named is left as-is rather than dropped.
 
 Every edit tool addresses blocks by uuid, so reads can hand you the uuids
 directly: pass `includeUuids: true` to `get_page` and each line comes back as
-`- text ((uuid))`, ready for `update_block`, `delete_block`, or
+`- text ((uuid))`, ready for `update_block`, `delete_block`, `move_block`, or
 `create_blocks({ parentBlockUuid })`. `get_block` re-reads a single subtree by
 uuid (uuids always included), and `find_blocks` locates blocks by text, page,
 and/or tag without hand-writing Datalog - values are escaped and recycle-bin
 content filtered automatically.
+
+`move_block` restructures without rewriting: the block keeps its uuid, text,
+properties and incoming references, and its children come along. Give a
+`targetBlockUuid` with a `position` (`before`, `after`, `firstChild`,
+`lastChild`), or a `pageName` to append it to the end of that page's top level;
+moves between pages work too. Logseq skips a move it will not make without
+saying so, so both ends are checked first - a target inside the block's own
+subtree, a recycled block or a property value is refused - and the block's new
+place is read back and reported.
 
 #### The Recycle Bin
 

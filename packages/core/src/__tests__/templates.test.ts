@@ -277,6 +277,49 @@ describe("template operations", () => {
       expect(insert?.args[0]).toBe("55555555-5555-4555-8555-555555555555");
     });
 
+    // Each insert position writes block by block somewhere; a variable value
+    // carrying a ((block)) reference must come out with a backlink on all of them.
+    it.each([
+      ["append", {}],
+      ["prepend", { insertPosition: "prepend" as const }],
+      ["under-heading", { insertPosition: "under-heading" as const, heading: "## Log" }],
+    ])("re-saves blocks that gain a block reference (%s)", async (_label, position) => {
+      const ref = "((99999999-9999-4999-8999-999999999999))";
+      const written = (args: unknown[]) => ({
+        id: 9,
+        uuid: `uuid-of ${String(args[1])}`,
+        title: String(args[1]),
+      });
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.DB.datascriptQuery": templateQueryResponder,
+        "logseq.Editor.getPageData": pageData(
+          { id: 1, uuid: "66666666-6666-4666-8666-666666666666", title: "Project" },
+          [{ id: 5, uuid: "55555555-5555-4555-8555-555555555555", title: "## Log" }]
+        ),
+        "logseq.Editor.appendBlockInPage": written,
+        "logseq.Editor.prependBlockInPage": written,
+        "logseq.Editor.insertBlock": written,
+        "logseq.Editor.insertBatchBlock": [],
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.createBlocksFromTemplate({
+        pageName: "Project",
+        template: "Meeting",
+        variables: { project: ref, owner: ref },
+        ...position,
+      });
+
+      const resaves = calls
+        .filter((c) => c.method === "logseq.Editor.updateBlock")
+        .map((c) => c.args[1]);
+      expect(resaves.sort()).toEqual([`## Agenda for ${ref}`, `Owner: ${ref}`]);
+      // Every re-save targets the block its own insert returned.
+      for (const call of calls.filter((c) => c.method === "logseq.Editor.updateBlock")) {
+        expect(call.args[0]).toBe(`uuid-of ${String(call.args[1])}`);
+      }
+    });
+
     it("throws when the requested heading is absent", async () => {
       const { fetchImpl } = stubFetch({
         "logseq.DB.datascriptQuery": templateQueryResponder,

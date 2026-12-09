@@ -75,6 +75,15 @@ export function makeStubOps(): StubOps {
     createBlock: vi.fn().mockResolvedValue(BLOCK),
     updateBlock: vi.fn().mockResolvedValue(undefined),
     deleteBlock: vi.fn().mockResolvedValue(undefined),
+    moveBlock: vi.fn().mockResolvedValue({
+      uuid: BLOCK.uuid,
+      parentUuid: PAGE.uuid,
+      pageUuid: PAGE.uuid,
+      pageName: PAGE.title,
+      index: 1,
+      siblingCount: 3,
+      moved: true,
+    }),
     createBlocks: vi.fn().mockResolvedValue({
       created: 2,
       rootBlocks: [{ uuid: BLOCK.uuid, content: "a block" }],

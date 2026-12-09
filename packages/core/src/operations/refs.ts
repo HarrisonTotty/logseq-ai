@@ -104,6 +104,26 @@ export function hasRefMarkup(nodes: BlockNode[]): boolean {
 }
 
 /**
+ * Matches a `((uuid))` block reference.
+ *
+ * @remarks
+ * Mirrors Logseq's own `block-ref-re` (`logseq.common.util.block-ref`): hex
+ * digits of either case, nothing else between the parentheses. Text that does
+ * not match is never turned into a `:block/refs` edge, so it needs no re-save.
+ */
+const BLOCK_REF_PATTERN =
+  /\(\([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\)\)/;
+
+/**
+ * Whether block text contains a `((uuid))` block reference.
+ *
+ * @see {@link LogseqOperations.linkBlockRefs} for why this matters on write.
+ */
+export function hasBlockRef(content: string): boolean {
+  return BLOCK_REF_PATTERN.test(content);
+}
+
+/**
  * Collects the distinct uuids referenced by rendered block text.
  */
 export function collectRefUuids(text: string): string[] {

@@ -4,6 +4,7 @@
  */
 
 import type { TASK_STATUSES, TASK_PRIORITIES } from "./db-idents.js";
+import type { MOVE_BLOCK_POSITIONS } from "./operations/move.js";
 
 /**
  * Logseq block representation.
@@ -148,6 +149,48 @@ export interface UpdateBlockOptions {
   content?: string;
   /** Property values to set, keyed by `:db/ident` */
   properties?: Record<string, unknown>;
+}
+
+/**
+ * Where a moved block goes relative to its target block: `before`/`after`
+ * make it the target's sibling, `firstChild`/`lastChild` nest it under the
+ * target.
+ */
+export type MoveBlockPosition = (typeof MOVE_BLOCK_POSITIONS)[number];
+
+/**
+ * Options for moving a block. Give exactly one of `targetBlockUuid` (with
+ * `position`) or `pageName`.
+ */
+export interface MoveBlockOptions {
+  /** Block to move; its children move with it */
+  uuid: string;
+  /** Block to move relative to */
+  targetBlockUuid?: string | undefined;
+  /** Where to put the block relative to `targetBlockUuid`; required with it */
+  position?: MoveBlockPosition | undefined;
+  /** Page, by title or uuid, whose top level the block is appended to */
+  pageName?: string | undefined;
+}
+
+/**
+ * Where a moved block ended up, as read back from the graph.
+ */
+export interface MoveBlockResult {
+  /** The moved block */
+  uuid: string;
+  /** Block or page the block now sits directly under */
+  parentUuid: string;
+  /** Page the block is now on */
+  pageUuid: string;
+  /** Display title of that page */
+  pageName: string;
+  /** Position among the parent's child blocks, counting from 0 */
+  index: number;
+  /** Number of child blocks the parent has, this one included */
+  siblingCount: number;
+  /** False when the block was already in the requested place, so nothing was written */
+  moved: boolean;
 }
 
 /**

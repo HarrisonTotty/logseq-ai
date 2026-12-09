@@ -4,6 +4,7 @@
  */
 
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { MOVE_BLOCK_POSITIONS } from "@logseq-ai/core";
 import { CONTENT_RULES } from "./content-rules.js";
 
 /** Shared schema for a node in a block tree. */
@@ -379,6 +380,46 @@ export const pageTools: Tool[] = [
         uuid: {
           type: "string",
           description: "UUID of the block to delete",
+        },
+      },
+      required: ["uuid"],
+    },
+  },
+  {
+    name: "move_block",
+    description:
+      "Move a block, together with its children, to a new place: before or after another " +
+      "block, nested under it as its first or last child, or to the end of a page's top level. " +
+      "Give exactly one of targetBlockUuid (with position) or pageName. The block keeps its " +
+      "uuid, text, properties and references, and can move between pages. Refuses to move a " +
+      "block into its own subtree. The new position is read back from the graph and reported.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        uuid: {
+          type: "string",
+          description: "UUID of the block to move; its children move with it",
+        },
+        targetBlockUuid: {
+          type: "string",
+          description:
+            "UUID of the block to move relative to (exactly one of targetBlockUuid or " +
+            "pageName). Requires position.",
+        },
+        position: {
+          type: "string",
+          enum: [...MOVE_BLOCK_POSITIONS],
+          description:
+            "Where to put the block relative to targetBlockUuid: 'before' or 'after' make it " +
+            "the target's sibling; 'firstChild' or 'lastChild' nest it under the target. " +
+            "Only valid with targetBlockUuid.",
+        },
+        pageName: {
+          type: "string",
+          description:
+            "Title or uuid of a page: moves the block to the end of the page's top level " +
+            "(exactly one of targetBlockUuid or pageName). To put it at the top of a page, " +
+            "use position 'before' with the page's first block instead.",
         },
       },
       required: ["uuid"],

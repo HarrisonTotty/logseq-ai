@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect } from "vitest";
-import { TASK_STATUSES, TASK_PRIORITIES } from "@logseq-ai/core";
+import { TASK_STATUSES, TASK_PRIORITIES, MOVE_BLOCK_POSITIONS } from "@logseq-ai/core";
 import { tools } from "../tools/index.js";
 import { pageTools } from "../tools/page-tools.js";
 import { taskTools } from "../tools/task-tools.js";
@@ -169,5 +169,15 @@ describe("purge_page schema", () => {
     const description = tools.find((t) => t.name === "purge_page")?.description ?? "";
     expect(description).toContain("includeNestedPages");
     expect(description).toContain("nested under it");
+  });
+});
+
+describe("move_block schema", () => {
+  it("exposes core's move positions", () => {
+    expect(schemaOf("move_block").properties?.position?.enum).toEqual([...MOVE_BLOCK_POSITIONS]);
+  });
+
+  it("requires only the block, since the destination is one of two keys", () => {
+    expect(schemaOf("move_block").required).toEqual(["uuid"]);
   });
 });

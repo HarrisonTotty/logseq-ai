@@ -7,6 +7,7 @@
  * - Journals (getToday, appendToToday, getRecentJournals)
  * - Link discovery (findRelatedPages, getBlockBacklinks)
  * - Templates (listTemplates, createPageFromTemplate, ...)
+ * - Moving blocks (moveBlock)
  *
  * @module
  */
@@ -35,6 +36,8 @@ import type {
   CreatePageFromTemplateResult,
   CreateBlocksFromTemplateOptions,
   CreateBlocksFromTemplateResult,
+  MoveBlockOptions,
+  MoveBlockResult,
 } from "../types.js";
 
 import { LogseqOperations as BaseOperations } from "./base.js";
@@ -69,6 +72,10 @@ import {
   createBlocksFromTemplate as _createBlocksFromTemplate,
 } from "./templates.js";
 
+import { moveBlock as _moveBlock } from "./move.js";
+
+export { MOVE_BLOCK_POSITIONS } from "./move.js";
+
 export {
   formatJournalTitle,
   isoToEpochMs,
@@ -96,6 +103,20 @@ export {
 export class LogseqOperations extends BaseOperations {
   constructor(client: LogseqClient, options?: { readBackGraceMs?: number }) {
     super(client, options);
+  }
+
+  // ===========================================================================
+  // Moving blocks
+  // ===========================================================================
+
+  /**
+   * Moves a block, with its children, before or after another block, under
+   * it as its first or last child, or to the end of a page's top level.
+   *
+   * @returns Where the block ended up, read back from the graph
+   */
+  async moveBlock(options: MoveBlockOptions): Promise<MoveBlockResult> {
+    return _moveBlock(this, options);
   }
 
   // ===========================================================================

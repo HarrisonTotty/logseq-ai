@@ -23,6 +23,7 @@ import {
   createBlockSchema,
   createBlocksSchema,
   updateBlockSchema,
+  moveBlockSchema,
   createPageSchema,
   renamePageSchema,
   restorePageSchema,
@@ -461,6 +462,51 @@ describe("Page Schemas", () => {
       expect(() => updateBlockSchema.parse({})).toThrow();
       expect(() => updateBlockSchema.parse({ uuid: "123" })).toThrow();
       expect(() => updateBlockSchema.parse({ content: "Test" })).toThrow();
+    });
+  });
+
+  describe("moveBlockSchema", () => {
+    const uuid = "22222222-2222-4222-8222-222222222222";
+    const target = "44444444-4444-4444-8444-444444444444";
+
+    it("accepts a target block with each position", () => {
+      for (const position of ["before", "after", "firstChild", "lastChild"]) {
+        expect(moveBlockSchema.parse({ uuid, targetBlockUuid: target, position })).toEqual({
+          uuid,
+          targetBlockUuid: target,
+          position,
+        });
+      }
+    });
+
+    it("accepts a page on its own", () => {
+      expect(moveBlockSchema.parse({ uuid, pageName: "Archive" })).toEqual({
+        uuid,
+        pageName: "Archive",
+      });
+    });
+
+    it("requires uuid and exactly one destination", () => {
+      expect(() => moveBlockSchema.parse({ pageName: "Archive" })).toThrow();
+      expect(() => moveBlockSchema.parse({ uuid })).toThrow(/Either targetBlockUuid or pageName/);
+      expect(() =>
+        moveBlockSchema.parse({ uuid, targetBlockUuid: target, position: "after", pageName: "A" })
+      ).toThrow(/not both/);
+    });
+
+    it("requires a position with a target block, and refuses one with a page", () => {
+      expect(() => moveBlockSchema.parse({ uuid, targetBlockUuid: target })).toThrow(
+        /position is required/
+      );
+      expect(() => moveBlockSchema.parse({ uuid, pageName: "A", position: "lastChild" })).toThrow(
+        /only applies/
+      );
+    });
+
+    it("rejects an unknown position", () => {
+      expect(() =>
+        moveBlockSchema.parse({ uuid, targetBlockUuid: target, position: "inside" })
+      ).toThrow();
     });
   });
 

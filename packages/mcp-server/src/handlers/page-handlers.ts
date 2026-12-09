@@ -11,6 +11,7 @@ import type {
   FindBlocksOptions,
   FindPagesByPropertiesOptions,
   FindOrphanPagesOptions,
+  MoveBlockResult,
   UpdatePagePropertiesOptions,
 } from "@logseq-ai/core";
 import type { ToolResult } from "../types.js";
@@ -32,6 +33,7 @@ import {
   createBlockSchema,
   updateBlockSchema,
   deleteBlockSchema,
+  moveBlockSchema,
   queryLogseqSchema,
   getCurrentGraphSchema,
   getGraphStatsSchema,
@@ -349,6 +351,19 @@ export async function handlePageTools(
       };
     }
 
+    case "move_block": {
+      const { uuid, targetBlockUuid, position, pageName } = validate(moveBlockSchema, args);
+      const result = await ops.moveBlock({
+        uuid,
+        ...(targetBlockUuid && { targetBlockUuid }),
+        ...(position && { position }),
+        ...(pageName && { pageName }),
+      });
+      return {
+        content: [{ type: "text", text: describeMove(result) }],
+      };
+    }
+
     case "query_logseq": {
       const { query } = validate(queryLogseqSchema, args);
       const results = await ops.query(query);
@@ -522,4 +537,22 @@ export async function handlePageTools(
     default:
       return null;
   }
+}
+
+/**
+ * Describes where move_block left a block.
+ *
+ * @remarks
+ * The position is the one read back from the graph, so the text can be
+ * trusted as the block's actual place rather than an echo of the request.
+ */
+function describeMove(result: MoveBlockResult): string {
+  const position = `position ${result.index + 1} of ${result.siblingCount}`;
+  const place =
+    result.parentUuid === result.pageUuid
+      ? `${position} at the top level of "${result.pageName}"`
+      : `${position} under block ${result.parentUuid} on "${result.pageName}"`;
+  return result.moved
+    ? `Moved block ${result.uuid} to ${place}.`
+    : `Block ${result.uuid} is already at ${place}; nothing was changed.`;
 }

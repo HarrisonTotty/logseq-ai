@@ -180,8 +180,8 @@ Markdown, so:
   therefore not a fix.
 - **`#tag` fails the whole call** with `DB write failed with invalid data`.
 - **`((block-uuid))` keeps its text but gets no `:block/refs` edge.** The
-  single-block inserts (`appendBlockInPage`, `insertBlock`) do not add it
-  either; only re-saving the block with `updateBlock` does.
+  single-block inserts do not add it either; only re-saving the block with
+  `updateBlock` does (see [Block references need a second save](#block-references-need-a-second-save)).
 - Markdown links such as `[#label](https://…)`, inline code, and `## headings`
   batch fine.
 
@@ -192,8 +192,45 @@ already names the fresh uuid. Rewrite it from the original content instead.
 contains reference markup (`[[`, `((`, or a `#tag`), it writes the tree one
 block at a time with `insertBlock`, after resolving `[[Title]]` to `[[uuid]]`.
 Trees without references still take the fast batch path. Page references and
-tags written this way get real edges; block references still do not (see
-above), which `createBlocks` does not yet work around.
+tags written this way get real edges; block references get theirs from a
+second save, described next.
+
+## Block references need a second save
+
+`appendBlockInPage`, `prependBlockInPage` and `insertBlock` store a block
+containing `((block-uuid))` with the text intact but **no `:block/refs` edge**
+to the referenced block. The reference renders, but the referenced block shows
+no backlink, and `get_block_backlinks` or any `:block/refs` query misses it.
+`[[page]]` references and `#tags` in the same block do get their edges.
+(Verified on Logseq 2.0.4 for `appendBlockInPage` and `insertBlock`. In the
+bundled source `appendBlockInPage` and `prependBlockInPage` both delegate to
+the API's `insert_block`, so the prepend variant shares the behaviour.)
+
+Saving the block again with the same text adds the edge:
+
+```json
+{ "method": "logseq.Editor.updateBlock", "args": ["<block-uuid>", "See ((<target-uuid>))"] }
+```
+
+`LogseqOperations` does this in one place (`linkBlockRefs`). Every
+single-block write path re-saves a block straight after its insert when its
+text holds a `((uuid))` reference, before any tags or properties are applied:
+`createBlock`, the per-block path of `createBlocks` and `insertBlockTree`,
+`prependBlock`, and a new page's initial `content` - and through them
+`append_to_today`, `create_task` and template instantiation. The re-save sends
+the exact text that was inserted, with `[[Title]]` already resolved to
+`[[uuid]]`. Blocks without a block reference cost no extra request. Only
+Logseq's own block-reference form counts: `((` + a uuid + `))`, nothing else
+inside the parentheses.
+
+If the re-save fails, the error names the block, which is already written.
+Re-save it with `update_block` and the same text rather than creating it again.
+
+In the bundled source, `updateBlock` goes through the editor's
+`save-block-if-changed!`, which skips a save whose text equals the block's
+current title. The live check above still showed the edge being added, but
+this is the first thing to re-test if backlinks go missing after a Logseq
+upgrade.
 
 ## Child inserts land *before* existing children
 
@@ -218,6 +255,54 @@ fractional index that sorts lexically:
 
 `createBlocks`, `create_block` and `insertBlockTree` in `@logseq-ai/core` do
 this re-anchoring automatically.
+
+## `moveBlock`: three placements, and silent refusals
+
+`logseq.Editor.moveBlock(srcUuid, targetUuid, opts)` moves a block together
+with its children. Reading the bundled source (Logseq 2.0.4:
+`logseq.api.editor/move_block` → `frontend.handler.dnd/move-blocks` →
+`logseq.outliner.core/move-blocks`), `opts` selects one of three placements:
+
+| `opts`             | Where `src` lands                                               |
+| ------------------ | --------------------------------------------------------------- |
+| `{}`               | Next sibling of `target`                                        |
+| `{children: true}` | **First** child of `target` (a page uuid works as `target`)     |
+| `{before: true}`   | First child of `target`'s **parent** - the top of the sibling list, *not* directly before `target` |
+
+`before` wins if both flags are set. There is no "last child" placement and no
+"directly before" placement; both have to be built from the other two:
+
+- directly before `T`: after `T`'s previous sibling, or `{children: true}` on
+  `T`'s parent when `T` is the first child;
+- last child of `P` (or end of a page): after `P`'s current last child, or
+  `{children: true}` on `P` when it has none.
+
+When moving across pages, the block's children follow it: the outliner rewrites
+their `:block/page`.
+
+**The API skips a move it will not make, with no error.** All of these return
+success and change nothing:
+
+- either uuid is unknown (the handler checks that both blocks loaded and quietly
+  returns otherwise);
+- the target is inside the moved block's own subtree, or is the block itself;
+- the block is already in the requested place.
+
+Sibling anchors also need care: property values are stored as blocks among
+their owner's children (`:block/parent` is the owner, with
+`:logseq.property/created-from-property` set). Moving a block "after" one makes
+the moved block a property value of the parent, so anchors must be ordinary
+content blocks. Deleted blocks are moved to a hidden built-in page titled
+"Recycle" (root marked `:logseq.property/deleted-at`), which is not a sensible
+place to move into or out of.
+
+`moveBlock` in `@logseq-ai/core` (the `move_block` tool) checks both ends
+before writing - existence, the subtree rule, recycled blocks and property
+values - uses only the `{}` and `{children: true}` placements with
+content-block anchors, and reads the destination page's outline back to
+confirm the block's parent and position. Not yet confirmed against a live
+graph: that the HTTP call returns only after the move is applied, so an
+immediate read-back sees it.
 
 ## There is no `[[Page|label]]` syntax
 
