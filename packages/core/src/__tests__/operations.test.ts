@@ -1387,7 +1387,11 @@ describe("LogseqOperations", () => {
       const { checks } = timedOutPurge([true, true]);
 
       const gracedOps = new LogseqOperations(
-        new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+        new LogseqClient({
+          baseUrl: "http://localhost:12315",
+          retryBaseDelayMs: 0,
+          minRequestIntervalMs: 0,
+        }),
         { readBackGraceMs: 1 }
       );
       const error = (await gracedOps.purgePage("Old Notes").catch((e: unknown) => e)) as Error;
@@ -1403,7 +1407,11 @@ describe("LogseqOperations", () => {
       const { checks } = timedOutPurge([true, false]);
 
       const gracedOps = new LogseqOperations(
-        new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+        new LogseqClient({
+          baseUrl: "http://localhost:12315",
+          retryBaseDelayMs: 0,
+          minRequestIntervalMs: 0,
+        }),
         { readBackGraceMs: 1 }
       );
       const error = (await gracedOps.purgePage("Old Notes").catch((e: unknown) => e)) as Error;
