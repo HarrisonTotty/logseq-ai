@@ -1,5 +1,6 @@
 // Client
 export { LogseqClient, stripSearchHighlights } from "./logseq-client.js";
+export { DEFAULT_MIN_REQUEST_INTERVAL_MS } from "./request-gate.js";
 
 // Operations
 export {

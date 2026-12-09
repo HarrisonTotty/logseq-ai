@@ -301,6 +301,20 @@ friends. Pure query paths (`datascriptQuery`, `getAllPages`) are unaffected.
 `LogseqClient` reports this as a timeout with an actionable message. There is no
 workaround beyond keeping the Logseq window visible.
 
+## No server-side pacing
+
+Logseq's HTTP server (Fastify in the Electron main process, `electron.server`
+in the bundle) forwards each request to the app window over IPC as soon as it
+arrives: `api-handler!` calls `invoke-logseq-api!`, which sends
+`:invokeLogseqAPI` and waits for the matching sync reply. Only a CORS plugin
+and the token pre-handler are registered; there is no queue, concurrency limit
+or rate limit on that path, so a burst of requests from several callers all
+lands on the app at once and Logseq becomes sluggish.
+
+`LogseqClient` paces requests itself: consecutive request starts are at least
+`minRequestIntervalMs` apart (default 100 ms; `LOGSEQ_MIN_REQUEST_INTERVAL_MS`
+for the MCP server), across concurrent callers and including retries.
+
 ## Search results
 
 `logseq.App.search` returns pages and blocks in one array:
