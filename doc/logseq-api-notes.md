@@ -183,13 +183,18 @@ plugin-namespace properties sit alongside user ones. Title lookups here are
 case-insensitive and pick a **user** property first, then a built-in, then
 anything else, then a plugin one. Two candidates of the same kind (that do not
 differ in exact case) are refused as ambiguous; pass the `:db/ident` instead.
-Properties in the recycle bin are ignored.
+Properties in the recycle bin are ignored. A key that contains `/` or starts
+with `:` is read as an ident; if no property has it, the write is refused
+rather than creating a property with that title (Logseq refuses `/` in titles
+anyway).
 
 ### A discarded property write still reports success
 
 `upsertBlockProperty` returns `{"success": true}` whether or not the value was
 stored. When the property could not be created, nothing lands and nothing
-complains — the page simply keeps its old value.
+complains — the page simply keeps its old value. Properties are now resolved or
+created before any value is written, so an unwritten key means the value
+itself did not take or did not read back as sent.
 
 The only reliable check is to read the property back after writing.
 `updatePageProperties` does this and returns the keys that did not take in
@@ -412,6 +417,30 @@ the wrong thing.
 - Other namespaced attributes keep it: `":logseq.property/status"`.
 - Pulled refs become objects: `{"ident": ":logseq.property/status.doing"}`.
 - `:db/ident` → `"ident"`, `:db/id` → `"id"`.
+
+The same rule applies to keyword **values** in `:find` results
+(`normalize-keyword-for-json`, read from the 2.0.4 source): a keyword whose
+namespace is `block`, `db` or `file`, or that has no namespace at all, arrives
+as its bare name; any other keyword keeps the colon and namespace.
+
+| Stored | Arrives as |
+|---|---|
+| `:default` (a property type) | `"default"` |
+| `:db.cardinality/one` | `":db.cardinality/one"` |
+| `:block/alias` (a built-in property ident) | `"alias"` |
+| `:user.property/team-Ab3k9QpZ` | `":user.property/team-Ab3k9QpZ"` |
+
+A bare `"alias"` is not a usable ident: `upsertBlockProperty` puts an
+unqualified key in the caller's plugin namespace. Select idents as strings
+instead, which Logseq's own queries do too:
+
+```clojure
+[:find ?ident ?title
+ :where
+ [?p :db/ident ?ident-kw]
+ [(str ?ident-kw) ?ident]
+ [?p :block/title ?title]]
+```
 
 ## Batch writes: `upsertNodes`
 

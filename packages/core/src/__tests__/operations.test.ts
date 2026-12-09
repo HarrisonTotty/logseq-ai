@@ -1283,8 +1283,8 @@ describe("LogseqOperations", () => {
 
     it("reports a property Logseq accepted but did not store", async () => {
       // upsertBlockProperty returns success even when the value is discarded,
-      // which is what happens when the property cannot be created in the
-      // caller's namespace. Only the read-back reveals it.
+      // and the property exists, so nothing else complains. Only the read-back
+      // reveals it.
       const { fetchImpl } = stubFetch({
         "logseq.Editor.getPageData": pageData({ id: 1, uuid: "page-uuid", title: "Alice" }),
         "logseq.Editor.getPageProperties": { Team: "Old" },
@@ -1336,7 +1336,8 @@ describe("LogseqOperations", () => {
                   ":user.property/nickname-Zq8x2LmN",
                   "Nickname",
                   "prop-uuid",
-                  ":default",
+                  // Logseq sends an un-namespaced keyword as its bare name.
+                  "default",
                   ":db.cardinality/one",
                 ],
               ]

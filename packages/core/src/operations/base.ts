@@ -64,7 +64,7 @@ import {
   epochMsToIso,
   notRecycled,
 } from "./helpers.js";
-import { PropertyIndex, keywordName, propertyNamespace } from "./properties.js";
+import { PropertyIndex, keywordName, looksLikeIdent, propertyNamespace } from "./properties.js";
 import {
   collectPageRefTitles,
   collectRefUuids,
@@ -305,6 +305,11 @@ export class LogseqOperations {
    * so a value must not land on one, and a deleted title must not shadow - or
    * make ambiguous - a live property's.
    *
+   * The ident is selected as a string. Returned as a keyword, a built-in such
+   * as `:block/alias` would cross the HTTP bridge as the bare `"alias"`, and a
+   * value written to that unqualified key lands in a new plugin-namespace
+   * property instead of the built-in.
+   *
    * @internal
    */
   protected async getPropertyIndex(): Promise<PropertyIndex> {
@@ -315,7 +320,8 @@ export class LogseqOperations {
        :where
        [?p :block/tags ?c]
        [?c :db/ident ${PROPERTY_CLASS_IDENT}]
-       [?p :db/ident ?ident]
+       [?p :db/ident ?ident-kw]
+       [(str ?ident-kw) ?ident]
        [?p :block/title ?title]
        ${notRecycled("?p")}]
     `);
@@ -483,6 +489,11 @@ export class LogseqOperations {
 
   /**
    * Finds live user properties whose title matches, case-insensitively.
+   *
+   * @remarks
+   * The ident is selected as a string, as in {@link getPropertyIndex}, so it
+   * arrives exactly as stored whatever its namespace.
+   *
    * @internal
    */
   private async findUserPropertiesByTitle(title: string): Promise<PropertyRef[]> {
@@ -491,7 +502,8 @@ export class LogseqOperations {
        :where
        [?p :block/tags ?c]
        [?c :db/ident ${PROPERTY_CLASS_IDENT}]
-       [?p :db/ident ?ident]
+       [?p :db/ident ?ident-kw]
+       [(str ?ident-kw) ?ident]
        [?p :block/title ?title]
        [(clojure.string/lower-case ?title) ?lower-title]
        [(= ?lower-title "${escapeQueryString(title.toLowerCase())}")]
@@ -1232,7 +1244,8 @@ export class LogseqOperations {
    *
    * @returns The page's properties after the update
    * @throws {LogseqNotFoundError} If the page doesn't exist
-   * @throws {LogseqValidationError} If a property title is ambiguous
+   * @throws {LogseqValidationError} If a property title is ambiguous, or a key
+   *   shaped like an ident matches no property
    *
    * @remarks
    * Properties in DB graphs are first-class entities, not `key:: value` text in
@@ -1270,8 +1283,10 @@ export class LogseqOperations {
 
     // Compare what is actually stored, before against after. Comparing the
     // request against `before` would count a write as successful even when
-    // Logseq accepted the call and stored nothing, which it does whenever the
-    // property could not be created in the caller's namespace.
+    // Logseq accepted the call and stored nothing: upsertBlockProperty reports
+    // success even for a value it discarded. Properties are resolved or
+    // created before any value is written, so a missing property is not the
+    // cause: the value did not take, or it does not read back as sent.
     let changed = 0;
     const unwritten: string[] = [];
     for (const [key, value] of Object.entries(properties)) {
@@ -1323,29 +1338,49 @@ export class LogseqOperations {
    * title. Each creation refreshes the index too, so two keys that differ only
    * in case end up on the one new property.
    *
+   * A key shaped like an ident that matches nothing (a mistyped
+   * `:user.property/...`) is refused rather than created: it is not meant as a
+   * title, and Logseq would only reject it with a message about `/` in page
+   * names. Every key is checked before the first property is created.
+   *
+   * @throws {LogseqValidationError} If a title is ambiguous, or an ident-shaped
+   *   key matches no property
+   *
    * @internal
    */
   private async resolvePropertyTargets(
     entries: Array<[string, unknown]>
   ): Promise<Array<{ key: string; ident: string; value: unknown }>> {
-    const cached: Array<{ key: string; ident: string | undefined; value: unknown }> = [];
+    const resolved: Array<{ key: string; ident: string | undefined; value: unknown }> = [];
     for (const [key, value] of entries) {
-      cached.push({ key, ident: await this.resolvePropertyIdent(key), value });
+      resolved.push({ key, ident: await this.resolvePropertyIdent(key), value });
+    }
+
+    if (resolved.some((entry) => !entry.ident)) {
+      this.invalidatePropertyCache();
+      for (const entry of resolved) {
+        entry.ident ??= await this.resolvePropertyIdent(entry.key);
+      }
+      const unknownIdent = resolved.find((entry) => !entry.ident && looksLikeIdent(entry.key));
+      if (unknownIdent) {
+        throw new LogseqValidationError(
+          `No property with ident "${unknownIdent.key}". A key containing "/" or starting ` +
+            `with ":" is read as a :db/ident, not as a title for a new property.`,
+          "properties",
+          unknownIdent.key
+        );
+      }
     }
 
     const targets: Array<{ key: string; ident: string; value: unknown }> = [];
-    let refreshed = false;
-    for (const { key, ident, value } of cached) {
-      if (ident) {
-        targets.push({ key, ident, value });
-        continue;
-      }
-      if (!refreshed) {
-        this.invalidatePropertyCache();
-        refreshed = true;
-      }
-      const found = await this.resolvePropertyIdent(key);
-      targets.push({ key, ident: found ?? (await this.createUserProperty(key)).ident, value });
+    for (const { key, ident, value } of resolved) {
+      // Re-resolving after each creation lets a later key that differs only in
+      // case land on the property an earlier one just created.
+      const target =
+        ident ??
+        (await this.resolvePropertyIdent(key)) ??
+        (await this.createUserProperty(key)).ident;
+      targets.push({ key, ident: target, value });
     }
     return targets;
   }

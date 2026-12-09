@@ -33,16 +33,35 @@ export function propertyNamespace(ident: string): PropertyNamespace {
  * Returns the name part of a keyword in a query result.
  *
  * @param value - A keyword as `datascriptQuery` serializes it, e.g.
- *   `":db.cardinality/many"` or `":default"`
+ *   `":db.cardinality/many"` or `"default"`
  * @returns The part after the namespace, e.g. `"many"` or `"default"`
  *
  * @remarks
- * Keywords cross the HTTP bridge as strings that keep the leading colon and
- * the namespace. Stripping both makes the comparison indifferent to either.
+ * Keywords cross the HTTP bridge as strings in one of two shapes
+ * (`normalize-keyword-for-json`): a namespaced keyword outside `block`, `db`
+ * and `file` keeps the leading colon and the namespace
+ * (`":db.cardinality/one"`), while any other keyword is reduced to its bare
+ * name - `:default` arrives as `"default"`, `:block/alias` as `"alias"`.
+ * Stripping both makes the comparison indifferent to either shape.
  */
 export function keywordName(value: unknown): string {
   const text = String(value).replace(/^:/, "");
   return text.slice(text.lastIndexOf("/") + 1);
+}
+
+/**
+ * Tells whether a property key is meant as a `:db/ident` rather than a title.
+ *
+ * @param key - A key of a property map
+ *
+ * @remarks
+ * Every ident has a namespace, so it contains `/`, and Logseq refuses `/` in
+ * property titles; a leading `:` is the keyword form. Such a key that matches
+ * no property is a mistyped ident, not a new title.
+ */
+export function looksLikeIdent(key: string): boolean {
+  const trimmed = key.trim();
+  return trimmed.startsWith(":") || trimmed.includes("/");
 }
 
 /**

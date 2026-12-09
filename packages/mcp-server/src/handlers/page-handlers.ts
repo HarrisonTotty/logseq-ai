@@ -466,8 +466,8 @@ export async function handlePageTools(
         lines.push(
           ``,
           `Not stored: ${result.unwritten.join(", ")}`,
-          `Logseq only lets an API caller create properties in its own namespace.`,
-          `Create these properties in the Logseq UI first, then set them here.`
+          `Logseq accepted the write, but these values did not read back as sent.`,
+          `Check that each value suits its property's type.`
         );
       }
 

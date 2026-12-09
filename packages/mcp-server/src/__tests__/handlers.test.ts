@@ -328,6 +328,10 @@ describe("Page handlers", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).toContain("Not stored: Team, Role");
     expect(result.content[0]?.text).not.toContain("✅");
+    // Unknown titles are created as user properties now, so pre-creating them
+    // in the UI is no longer the fix.
+    expect(result.content[0]?.text).toContain("did not read back as sent");
+    expect(result.content[0]?.text).not.toMatch(/Logseq UI|own namespace/);
   });
 
   it("reports an ambiguous property title instead of writing", async () => {

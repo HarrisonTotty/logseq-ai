@@ -1,12 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations } from "../operations/index.js";
-import { PropertyIndex, keywordName, propertyNamespace } from "../operations/properties.js";
+import {
+  PropertyIndex,
+  keywordName,
+  looksLikeIdent,
+  propertyNamespace,
+} from "../operations/properties.js";
 import { LogseqApiError, LogseqIndeterminateWriteError, LogseqValidationError } from "../errors.js";
 
 /**
- * A property entity in the fake graph. `type`/`cardinality` are the keyword
- * strings `datascriptQuery` returns, e.g. `":default"`.
+ * A property entity in the fake graph. `ident`, `type` and `cardinality` are
+ * keywords as stored, e.g. `":default"`; the fake serializes them the way
+ * `datascriptQuery` does (see {@link serializeKeyword}).
  */
 interface FakeProperty {
   id: number;
@@ -39,6 +45,29 @@ const plugin = (title: string, id: number): FakeProperty => ({
   type: ":default",
   cardinality: ":db.cardinality/one",
 });
+
+/**
+ * Serializes a keyword the way `datascriptQuery` sends it over HTTP
+ * (`normalize-keyword-for-json`): a namespaced keyword outside `block`, `db`
+ * and `file` keeps its colon and namespace; any other keyword becomes its bare
+ * name. So `:default` arrives as `"default"` and `:block/alias` as `"alias"`,
+ * while `:db.cardinality/one` keeps its colon.
+ */
+function serializeKeyword(keyword: string): string {
+  const bare = keyword.replace(/^:/, "");
+  const slash = bare.indexOf("/");
+  if (slash < 0) return bare;
+  return ["block", "db", "file"].includes(bare.slice(0, slash))
+    ? bare.slice(slash + 1)
+    : `:${bare}`;
+}
+
+/**
+ * The ident column of a property query: a string, untouched, when the query
+ * converts it with `str`; otherwise the serialized keyword.
+ */
+const identColumn = (query: string, property: FakeProperty): string =>
+  query.includes("[(str ?ident-kw) ?ident]") ? property.ident : serializeKeyword(property.ident);
 
 /** Pulls the lowercased title out of the user-property lookup query. */
 function titleFilter(query: string): string | undefined {
@@ -89,16 +118,16 @@ function fakeGraph(
               .filter((p) => p.title.toLowerCase() === title)
               .map((p) => [
                 p.id,
-                p.ident,
+                identColumn(query, p),
                 p.title,
                 p.uuid,
-                p.type ?? ":default",
-                p.cardinality ?? ":db.cardinality/one",
+                serializeKeyword(p.type ?? ":default"),
+                serializeKeyword(p.cardinality ?? ":db.cardinality/one"),
               ])
           );
         }
         if (query.includes("[:find ?ident ?title")) {
-          return answer(visible.map((p) => [p.ident, p.title]));
+          return answer(visible.map((p) => [identColumn(query, p), p.title]));
         }
         return answer([]);
       }
@@ -162,7 +191,23 @@ describe("keywordName", () => {
   it("strips the colon and the namespace", () => {
     expect(keywordName(":db.cardinality/many")).toBe("many");
     expect(keywordName(":default")).toBe("default");
+  });
+
+  it("passes a bare name through, the way Logseq sends an un-namespaced keyword", () => {
+    expect(keywordName("default")).toBe("default");
     expect(keywordName("node")).toBe("node");
+  });
+});
+
+describe("looksLikeIdent", () => {
+  it.each([
+    [":user.property/team-Ab3k9QpZ", true],
+    ["user.property/team-Ab3k9QpZ", true],
+    [" :status ", true],
+    ["Team", false],
+    ["Job title", false],
+  ])("%s -> %s", (key, expected) => {
+    expect(looksLikeIdent(key)).toBe(expected);
   });
 });
 
@@ -564,6 +609,66 @@ describe("LogseqOperations property creation", () => {
       expect(calls.some((c) => c.method === "logseq.Editor.upsertProperty")).toBe(false);
       const set = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
       expect(set?.args).toEqual([BLOCK_UUID, "user.property/attendee-Zq8x2LmN", "Bob"]);
+    });
+
+    it("writes a :block/ built-in under its qualified ident", async () => {
+      // Returned as a keyword, :block/alias would arrive as the bare "alias",
+      // and upsertBlockProperty puts an unqualified key in the plugin namespace.
+      const { fetchImpl, calls } = fakeGraph(
+        [
+          {
+            id: 5,
+            uuid: "00000000-0000-4000-8000-000000000005",
+            ident: ":block/alias",
+            title: "Alias",
+            type: ":page",
+            cardinality: ":db.cardinality/many",
+          },
+        ],
+        { responses: pageResponses(() => ({})) }
+      );
+      global.fetch = fetchImpl as typeof fetch;
+
+      await ops.updatePageProperties({ pageName: "Alice", properties: { alias: "Al" } });
+
+      const set = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
+      expect(set?.args[1]).toBe("block/alias");
+      expect(calls.some((c) => c.method === "logseq.Editor.upsertNodes")).toBe(false);
+    });
+
+    it.each([":user.property/team-Ab3k9QpZ", "user.property/team-Ab3k9QpZ"])(
+      "refuses the unknown ident %s instead of creating it as a title",
+      async (key) => {
+        // "Nickname" is new and would be created; the unknown ident must stop
+        // the call before that happens.
+        const { fetchImpl, calls } = fakeGraph([]);
+        global.fetch = fetchImpl as typeof fetch;
+
+        const error = await ops
+          .updateBlock({ uuid: BLOCK_UUID, properties: { Nickname: "Al", [key]: "x" } })
+          .catch((e: unknown) => e);
+
+        expect(error).toBeInstanceOf(LogseqValidationError);
+        expect((error as Error).message).toContain(`No property with ident "${key}"`);
+        expect(calls.some((c) => c.method === "logseq.Editor.upsertNodes")).toBe(false);
+        expect(calls.some((c) => c.method === "logseq.Editor.upsertBlockProperty")).toBe(false);
+      }
+    );
+
+    it("finds an ident added since the index was cached", async () => {
+      const { fetchImpl, calls, properties } = fakeGraph([]);
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.resolvePropertyIdent("Team")).toBeUndefined();
+      properties.push(user("Team", 12));
+
+      await ops.updateBlock({
+        uuid: BLOCK_UUID,
+        properties: { ":user.property/team-Ab3k9QpZ": "Platform" },
+      });
+
+      const set = calls.find((c) => c.method === "logseq.Editor.upsertBlockProperty");
+      expect(set?.args[1]).toBe("user.property/team-Ab3k9QpZ");
     });
 
     it("does not write a value when the property could not be created", async () => {
