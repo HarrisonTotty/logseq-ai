@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { LogseqClient } from "../logseq-client.js";
 import { LogseqOperations } from "../operations/index.js";
-import { LogseqIndeterminateWriteError } from "../errors.js";
+import { LogseqIndeterminateWriteError, LogseqValidationError } from "../errors.js";
 import { mockPage, mockBlock, mockGraph, createErrorFetch } from "./mocks.js";
 
 /**
@@ -59,6 +59,26 @@ function stubFetch(responses: Record<string, unknown>) {
 /** Builds the `{entity, blocks}` envelope `getPageData` returns. */
 function pageData(page: Record<string, unknown>, blocks: Array<Record<string, unknown>> = []) {
   return { entity: page, blocks };
+}
+
+/**
+ * A page entity the way the title-holder pull returns it: namespaced
+ * attributes keep their colon, and `:block/tags` comes back as `{ident}` maps.
+ */
+function holderRow(
+  uuid: string,
+  title: string,
+  opts: { deletedAt?: number; builtIn?: boolean; kind?: "Page" | "Tag" | "Property" } = {}
+): [Record<string, unknown>] {
+  return [
+    {
+      uuid,
+      title,
+      ...(opts.deletedAt !== undefined ? { ":logseq.property/deleted-at": opts.deletedAt } : {}),
+      ...(opts.builtIn ? { ":logseq.property/built-in?": true } : {}),
+      tags: [{ ident: `:logseq.class/${opts.kind ?? "Page"}` }],
+    },
+  ];
 }
 
 /** Answers with an empty 200 body, which is how a stalled Logseq replies. */
@@ -587,88 +607,264 @@ describe("LogseqOperations", () => {
   });
 
   describe("renamePage", () => {
-    /** Rows for the live/recycled holders query, keyed by lowercased name. */
+    const TWIN_UUID = "6a678ba2-0000-4000-8000-0000000000ff";
+
+    /**
+     * Answers the title-holder queries from rows keyed by lowercased name, and
+     * the uuid lookup from rows keyed by uuid.
+     */
     const holdersQuery =
-      (holders: Record<string, Array<[string, number | false]>>) => (args: unknown[]) => {
+      (
+        byName: Record<string, Array<[Record<string, unknown>]>>,
+        byUuid: Record<string, Array<[Record<string, unknown>]>> = {}
+      ) =>
+      (args: unknown[]) => {
         const q = String(args[0]);
-        if (!q.includes("get-else")) return json([]);
-        const name = Object.keys(holders).find((n) => q.includes(`:block/name "${n}"`));
-        return json(name ? holders[name] : []);
+        if (!q.includes("pull ?p")) return json([]);
+        const uuid = Object.keys(byUuid).find((u) => q.includes(`#uuid "${u}"`));
+        if (uuid) return json(byUuid[uuid]);
+        const name = Object.keys(byName).find((n) => q.includes(`:block/name "${n}"`));
+        return json(name ? byName[name] : []);
       };
 
-    it("renames and verifies by reading the page back", async () => {
-      const methods: string[] = [];
-      const { fetchImpl } = routeFetch({
+    /** Routes for a rename that Logseq carries out, recording its arguments. */
+    const renaming = (
+      byName: Record<string, Array<[Record<string, unknown>]>>,
+      extra: Record<string, (args: unknown[]) => Response> = {},
+      byUuid: Record<string, Array<[Record<string, unknown>]>> = {}
+    ) => {
+      const renamed: unknown[][] = [];
+      const readBack: unknown[] = [];
+      const { fetchImpl, calls } = routeFetch({
         "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({ "old title": [[mockPage.uuid, false]] })(args),
-        "logseq.Editor.renamePage": () => {
-          methods.push("rename");
+        "logseq.DB.datascriptQuery": (args) => holdersQuery(byName, byUuid)(args),
+        "logseq.Editor.renamePage": (args) => {
+          renamed.push(args);
           return json(null);
         },
-        "logseq.Editor.getPage": () =>
-          json({ id: 1, uuid: mockPage.uuid, name: "new title", title: "New Title" }),
+        "logseq.Editor.getPage": (args) => {
+          readBack.push(args[0]);
+          return json({ id: 1, uuid: args[0], name: "new title", title: "New Title" });
+        },
+        ...extra,
       });
       global.fetch = fetchImpl as typeof fetch;
+      return { renamed, readBack, calls };
+    };
+
+    it("passes the page uuid, not the title, and verifies by reading it back", async () => {
+      const { renamed, readBack } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title")],
+      });
 
       const page = await ops.renamePage("Old Title", "New Title");
-      expect(methods).toEqual(["rename"]);
-      expect(page.title).toBe("New Title");
+
+      // Logseq 2.x rejects a title here with "Invalid page uuid".
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
+      expect(readBack).toEqual([mockPage.uuid]);
+      expect(page).toMatchObject({
+        uuid: mockPage.uuid,
+        title: "New Title",
+        kind: "page",
+        previousTitle: "Old Title",
+      });
+    });
+
+    it.each([
+      ["tag", "Tag"],
+      ["property", "Property"],
+    ] as const)("renames a %s the same way", async (kind, cls) => {
+      const { renamed } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title", { kind: cls })],
+      });
+
+      const page = await ops.renamePage("Old Title", "New Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
+      expect(page.kind).toBe(kind);
+    });
+
+    it("accepts a uuid as the old name", async () => {
+      const { renamed } = renaming(
+        {},
+        {},
+        { [mockPage.uuid]: [holderRow(mockPage.uuid, "Old Title", { kind: "Tag" })] }
+      );
+
+      const page = await ops.renamePage(mockPage.uuid, "New Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
+      expect(page).toMatchObject({ kind: "tag", previousTitle: "Old Title" });
+    });
+
+    it("refuses a uuid that names a recycled entity", async () => {
+      const { renamed } = renaming(
+        {},
+        {},
+        { [mockPage.uuid]: [holderRow(mockPage.uuid, "Old Title", { deletedAt: 1234 })] }
+      );
+
+      await expect(ops.renamePage(mockPage.uuid, "New Title")).rejects.toThrow("recycle bin");
+      expect(renamed).toEqual([]);
+    });
+
+    it("throws not-found for a uuid that names no page entity", async () => {
+      renaming({});
+
+      await expect(ops.renamePage(mockPage.uuid, "New Title")).rejects.toThrow("not found");
+    });
+
+    it("refuses a title shared by several live entities, naming each", async () => {
+      const { renamed } = renaming({
+        "old title": [
+          holderRow(mockPage.uuid, "Old Title"),
+          holderRow(TWIN_UUID, "Old Title", { kind: "Tag" }),
+        ],
+      });
+
+      const error = await ops.renamePage("Old Title", "New Title").catch((e: Error) => e);
+
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toContain("share this title");
+      expect((error as Error).message).toContain(`page "Old Title" (uuid ${mockPage.uuid})`);
+      expect((error as Error).message).toContain(`tag "Old Title" (uuid ${TWIN_UUID})`);
+      expect(renamed).toEqual([]);
+    });
+
+    it("refuses to rename a built-in", async () => {
+      const { renamed } = renaming({
+        status: [holderRow(mockPage.uuid, "Status", { kind: "Property", builtIn: true })],
+      });
+
+      await expect(ops.renamePage("Status", "State")).rejects.toThrow("built into Logseq");
+      expect(renamed).toEqual([]);
     });
 
     it("throws not-found when no live page has the old title", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({ "old title": [[mockPage.uuid, 1234]] })(args),
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      renaming({ "old title": [holderRow(mockPage.uuid, "Old Title", { deletedAt: 1234 })] });
 
       await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("not found");
     });
 
-    it("refuses when a recycled page shadows the old title", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({
-            "old title": [
-              [mockPage.uuid, false],
-              ["6a678ba2-0000-4000-8000-0000000000ff", 1234],
-            ],
-          })(args),
+    it("renames the live page when a recycled page shares the old title", async () => {
+      // Passing the uuid means Logseq never resolves the title, so the
+      // recycled twin can no longer be renamed by mistake.
+      const { renamed } = renaming({
+        "old title": [
+          holderRow(TWIN_UUID, "Old Title", { deletedAt: 1234 }),
+          holderRow(mockPage.uuid, "Old Title"),
+        ],
       });
-      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("recycle bin");
+      await ops.renamePage("Old Title", "New Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "New Title"]]);
     });
 
-    it("refuses when the new title is taken, live or recycled", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({
-            "old title": [[mockPage.uuid, false]],
-            "new title": [["6a678ba2-0000-4000-8000-0000000000ff", false]],
-          })(args),
+    it("refuses when the new title is held live, by any kind", async () => {
+      const { renamed } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title")],
+        "new title": [holderRow(TWIN_UUID, "New Title", { kind: "Tag" })],
       });
-      global.fetch = fetchImpl as typeof fetch;
 
-      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("already exists");
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow(
+        "a tag with that title already exists"
+      );
+      expect(renamed).toEqual([]);
+    });
+
+    it("refuses when the new title is held by a recycled entity", async () => {
+      const { renamed } = renaming({
+        "old title": [holderRow(mockPage.uuid, "Old Title")],
+        "new title": [holderRow(TWIN_UUID, "New Title", { deletedAt: 1234 })],
+      });
+
+      await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("recycle bin");
+      expect(renamed).toEqual([]);
+    });
+
+    it("allows a case-only rename without a clash check", async () => {
+      const { renamed } = renaming(
+        {
+          "old title": [holderRow(mockPage.uuid, "Old Title")],
+        },
+        {
+          "logseq.Editor.getPage": (args) =>
+            json({ id: 1, uuid: args[0], name: "old title", title: "OLD Title" }),
+        }
+      );
+
+      const page = await ops.renamePage("Old Title", "OLD Title");
+
+      expect(renamed).toEqual([[mockPage.uuid, "OLD Title"]]);
+      expect(page.title).toBe("OLD Title");
     });
 
     it("reports a rename Logseq quietly dropped", async () => {
-      const { fetchImpl } = routeFetch({
-        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
-        "logseq.DB.datascriptQuery": (args) =>
-          holdersQuery({ "old title": [[mockPage.uuid, false]] })(args),
-        "logseq.Editor.renamePage": () => json(null),
-        "logseq.Editor.getPage": () =>
-          json({ id: 1, uuid: mockPage.uuid, name: "old title", title: "Old Title" }),
-      });
-      global.fetch = fetchImpl as typeof fetch;
+      renaming(
+        { "old title": [holderRow(mockPage.uuid, "Old Title")] },
+        {
+          "logseq.Editor.getPage": () =>
+            json({ id: 1, uuid: mockPage.uuid, name: "old title", title: "Old Title" }),
+        }
+      );
 
       await expect(ops.renamePage("Old Title", "New Title")).rejects.toThrow("did not take");
+    });
+
+    it("drops cached property titles so a renamed property resolves by its new title", async () => {
+      let propertyTitle = "Old Title";
+      renaming(
+        { "old title": [holderRow(mockPage.uuid, "Old Title", { kind: "Property" })] },
+        {
+          "logseq.DB.datascriptQuery": (args) => {
+            const q = String(args[0]);
+            if (q.includes(":logseq.class/Property]")) {
+              return json([[":user.property/old-title-x1", propertyTitle]]);
+            }
+            return holdersQuery({
+              "old title": [holderRow(mockPage.uuid, "Old Title", { kind: "Property" })],
+            })(args);
+          },
+          "logseq.Editor.renamePage": () => {
+            propertyTitle = "New Title";
+            return json(null);
+          },
+        }
+      );
+
+      expect(await ops.resolvePropertyIdent("Old Title")).toBe(":user.property/old-title-x1");
+      await ops.renamePage("Old Title", "New Title");
+
+      expect(await ops.resolvePropertyIdent("New Title")).toBe(":user.property/old-title-x1");
+      expect(await ops.resolvePropertyIdent("Old Title")).toBeUndefined();
+    });
+
+    it("drops the cached [[Old Title]] lookup so it no longer links to the renamed page", async () => {
+      const OLD_PAGE = { id: 1, uuid: mockPage.uuid, name: "old title", title: "Old Title" };
+      const titleLookups: unknown[] = [];
+      renaming(
+        { "old title": [holderRow(mockPage.uuid, "Old Title")] },
+        {
+          "logseq.Editor.getPage": (args) => {
+            if (args[0] === "Old Title") {
+              titleLookups.push(args[0]);
+              return json(OLD_PAGE);
+            }
+            return json({ id: 1, uuid: args[0], name: "new title", title: "New Title" });
+          },
+          "logseq.Editor.appendBlockInPage": (args) =>
+            json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) }),
+        }
+      );
+
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Title]]" });
+      await ops.renamePage("Old Title", "New Title");
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Title]]" });
+
+      // Without the invalidation the second write reuses the cached uuid and
+      // never looks the title up again.
+      expect(titleLookups).toHaveLength(2);
     });
   });
 
@@ -696,8 +892,9 @@ describe("LogseqOperations", () => {
       (opts: { stillDeleted?: boolean; liveTwin?: boolean }) => (args: unknown[]) => {
         const q = String(args[0]);
         if (q.includes(":block/name")) {
-          const rows: Array<[string, number | false]> = [[RECYCLED_UUID, 1690000000000]];
-          if (opts.liveTwin) rows.push(["6a678ba2-0000-4000-8000-0000000000dd", false]);
+          const rows = [holderRow(RECYCLED_UUID, "Test Page", { deletedAt: 1690000000000 })];
+          if (opts.liveTwin)
+            rows.push(holderRow("6a678ba2-0000-4000-8000-0000000000dd", "Test Page"));
           return json(rows);
         }
         if (q.includes("get-else")) return json([["Test Page", 1690000000000]]);
@@ -754,6 +951,524 @@ describe("LogseqOperations", () => {
       global.fetch = fetchImpl as typeof fetch;
 
       await expect(ops.restorePage("Test Page")).rejects.toThrow("still in the recycle bin");
+    });
+  });
+
+  describe("purgePage", () => {
+    const RECYCLED_UUID = "6a678ba2-0000-4000-8000-0000000000ee";
+    const LIVE_UUID = "6a678ba2-0000-4000-8000-0000000000dd";
+    const DELETED_AT = Date.UTC(2026, 6, 1);
+
+    type HolderRows = Record<string, Array<[Record<string, unknown>]>>;
+
+    /**
+     * Routes for a purge: title-holder lookups answered from rows keyed by
+     * lowercased name or by uuid, nested-page lookups from rows keyed by
+     * parent uuid, parent lookups from rows keyed by child uuid, and the
+     * post-purge existence check answered by whether the purge has run
+     * (unless the entity is meant to survive it).
+     */
+    const purging = (
+      opts: {
+        byName?: HolderRows;
+        byUuid?: HolderRows;
+        nested?: HolderRows;
+        parents?: HolderRows;
+        survives?: boolean;
+        purgeReply?: () => Response;
+        extra?: Record<string, (args: unknown[]) => Response>;
+      } = {}
+    ) => {
+      const purged: unknown[][] = [];
+      const queries: string[] = [];
+      let erased = false;
+      const { fetchImpl, calls } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) => {
+          const q = String(args[0]);
+          queries.push(q);
+          if (q.includes("pull ?c")) {
+            const nested = opts.nested ?? {};
+            return json(
+              Object.keys(nested)
+                .filter((u) => q.includes(`#uuid "${u}"`))
+                .flatMap((u) => nested[u] ?? [])
+            );
+          }
+          if (q.includes("pull ?p") && q.includes("[?c :block/parent ?p]")) {
+            const parents = opts.parents ?? {};
+            const child = Object.keys(parents).find((u) => q.includes(`#uuid "${u}"`));
+            return json(child ? parents[child] : []);
+          }
+          if (q.includes("pull ?p")) {
+            const byUuid = opts.byUuid ?? {};
+            const byName = opts.byName ?? {};
+            const uuid = Object.keys(byUuid).find((u) => q.includes(`#uuid "${u}"`));
+            if (uuid) return json(byUuid[uuid]);
+            const name = Object.keys(byName).find((n) => q.includes(`:block/name "${n}"`));
+            return json(name ? byName[name] : []);
+          }
+          if (q.includes("[?e :block/uuid #uuid")) {
+            return json(erased && !opts.survives ? [] : [[42]]);
+          }
+          return json([]);
+        },
+        "logseq.Editor.deleteRecycledPagePermanently": (args) => {
+          purged.push(args);
+          erased = true;
+          return opts.purgeReply ? opts.purgeReply() : json(true);
+        },
+        ...opts.extra,
+      });
+      global.fetch = fetchImpl as typeof fetch;
+      return { purged, calls, queries };
+    };
+
+    it("erases the recycled page by uuid and verifies it is gone", async () => {
+      const { purged, calls } = purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+      });
+
+      const result = await ops.purgePage("Old Notes");
+
+      // The uuid, never the title: a title lookup could land on a live page.
+      expect(purged).toEqual([[RECYCLED_UUID]]);
+      expect(calls.at(-1)).toBe("logseq.DB.datascriptQuery");
+      expect(result).toEqual({
+        name: "Old Notes",
+        uuid: RECYCLED_UUID,
+        kind: "page",
+        deletedAt: "2026-07-01",
+        nestedPages: [],
+      });
+    });
+
+    it("targets the recycled entity when a live one shares the title", async () => {
+      const { purged } = purging({
+        byName: {
+          "old notes": [
+            holderRow(LIVE_UUID, "Old Notes", { kind: "Tag" }),
+            holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT }),
+          ],
+        },
+      });
+
+      await ops.purgePage("Old Notes");
+
+      expect(purged).toEqual([[RECYCLED_UUID]]);
+    });
+
+    it("accepts a uuid, and erases tags and properties too", async () => {
+      const { purged } = purging({
+        byUuid: {
+          [RECYCLED_UUID]: [
+            holderRow(RECYCLED_UUID, "Book", { deletedAt: DELETED_AT, kind: "Tag" }),
+          ],
+        },
+      });
+
+      const result = await ops.purgePage(RECYCLED_UUID);
+
+      expect(purged).toEqual([[RECYCLED_UUID]]);
+      expect(result).toMatchObject({ name: "Book", kind: "tag" });
+    });
+
+    it.each([
+      ["title", "Old Notes"],
+      ["uuid", LIVE_UUID],
+    ])("refuses a live page named by %s without touching it", async (_by, pageName) => {
+      const { purged } = purging({
+        byName: { "old notes": [holderRow(LIVE_UUID, "Old Notes")] },
+        byUuid: { [LIVE_UUID]: [holderRow(LIVE_UUID, "Old Notes")] },
+      });
+
+      await expect(ops.purgePage(pageName)).rejects.toThrow(
+        "not in the recycle bin. Purging only erases what has already been deleted - " +
+          "delete it first"
+      );
+      expect(purged).toEqual([]);
+    });
+
+    it.each([
+      ["title", "Old Notes"],
+      ["uuid", RECYCLED_UUID],
+    ])("throws not-found when no page has the %s", async (_by, pageName) => {
+      const { purged } = purging();
+
+      await expect(ops.purgePage(pageName)).rejects.toThrow("not found");
+      expect(purged).toEqual([]);
+    });
+
+    it("refuses a title shared by several recycled entities, naming each", async () => {
+      const { purged } = purging({
+        byName: {
+          "old notes": [
+            holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT }),
+            holderRow(LIVE_UUID, "Old Notes", { deletedAt: DELETED_AT, kind: "Property" }),
+          ],
+        },
+      });
+
+      const error = await ops.purgePage("Old Notes").catch((e: Error) => e);
+
+      expect((error as Error).message).toContain("share this title");
+      expect((error as Error).message).toContain(`page "Old Notes" (uuid ${RECYCLED_UUID})`);
+      expect((error as Error).message).toContain(`property "Old Notes" (uuid ${LIVE_UUID})`);
+      expect(purged).toEqual([]);
+    });
+
+    it("reports a purge Logseq acknowledged but did not carry out", async () => {
+      purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        survives: true,
+      });
+
+      await expect(ops.purgePage("Old Notes")).rejects.toThrow("still in the graph");
+    });
+
+    it("reports a purge Logseq declined because it found nothing recycled", async () => {
+      purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        survives: true,
+        purgeReply: () => json(null),
+      });
+
+      await expect(ops.purgePage("Old Notes")).rejects.toThrow(
+        "did not find it in the recycle bin"
+      );
+    });
+
+    describe("pages nested under the recycled page", () => {
+      const CHILD_UUID = "6a678ba2-0000-4000-8000-0000000000c1";
+      const SIBLING_UUID = "6a678ba2-0000-4000-8000-0000000000c2";
+      const GRANDCHILD_UUID = "6a678ba2-0000-4000-8000-0000000000c3";
+
+      // "Projects" is in the bin; "Alpha" and the tag "Beta" sit under it, and
+      // "Gamma" under "Alpha". None of them carries a deleted-at stamp.
+      const tree = () => ({
+        byName: {
+          projects: [holderRow(RECYCLED_UUID, "Projects", { deletedAt: DELETED_AT })],
+        },
+        nested: {
+          [RECYCLED_UUID]: [
+            holderRow(CHILD_UUID, "Alpha"),
+            holderRow(SIBLING_UUID, "Beta", { kind: "Tag" }),
+          ],
+          [CHILD_UUID]: [holderRow(GRANDCHILD_UUID, "Gamma")],
+        },
+      });
+
+      it("refuses by default, naming every nested page at any depth", async () => {
+        const { purged } = purging(tree());
+
+        const error = (await ops.purgePage("Projects").catch((e: unknown) => e)) as Error;
+
+        expect(error).toBeInstanceOf(LogseqValidationError);
+        expect(error.message).toContain("3 page(s) are nested under it");
+        expect(error.message).toContain(`page "Alpha" (uuid ${CHILD_UUID})`);
+        expect(error.message).toContain(`tag "Beta" (uuid ${SIBLING_UUID})`);
+        expect(error.message).toContain(`page "Gamma" (uuid ${GRANDCHILD_UUID})`);
+        expect(error.message).toContain("includeNestedPages: true");
+        // Nothing is erased before the caller has seen the list.
+        expect(purged).toEqual([]);
+      });
+
+      it("erases them on opt-in and reports them breadth-first", async () => {
+        const { purged, queries } = purging(tree());
+
+        const result = await ops.purgePage("Projects", { includeNestedPages: true });
+
+        expect(purged).toEqual([[RECYCLED_UUID]]);
+        expect(result.nestedPages).toEqual([
+          { name: "Alpha", uuid: CHILD_UUID, kind: "page" },
+          { name: "Beta", uuid: SIBLING_UUID, kind: "tag" },
+          { name: "Gamma", uuid: GRANDCHILD_UUID, kind: "page" },
+        ]);
+        // One lookup per level: the second asks about both children at once,
+        // and the third finds nothing under "Gamma".
+        const nestedLookups = queries.filter((q) => q.includes("pull ?c"));
+        expect(nestedLookups).toHaveLength(3);
+        expect(nestedLookups[1]).toContain("(or ");
+      });
+
+      it("stops on a parent cycle instead of looping", async () => {
+        const { purged } = purging({
+          byName: {
+            projects: [holderRow(RECYCLED_UUID, "Projects", { deletedAt: DELETED_AT })],
+          },
+          nested: {
+            [RECYCLED_UUID]: [holderRow(CHILD_UUID, "Alpha")],
+            [CHILD_UUID]: [holderRow(RECYCLED_UUID, "Projects", { deletedAt: DELETED_AT })],
+          },
+        });
+
+        const result = await ops.purgePage("Projects", { includeNestedPages: true });
+
+        expect(purged).toEqual([[RECYCLED_UUID]]);
+        expect(result.nestedPages.map((p) => p.uuid)).toEqual([CHILD_UUID]);
+      });
+
+      it("drops the cached [[Title]] lookups of nested pages it erased", async () => {
+        const ALPHA = { id: 2, uuid: CHILD_UUID, name: "alpha", title: "Alpha" };
+        const titleLookups: unknown[] = [];
+        purging({
+          ...tree(),
+          extra: {
+            "logseq.Editor.getPage": (args) => {
+              if (args[0] === "Alpha") titleLookups.push(args[0]);
+              return json(ALPHA);
+            },
+            "logseq.Editor.appendBlockInPage": (args) =>
+              json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) }),
+          },
+        });
+
+        await ops.createBlock({ pageName: "Journal", content: "See [[Alpha]]" });
+        await ops.purgePage("Projects", { includeNestedPages: true });
+        await ops.createBlock({ pageName: "Journal", content: "See [[Alpha]]" });
+
+        expect(titleLookups).toHaveLength(2);
+      });
+
+      /**
+       * Routes `getPage` for ref resolution: the first lookup of a ref text
+       * answers the first page, later ones the second (a page recreated under
+       * the freed title). Records every lookup and every appended content.
+       */
+      const refLookups = (pages: Record<string, Array<Record<string, unknown>>>) => {
+        const lookups: string[] = [];
+        const appended: string[] = [];
+        const extra = {
+          "logseq.Editor.getPage": (args: unknown[]) => {
+            const ref = String(args[0]);
+            lookups.push(ref);
+            const answers = pages[ref] ?? [];
+            const seenBefore = lookups.filter((l) => l === ref).length - 1;
+            return json(answers[Math.min(seenBefore, answers.length - 1)] ?? null);
+          },
+          "logseq.Editor.appendBlockInPage": (args: unknown[]) => {
+            appended.push(String(args[1]));
+            return json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) });
+          },
+        };
+        return { lookups, appended, extra };
+      };
+
+      const RECREATED_UUID = "6a678ba2-0000-4000-8000-0000000000f1";
+      const OTHER_UUID = "6a678ba2-0000-4000-8000-0000000000f2";
+
+      it("drops a nested page's lookup cached under its namespace path", async () => {
+        // "[[Projects/Alpha]]" resolves to the page titled "Alpha", so the
+        // cache key is the path, not the title.
+        const { lookups, appended, extra } = refLookups({
+          "Projects/Alpha": [
+            { id: 2, uuid: CHILD_UUID, name: "alpha", title: "Alpha" },
+            { id: 3, uuid: RECREATED_UUID, name: "alpha", title: "Alpha" },
+          ],
+          Other: [{ id: 4, uuid: OTHER_UUID, name: "other", title: "Other" }],
+        });
+        purging({ ...tree(), extra });
+
+        const content = "See [[Projects/Alpha]] and [[Other]]";
+        await ops.createBlock({ pageName: "Journal", content });
+        await ops.purgePage("Projects", { includeNestedPages: true });
+        await ops.createBlock({ pageName: "Journal", content });
+
+        // The erased page is looked up afresh; the untouched one stays cached.
+        expect(lookups).toEqual(["Projects/Alpha", "Other", "Projects/Alpha"]);
+        expect(appended).toEqual([
+          `See [[${CHILD_UUID}]] and [[${OTHER_UUID}]]`,
+          `See [[${RECREATED_UUID}]] and [[${OTHER_UUID}]]`,
+        ]);
+      });
+
+      it("drops a purged page's lookup cached under a path, not its title", async () => {
+        // "Alpha" itself was deleted and sits in the bin; the caller wrote it
+        // as "[[Projects/Alpha]]".
+        const { lookups, appended, extra } = refLookups({
+          "Projects/Alpha": [
+            { id: 2, uuid: RECYCLED_UUID, name: "alpha", title: "Alpha" },
+            { id: 3, uuid: RECREATED_UUID, name: "alpha", title: "Alpha" },
+          ],
+        });
+        purging({
+          byName: { alpha: [holderRow(RECYCLED_UUID, "Alpha", { deletedAt: DELETED_AT })] },
+          extra,
+        });
+
+        await ops.createBlock({ pageName: "Journal", content: "See [[Projects/Alpha]]" });
+        await ops.purgePage("Alpha");
+        await ops.createBlock({ pageName: "Journal", content: "See [[Projects/Alpha]]" });
+
+        expect(lookups).toEqual(["Projects/Alpha", "Projects/Alpha"]);
+        expect(appended.at(-1)).toBe(`See [[${RECREATED_UUID}]]`);
+      });
+
+      it.each([
+        ["title", "Gamma"],
+        ["uuid", GRANDCHILD_UUID],
+      ])(
+        "refuses a page nested under a recycled one, named by %s, pointing at the ancestor",
+        async (_by, pageName) => {
+          // "Gamma" sits under "Alpha", which sits under the recycled "Projects".
+          const gamma = holderRow(GRANDCHILD_UUID, "Gamma");
+          const { purged } = purging({
+            byName: { gamma: [gamma] },
+            byUuid: { [GRANDCHILD_UUID]: [gamma] },
+            parents: {
+              [GRANDCHILD_UUID]: [holderRow(CHILD_UUID, "Alpha")],
+              [CHILD_UUID]: [holderRow(RECYCLED_UUID, "Projects", { deletedAt: DELETED_AT })],
+            },
+          });
+
+          const error = (await ops.purgePage(pageName).catch((e: unknown) => e)) as Error;
+
+          expect(error).toBeInstanceOf(LogseqValidationError);
+          expect(error.message).toContain(
+            `nested under page "Projects" (uuid ${RECYCLED_UUID}), which is`
+          );
+          expect(error.message).toContain("includeNestedPages: true");
+          expect(error.message).toContain(`restore "Projects"`);
+          expect(error.message).not.toContain("delete it first");
+          expect(purged).toEqual([]);
+        }
+      );
+
+      it("stops on a parent cycle when looking for a recycled ancestor", async () => {
+        const alpha = holderRow(CHILD_UUID, "Alpha");
+        purging({
+          byName: { alpha: [alpha] },
+          parents: {
+            [CHILD_UUID]: [holderRow(SIBLING_UUID, "Beta")],
+            [SIBLING_UUID]: [alpha],
+          },
+        });
+
+        await expect(ops.purgePage("Alpha")).rejects.toThrow("delete it first");
+      });
+    });
+
+    it("reads the graph back when the purge times out, and says it landed", async () => {
+      const { purged } = purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        purgeReply: emptyBody,
+      });
+
+      const error = await ops.purgePage("Old Notes").catch((e: Error) => e);
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect((error as Error).message).toContain("gone from the graph");
+      // A destructive write is never replayed after a timeout.
+      expect(purged).toHaveLength(1);
+    });
+
+    /** Routes for a timed-out purge whose existence checks answer in turn. */
+    const timedOutPurge = (present: boolean[]) => {
+      let existenceChecks = 0;
+      const { fetchImpl } = routeFetch({
+        "logseq.Editor.checkCurrentIsDbGraph": () => json(true),
+        "logseq.DB.datascriptQuery": (args) => {
+          const q = String(args[0]);
+          if (q.includes("pull ?p")) {
+            return json([holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })]);
+          }
+          if (q.includes("[?e :block/uuid #uuid")) {
+            return json(present[existenceChecks++] ? [[42]] : []);
+          }
+          return json([]);
+        },
+        "logseq.Editor.deleteRecycledPagePermanently": () => emptyBody(),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+      return { checks: () => existenceChecks };
+    };
+
+    it("does not call a timed-out purge failed while the page is still there", async () => {
+      const { checks } = timedOutPurge([true, true]);
+
+      const gracedOps = new LogseqOperations(
+        new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+        { readBackGraceMs: 1 }
+      );
+      const error = (await gracedOps.purgePage("Old Notes").catch((e: unknown) => e)) as Error;
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect(error.message).toContain("still in the recycle bin for now");
+      expect(error.message).toContain("may still be queued");
+      // Looked once straight away and once more after the grace period.
+      expect(checks()).toBe(2);
+    });
+
+    it("catches a timed-out purge that lands during the grace period", async () => {
+      const { checks } = timedOutPurge([true, false]);
+
+      const gracedOps = new LogseqOperations(
+        new LogseqClient({ baseUrl: "http://localhost:12315", retryBaseDelayMs: 0 }),
+        { readBackGraceMs: 1 }
+      );
+      const error = (await gracedOps.purgePage("Old Notes").catch((e: unknown) => e)) as Error;
+
+      expect(error).toBeInstanceOf(LogseqIndeterminateWriteError);
+      expect(error.message).toContain("the purge did land");
+      expect(checks()).toBe(2);
+    });
+
+    it("drops the cached [[Title]] lookup so a recreated page is linked afresh", async () => {
+      const OLD_PAGE = { id: 1, uuid: RECYCLED_UUID, name: "old notes", title: "Old Notes" };
+      const titleLookups: unknown[] = [];
+      purging({
+        byName: { "old notes": [holderRow(RECYCLED_UUID, "Old Notes", { deletedAt: DELETED_AT })] },
+        extra: {
+          "logseq.Editor.getPage": (args) => {
+            if (args[0] === "Old Notes") titleLookups.push(args[0]);
+            return json(OLD_PAGE);
+          },
+          "logseq.Editor.appendBlockInPage": (args) =>
+            json({ id: 9, uuid: ANCHOR_UUID, title: String(args[1]) }),
+        },
+      });
+
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Notes]]" });
+      await ops.purgePage("Old Notes");
+      await ops.createBlock({ pageName: "Journal", content: "See [[Old Notes]]" });
+
+      // Without the invalidation the second write reuses the erased uuid.
+      expect(titleLookups).toHaveLength(2);
+    });
+
+    it("drops cached property titles so a purged property no longer resolves", async () => {
+      let erased = false;
+      purging({
+        byName: {
+          "old prop": [
+            holderRow(RECYCLED_UUID, "Old Prop", { deletedAt: DELETED_AT, kind: "Property" }),
+          ],
+        },
+        extra: {
+          "logseq.DB.datascriptQuery": (args) => {
+            const q = String(args[0]);
+            if (q.includes(":logseq.class/Property]")) {
+              return json(erased ? [] : [[":user.property/old-prop-x1", "Old Prop"]]);
+            }
+            if (q.includes("pull ?c")) return json([]);
+            if (q.includes("pull ?p")) {
+              return json([
+                holderRow(RECYCLED_UUID, "Old Prop", { deletedAt: DELETED_AT, kind: "Property" }),
+              ]);
+            }
+            return json(erased ? [] : [[42]]);
+          },
+          "logseq.Editor.deleteRecycledPagePermanently": () => {
+            erased = true;
+            return json(true);
+          },
+        },
+      });
+
+      expect(await ops.resolvePropertyIdent("Old Prop")).toBe(":user.property/old-prop-x1");
+      await ops.purgePage("Old Prop");
+
+      expect(await ops.resolvePropertyIdent("Old Prop")).toBeUndefined();
     });
   });
 

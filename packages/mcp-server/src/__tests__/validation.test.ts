@@ -26,6 +26,7 @@ import {
   createPageSchema,
   renamePageSchema,
   restorePageSchema,
+  purgePageSchema,
   findMissingPagesSchema,
   updatePagePropertiesSchema,
 } from "../validation/page-schemas.js";
@@ -324,6 +325,40 @@ describe("Page Schemas", () => {
     it("requires pageName", () => {
       expect(() => restorePageSchema.parse({})).toThrow();
     });
+  });
+
+  describe("purgePageSchema", () => {
+    it("accepts a page name with confirm: true", () => {
+      expect(purgePageSchema.parse({ pageName: "Old Notes", confirm: true })).toEqual({
+        pageName: "Old Notes",
+        confirm: true,
+      });
+    });
+
+    it("requires pageName", () => {
+      expect(() => purgePageSchema.parse({ confirm: true })).toThrow();
+      expect(() => purgePageSchema.parse({ pageName: "", confirm: true })).toThrow();
+    });
+
+    it("takes includeNestedPages as a strict boolean", () => {
+      expect(
+        purgePageSchema.parse({ pageName: "Projects", confirm: true, includeNestedPages: true })
+      ).toEqual({ pageName: "Projects", confirm: true, includeNestedPages: true });
+      expect(() =>
+        purgePageSchema.parse({ pageName: "Projects", confirm: true, includeNestedPages: "true" })
+      ).toThrow();
+    });
+
+    // Anything short of a literal true - missing, false, or a truthy string -
+    // must stop an irreversible erase before it reaches Logseq.
+    it.each([[{}], [{ confirm: false }], [{ confirm: "true" }], [{ confirm: 1 }]])(
+      "refuses %j without an explicit confirm: true",
+      (extra) => {
+        expect(() => purgePageSchema.parse({ pageName: "Old Notes", ...extra })).toThrow(
+          "cannot be undone"
+        );
+      }
+    );
   });
 
   describe("getPagesSchema", () => {

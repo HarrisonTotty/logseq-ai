@@ -130,3 +130,44 @@ describe("Task vocabulary in schemas", () => {
     expect(tools.find((t) => t.name === "create_task")?.description).toContain("TODO");
   });
 });
+
+describe("rename_page schema", () => {
+  // Tags and properties are pages in DB graphs, but nothing in the tool name
+  // says so; without the description a client would look for a rename_tag.
+  it("says it renames tags and properties too", () => {
+    const description = tools.find((t) => t.name === "rename_page")?.description ?? "";
+    expect(description).toMatch(/\btags?\b/);
+    expect(description).toMatch(/\bpropert(y|ies)\b/);
+  });
+
+  it("offers a uuid to disambiguate a shared title", () => {
+    expect(schemaOf("rename_page").properties?.oldName?.description).toContain("uuid");
+  });
+});
+
+describe("purge_page schema", () => {
+  // The erase is irreversible, so the schema itself has to demand the
+  // confirmation rather than leave it to the client's judgement.
+  it("requires confirm, and only accepts true", () => {
+    const schema = schemaOf("purge_page");
+    expect(schema.required).toEqual(expect.arrayContaining(["pageName", "confirm"]));
+    expect(schema.properties?.confirm?.enum).toEqual([true]);
+  });
+
+  it("warns that it cannot be undone and only takes pages already in the bin", () => {
+    const description = tools.find((t) => t.name === "purge_page")?.description ?? "";
+    expect(description).toContain("CANNOT be undone");
+    expect(description).toContain("delete_page first");
+  });
+
+  // Nested pages are erased too although nothing marks them deleted, so the
+  // agent has to be told, and erasing them has to be an explicit choice.
+  it("offers an optional includeNestedPages opt-in and explains it", () => {
+    const schema = schemaOf("purge_page");
+    expect(schema.properties?.includeNestedPages?.type).toBe("boolean");
+    expect(schema.required).not.toContain("includeNestedPages");
+    const description = tools.find((t) => t.name === "purge_page")?.description ?? "";
+    expect(description).toContain("includeNestedPages");
+    expect(description).toContain("nested under it");
+  });
+});

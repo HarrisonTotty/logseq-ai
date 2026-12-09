@@ -235,6 +235,48 @@ describe("LogseqClient", () => {
     });
   });
 
+  describe("deleteRecycledPagePermanently", () => {
+    it("sends the uuid and reports that Logseq ran the deletion", async () => {
+      let sent: { method?: string; args?: unknown[] } = {};
+      global.fetch = (async (_url: string, options?: RequestInit) => {
+        sent = JSON.parse(options?.body as string);
+        return new Response(JSON.stringify(true), { status: 200 });
+      }) as typeof fetch;
+
+      const result = await client.deleteRecycledPagePermanently(mockPage.uuid);
+
+      expect(sent).toEqual({
+        method: "logseq.Editor.deleteRecycledPagePermanently",
+        args: [mockPage.uuid],
+      });
+      expect(result).toEqual({ success: true, data: true });
+    });
+
+    it("reports false when Logseq found nothing recycled and answered null", async () => {
+      const responses = new Map([["logseq.Editor.deleteRecycledPagePermanently", null]]);
+      global.fetch = createMockFetch(responses) as typeof fetch;
+
+      expect(await client.deleteRecycledPagePermanently(mockPage.uuid)).toEqual({
+        success: true,
+        data: false,
+      });
+    });
+
+    it("never replays a timed-out purge", async () => {
+      let attempts = 0;
+      global.fetch = (async () => {
+        attempts++;
+        return new Response("", { status: 200 });
+      }) as typeof fetch;
+
+      const result = await client.deleteRecycledPagePermanently(mockPage.uuid);
+
+      expect(result.success).toBe(false);
+      expect(result.errorDetails?.indeterminate).toBe(true);
+      expect(attempts).toBe(1);
+    });
+  });
+
   describe("blocks", () => {
     it("inserts a new block", async () => {
       const responses = new Map([["logseq.Editor.insertBlock", mockBlock]]);

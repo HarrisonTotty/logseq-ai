@@ -650,7 +650,7 @@ export class LogseqClient {
         error:
           `Cannot create page "${pageName}": a page with that title is in Logseq's ` +
           `recycle bin, and Logseq will not reuse the title while it is there. ` +
-          `Restore it, rename it, or empty the recycle bin first.`,
+          `Restore it, rename it, or purge it from the bin first.`,
         errorDetails: { type: "validation", method: "logseq.Editor.createPage" },
       };
     }
@@ -680,15 +680,43 @@ export class LogseqClient {
   }
 
   /**
-   * Renames a page.
+   * Permanently erases a page that sits in the recycle bin.
+   *
+   * @param pageUuid - Uuid of the recycled page
+   * @returns `true` if Logseq ran the deletion, `false` if it found no
+   *   recycled page under that id and did nothing
    *
    * @remarks
-   * Logseq resolves the old title itself, and a title can be shadowed by a
-   * page in the recycle bin - callers should preflight both titles (see
-   * `LogseqOperations.renamePage`).
+   * This is `logseq.api/delete_recycled_page_permanently`, the same outliner op
+   * (`:recycle-delete-permanently`) as the recycle bin's Delete button. It
+   * looks the page up, does nothing unless the page is recycled, and otherwise
+   * retracts the page, its blocks and any pages nested under it. Pass the
+   * uuid: a title lookup can land on a live page of the same name, which the
+   * API would then decline to touch. Callers should still read the graph back
+   * (see `LogseqOperations.purgePage`).
    */
-  async renamePage(oldName: string, newName: string): Promise<ApiResponse<void>> {
-    return this.call<void>("logseq.Editor.renamePage", [oldName, newName]);
+  async deleteRecycledPagePermanently(pageUuid: string): Promise<ApiResponse<boolean>> {
+    const result = await this.call<boolean | null>("logseq.Editor.deleteRecycledPagePermanently", [
+      pageUuid,
+    ]);
+    if (!result.success) return asError<boolean>(result);
+    return { success: true, data: result.data === true };
+  }
+
+  /**
+   * Renames a page, tag or property.
+   *
+   * @param pageUuid - Uuid of the page entity (a title is rejected)
+   * @param newName - New title
+   *
+   * @remarks
+   * Logseq 2.x's `renamePage` takes the uuid: `page-handler/rename!` throws
+   * "Invalid page uuid" for anything else. Tags and properties are page
+   * entities, so the same call renames them and keeps their idents and values.
+   * Resolve titles first (see `LogseqOperations.renamePage`).
+   */
+  async renamePage(pageUuid: string, newName: string): Promise<ApiResponse<void>> {
+    return this.call<void>("logseq.Editor.renamePage", [pageUuid, newName]);
   }
 
   /**

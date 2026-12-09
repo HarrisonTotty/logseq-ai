@@ -104,6 +104,24 @@ export const restorePageSchema = z.object({
 });
 
 /**
+ * purge_page - pageName plus an explicit `confirm: true`, and an opt-in for
+ * erasing the pages nested under it.
+ *
+ * @remarks
+ * Purging cannot be undone, so the confirmation is a literal `true` rather
+ * than a boolean defaulting to false: a client that leaves it out, or sends
+ * "yes", is refused before anything reaches Logseq. `includeNestedPages` is a
+ * strict boolean for the same reason: "false" must not read as consent.
+ */
+export const purgePageSchema = z.object({
+  pageName: z.string().min(1, "Page name is required"),
+  confirm: z.literal(true, {
+    message: "confirm must be true - purging erases the page permanently and cannot be undone",
+  }),
+  includeNestedPages: z.boolean().optional(),
+});
+
+/**
  * A block goes on a page or under a parent block, never both.
  *
  * @remarks

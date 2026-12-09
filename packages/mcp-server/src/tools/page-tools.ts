@@ -214,7 +214,7 @@ export const pageTools: Tool[] = [
     description:
       "Delete a page. Logseq moves it to the recycle bin rather than erasing it, " +
       "so it can be restored with restore_page. While it sits in the bin, its title " +
-      "cannot be reused by create_page.",
+      "cannot be reused by create_page; purge_page erases it for good and frees the title.",
     inputSchema: {
       type: "object",
       properties: {
@@ -229,19 +229,25 @@ export const pageTools: Tool[] = [
   {
     name: "rename_page",
     description:
-      "Rename a page, keeping its uuid, blocks and incoming references intact " +
-      "(DB graphs store references by uuid, so links follow the rename). " +
-      "Fails if the new title is already held by a live or recycled page.",
+      "Rename a page, tag or property, keeping its uuid, blocks, values and incoming " +
+      "references intact (DB graphs store references by uuid, so links follow the " +
+      "rename). Tags and properties are pages in DB graphs, so this is also how to " +
+      "rename a tag or a property; a property keeps its ident and every value. " +
+      "If several entities share the title (e.g. a page and a tag), pass the uuid of " +
+      "the one to rename. Built-in pages, tags and properties cannot be renamed. " +
+      "Fails if the new title is already held by a live or recycled page, tag or property.",
     inputSchema: {
       type: "object",
       properties: {
         oldName: {
           type: "string",
-          description: "Current title of the page",
+          description:
+            "Current title of the page, tag or property - or its uuid, to pick one " +
+            "when several share the title",
         },
         newName: {
           type: "string",
-          description: "New title for the page",
+          description: "New title",
         },
       },
       required: ["oldName", "newName"],
@@ -252,7 +258,7 @@ export const pageTools: Tool[] = [
     description:
       "List pages in Logseq's recycle bin, most recently deleted first. " +
       "A recycled page blocks its title from reuse until it is restored (restore_page) " +
-      "or the bin is emptied in the Logseq UI.",
+      "or erased for good (purge_page).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -273,6 +279,42 @@ export const pageTools: Tool[] = [
         },
       },
       required: ["pageName"],
+    },
+  },
+  {
+    name: "purge_page",
+    description:
+      "Permanently erase a page, tag or property that is already in Logseq's recycle " +
+      "bin, so its title can be reused at once (otherwise Logseq keeps it reserved " +
+      "until it erases the bin's contents itself after 30 days). Removes the page and its " +
+      "blocks. This CANNOT be undone - restore_page will no longer find it. Only pages " +
+      "already in the bin are accepted: delete a live page with delete_page first. " +
+      "Requires confirm: true. If several recycled entities share the title, pass the uuid " +
+      "shown by list_deleted_pages. Pages nested under it (namespace pages such as " +
+      '"Projects/Alpha" under "Projects", pages outlined under it in the Library) are ' +
+      "erased with it even though they are not in the bin and still show up as live; the " +
+      "call refuses and names them unless includeNestedPages is true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pageName: {
+          type: "string",
+          description: "Title or uuid of the recycled page to erase",
+        },
+        confirm: {
+          type: "boolean",
+          enum: [true],
+          description:
+            "Must be true: confirms the page is to be erased permanently, with no way back",
+        },
+        includeNestedPages: {
+          type: "boolean",
+          description:
+            "Also erase the pages nested under it, which are not in the recycle bin " +
+            "themselves (default false: refuse and name them)",
+        },
+      },
+      required: ["pageName", "confirm"],
     },
   },
   {

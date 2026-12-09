@@ -231,7 +231,7 @@ Shared library for Logseq API interactions. Used by both the MCP server and plug
 MCP server that exposes Logseq operations as tools for AI clients.
 
 **Features:**
-- 43 tools for comprehensive Logseq interaction
+- Tools for comprehensive Logseq interaction (listed below)
 - Input validation with clear error messages (powered by Zod)
 - Proper error handling for Logseq API errors
 
@@ -312,9 +312,10 @@ the `minRequestIntervalMs` option.
 | `list_pages` | List all pages in the graph |
 | `create_page` | Create a new page (optionally with blocks) |
 | `delete_page` | Delete a page (moves it to the recycle bin) |
-| `rename_page` | Rename a page; references follow automatically |
+| `rename_page` | Rename a page, tag or property (by title or uuid); references and values follow automatically |
 | `list_deleted_pages` | List pages in the recycle bin |
 | `restore_page` | Restore a page from the recycle bin |
+| `purge_page` | Permanently erase a page already in the recycle bin, freeing its title (needs `confirm: true`; cannot be undone; refuses and names any pages nested under it unless `includeNestedPages: true`) |
 | `create_block` | Create a single block |
 | `create_blocks` | Create multiple blocks with hierarchy, on a page or under a block |
 | `update_block` | Update a block's content |
@@ -459,6 +460,22 @@ shows what is in there, `restore_page` brings a page back (verified by re-readin
 since Logseq reports success even for property writes it discards), and
 `rename_page` frees a title without deleting anything. Rename and restore both
 refuse conflicting titles - live or recycled - rather than creating duplicates.
+
+To reuse a deleted page's title straight away, `purge_page` erases the page from
+the bin for good, using the same API call as the Delete button in Logseq's
+recycle bin. Its blocks go with it, and there is no way back, so it takes an
+explicit `confirm: true` and refuses anything that is not already in the bin:
+deleting a live page for good is always two steps, `delete_page` then
+`purge_page`. Left alone, Logseq erases recycled pages itself after 30 days.
+
+Logseq also erases every page nested under the purged one - namespace pages
+such as `Projects/Alpha` under `Projects`, or pages outlined under it in the
+Library. Deleting `Projects` does not mark those pages deleted, so `list_pages`
+and `get_page` still show them as live. `purge_page` therefore refuses and
+names them, and erases them only with `includeNestedPages: true`, listing each
+one in its reply. Logseq will not delete such a nested page on its own, so
+asking `purge_page` for one names the recycled page above it to purge or restore
+instead.
 
 ### logseq-lain
 

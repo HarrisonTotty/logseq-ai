@@ -598,6 +598,27 @@ export interface UpdatePagePropertiesResult {
 }
 
 /**
+ * The kind of page entity a title belongs to.
+ *
+ * @remarks
+ * In DB graphs tags (classes) and properties are page entities too: they carry
+ * `:block/name` and `:block/title` like ordinary pages and are told apart by
+ * their `:block/tags` (`:logseq.class/Tag`, `:logseq.class/Property`). Titles
+ * are only unique within a kind, so a page and a tag can share one.
+ */
+export type PageKind = "page" | "journal" | "tag" | "property";
+
+/**
+ * A page, tag or property after a successful rename.
+ */
+export interface RenamedPage extends Page {
+  /** Which kind of page entity was renamed */
+  kind: PageKind;
+  /** The title it had before the rename */
+  previousTitle: string;
+}
+
+/**
  * A page sitting in Logseq's recycle bin.
  */
 export interface DeletedPage {
@@ -607,6 +628,32 @@ export interface DeletedPage {
   uuid: string;
   /** When the page was deleted, as an ISO date (YYYY-MM-DD) */
   deletedAt?: string | undefined;
+}
+
+/**
+ * A page that sits under another page through `:block/parent`, such as
+ * "Alpha" under "Projects" for the namespace page "Projects/Alpha".
+ */
+export interface NestedPage {
+  /** Display title of the page */
+  name: string;
+  /** Stable page identifier */
+  uuid: string;
+  /** Which kind of page entity it is */
+  kind: PageKind;
+}
+
+/**
+ * A page erased from Logseq's recycle bin for good.
+ */
+export interface PurgedPage extends DeletedPage {
+  /** Which kind of page entity was erased */
+  kind: PageKind;
+  /**
+   * Pages that were nested under it, at any depth, and were erased with it
+   * (breadth-first). Empty unless the purge opted in to erasing them.
+   */
+  nestedPages: NestedPage[];
 }
 
 /**

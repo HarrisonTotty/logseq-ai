@@ -267,13 +267,119 @@ heading *structure* that has to be split across blocks.
 - `logseq.Editor.createPage` resolves the title *before* creating and returns
   whatever it finds — including a recycled page, which it will not replace. So
   **you cannot reuse a title held by a page in the recycle bin.** Restore it,
-  rename it, or empty the bin.
+  rename it, or erase it for good (below).
 
 `LogseqOperations` covers the escape hatches: `listDeletedPages` shows the bin,
 `restorePage` removes the `deleted-at` stamp (and reads it back — the removal
-reports success even when discarded), and `renamePage` preflights both titles
-against live *and* recycled pages before calling `logseq.Editor.renamePage`,
-then verifies the rename by re-reading the page.
+reports success even when discarded), and `renamePage` resolves the old title
+to the live page's uuid itself (so a recycled twin cannot be renamed by
+mistake), refuses a new title held by a live *or* recycled page, then verifies
+the rename by re-reading the page.
+
+### Erasing a recycled page for good
+
+`logseq.Editor.deleteRecycledPagePermanently(idOrTitle)` erases a page that is
+in the recycle bin (read from the 2.0.4 source; **not yet verified live**). It
+is `logseq.api.editor/delete_recycled_page_permanently` (the HTTP server turns
+`logseq.Editor.fooBar` into `logseq.api.foo_bar`) and runs the outliner op
+`:recycle-delete-permanently`, the same as the recycle bin's Delete button:
+
+- It looks the page up with `<get-block`, so a title can resolve to a live page
+  of the same name. Pass the uuid.
+- It does nothing and answers `null` unless the fetched page is recycled
+  (`ldb/recycled?`); otherwise it answers `true` once the op has run. The
+  worker re-checks `deleted-at` on the page itself and silently skips
+  anything else, so read the graph back rather than trusting the answer.
+- `logseq.outliner.recycle/permanently-delete!` retracts the page, every block
+  on it, and every page nested under it through `:block/parent` (with their
+  blocks), plus the property history, views and reactions that point at them.
+  References to the page were already turned into plain text when it was
+  deleted.
+
+**Nested pages are erased although nothing marks them deleted.** Namespace
+pages (`page-with-parent-and-order` makes "Projects" the `:block/parent` of
+"Alpha" for "Projects/Alpha") and pages outlined in the Library hang off
+another page through `:block/parent`. `recycle-page-tx-data` stamps
+`deleted-at` and re-parents only the deleted page itself; the pages under it
+keep it as their parent and get no stamp. Logseq's own `ldb/recycled?` and
+`ldb/hidden?` walk the parent chain, so the UI hides them (and `deletePage` on
+one fails with "Built-in page cannot be deleted" while its parent is in the
+bin). Every lookup in this library checks the entity's own `deleted-at`, so
+they still count as live here. The permanent delete collects them with
+`page-tree-ids` -> `page-descendants`, which follows `:block/_raw-parent`
+filtered by `ldb/page?` and never checks `recycled?`, and retracts them all.
+`purgePage` therefore walks `:block/parent` breadth-first (one query per level)
+before purging, refuses and names what it finds, and erases them only when the
+caller passes `includeNestedPages: true`, returning them in `nestedPages`.
+
+**Unverified for tags and properties.** The 2.0.4 source contradicts the live
+observation that `deletePage` recycles tags and properties: `outliner.page/delete!`
+hard-retracts them with `build-page-retract-tx`, which also retracts every
+value datom of a property (`d/datoms :avet ident`) and resets the
+`:logseq.property.class/extends` of child tags to `:logseq.class/Root`. If a
+tag or property does sit in the bin, `permanently-delete-tx-data` does none of
+that cleanup: it only retracts the entity, its page blocks and nested pages. A
+purged property could then leave value datoms behind under an ident with no
+schema entity, and child tags could lose their parent instead of falling back
+to Root. Live integration testing still has to purge a recycled property that
+has values and a recycled tag that has child tags, then look for leftover
+datoms. If any remain, `purgePage` should refuse tags and properties or clean
+them up first.
+
+Logseq also erases recycled entities by itself: `recycle/gc!` retracts anything
+whose `deleted-at` is older than 30 days, run at most once a day on a
+transaction.
+
+`LogseqOperations.purgePage` resolves a title to the one recycled holder (a
+live page sharing the title is skipped, several recycled holders are refused
+as ambiguous), refuses anything not in the bin, refuses nested pages unless
+told to include them, passes the uuid, then checks that no entity carries the
+uuid any more. After a timeout it looks again once after the read-back grace
+period before reporting the page as still there, and even then says the purge
+may still be queued. A page refused for not being in the bin is checked for a
+recycled ancestor (one query per `:block/parent` level): `deletePage` would
+refuse such a page, so the refusal names the ancestor to purge with
+`includeNestedPages: true` or to restore, instead of saying "delete it first".
+The purge also drops every cached `[[Title]]` lookup whose value is one of the
+erased uuids. That cache is keyed by the ref text the caller wrote, which for a
+namespace page is the full path ("projects/alpha" for the page titled "Alpha"),
+so it has to be cleared by uuid, not by title.
+
+## Renaming pages, tags and properties
+
+`logseq.Editor.renamePage(uuid, newTitle)` takes the page **uuid**. Passing
+the title, as the 1.x API did, fails with `"Invalid page uuid"`
+(`page-handler/rename!` checks `uuid-string?`). The rename is an ordinary
+`save-block` of `:block/title`, which also rewrites `:block/name`.
+
+Tags (classes) and properties are page entities in DB graphs — they have a
+`:block/name` and `:block/title` — so the same call renames them. Verified on
+2.0.4: the ident (`:user.class/…`, `:user.property/…`) and every stored value
+are kept; only the title changes.
+
+Titles are **not unique across kinds.** Logseq's
+`validate-unique-by-name-and-tags` only compares entities that share a tag:
+
+- ordinary pages are unique by `:block/name` among top-level pages (or within
+  the same parent), but `Apple #Company` and `Apple #Fruit` may coexist;
+- tags are unique by exact title among tags;
+- properties are unique by exact title among properties, except that a user
+  property may share a built-in's title (e.g. a user `Status`).
+
+So a page `Book` and a tag `Book` can both exist, and `[?p :block/name "book"]`
+matches both. Tell them apart by `:block/tags`: `:logseq.class/Tag` for tags,
+`:logseq.class/Property` for properties, `:logseq.class/Journal` for journals.
+The uniqueness check skips recycled entities (read from the source; not
+verified live), unlike `createPage`, which resolves the title first.
+
+Logseq does **not** stop a rename of a built-in page, tag or property, even
+though it finds some built-ins by title (`library?` checks for the title
+`Library`). Titles containing `#` or `/`, blank titles and journal-like titles
+on non-journal pages are refused by `logseq.outliner.validate`.
+
+`LogseqOperations.renamePage` resolves the title (or accepts a uuid), refuses
+a title shared by several live entities instead of guessing, refuses
+built-ins, and drops its cached title lookups after the call.
 
 ## `getPageData` flattens the block tree
 

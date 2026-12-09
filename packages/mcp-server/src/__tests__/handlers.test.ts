@@ -117,6 +117,19 @@ describe("Page handlers", () => {
     expect(text).toContain(`Renamed page "Old" to "${PAGE.title}" (uuid ${PAGE.uuid})`);
   });
 
+  it("names the kind and previous title when renaming a tag by uuid", async () => {
+    const ops = makeStubOps();
+    ops.renamePage.mockResolvedValue({
+      ...PAGE,
+      title: "Book",
+      kind: "tag",
+      previousTitle: "Books",
+    });
+    const text = await callText(ops, "rename_page", { oldName: PAGE.uuid, newName: "Book" });
+    expect(ops.renamePage).toHaveBeenCalledWith(PAGE.uuid, "Book");
+    expect(text).toContain(`Renamed tag "Books" to "Book" (uuid ${PAGE.uuid})`);
+  });
+
   it("reports an empty recycle bin", async () => {
     const ops = makeStubOps();
     expect(await callText(ops, "list_deleted_pages", {})).toBe("The recycle bin is empty.");
@@ -138,6 +151,93 @@ describe("Page handlers", () => {
     const text = await callText(ops, "restore_page", { pageName: "Meeting Notes" });
     expect(ops.restorePage).toHaveBeenCalledWith("Meeting Notes");
     expect(text).toContain(`Restored page "${PAGE.title}"`);
+  });
+
+  it("purges a recycled page once confirmed and says the title is free", async () => {
+    const ops = makeStubOps();
+    const text = await callText(ops, "purge_page", { pageName: "Meeting Notes", confirm: true });
+    expect(ops.purgePage).toHaveBeenCalledWith("Meeting Notes", { includeNestedPages: false });
+    expect(text).toContain(`Permanently erased page "${PAGE.title}" (uuid ${PAGE.uuid})`);
+    expect(text).toContain("can be reused now");
+    expect(text).not.toContain("nested");
+  });
+
+  it("passes includeNestedPages through and names every nested page it erased", async () => {
+    const ops = makeStubOps();
+    const ALPHA = "6a678ba2-0000-4000-8000-0000000000c1";
+    const BETA = "6a678ba2-0000-4000-8000-0000000000c2";
+    ops.purgePage.mockResolvedValue({
+      name: "Projects",
+      uuid: PAGE.uuid,
+      kind: "page",
+      nestedPages: [
+        { name: "Alpha", uuid: ALPHA, kind: "page" },
+        { name: "Beta", uuid: BETA, kind: "tag" },
+      ],
+    });
+
+    const text = await callText(ops, "purge_page", {
+      pageName: "Projects",
+      confirm: true,
+      includeNestedPages: true,
+    });
+
+    expect(ops.purgePage).toHaveBeenCalledWith("Projects", { includeNestedPages: true });
+    expect(text).toContain("Also erased 2 page(s) nested under it");
+    expect(text).toContain(`page "Alpha" (uuid ${ALPHA})`);
+    expect(text).toContain(`tag "Beta" (uuid ${BETA})`);
+  });
+
+  it("surfaces core's refusal to purge a page with nested pages", async () => {
+    const ops = makeStubOps();
+    ops.purgePage.mockRejectedValue(
+      new LogseqValidationError(
+        `Cannot purge page "Projects" (uuid ${PAGE.uuid}): 1 page(s) are nested under it, ` +
+          `and Logseq would erase them with it - page "Alpha" (uuid ${PAGE.uuid}).`,
+        "includeNestedPages"
+      )
+    );
+    const result = await handleToolCall(ops, "purge_page", { pageName: "Projects", confirm: true });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain(`page "Alpha"`);
+  });
+
+  it("refuses to purge without confirm: true and never reaches Logseq", async () => {
+    const ops = makeStubOps();
+    for (const args of [
+      { pageName: "Meeting Notes" },
+      { pageName: "Meeting Notes", confirm: false },
+    ]) {
+      const result = await handleToolCall(ops, "purge_page", args);
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toContain("confirm");
+    }
+    expect(ops.purgePage).not.toHaveBeenCalled();
+  });
+
+  it("surfaces core's refusal to purge a page that is not in the recycle bin", async () => {
+    const ops = makeStubOps();
+    ops.purgePage.mockRejectedValue(
+      new LogseqValidationError(
+        `Cannot purge page "Meeting Notes" (uuid ${PAGE.uuid}): it is not in the recycle bin.`,
+        "pageName"
+      )
+    );
+    const result = await handleToolCall(ops, "purge_page", {
+      pageName: "Meeting Notes",
+      confirm: true,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toContain("not in the recycle bin");
+  });
+
+  it("points delete_page and list_deleted_pages at purge_page", async () => {
+    const ops = makeStubOps();
+    expect(await callText(ops, "delete_page", { pageName: "Meeting Notes" })).toContain(
+      "purge_page"
+    );
+    ops.listDeletedPages.mockResolvedValue([{ name: "Gone", uuid: PAGE.uuid }]);
+    expect(await callText(ops, "list_deleted_pages", {})).toContain("purge_page");
   });
 
   it("summarizes found vs missing in get_pages", async () => {

@@ -28,6 +28,7 @@ import {
   renamePageSchema,
   listDeletedPagesSchema,
   restorePageSchema,
+  purgePageSchema,
   createBlockSchema,
   updateBlockSchema,
   deleteBlockSchema,
@@ -229,7 +230,7 @@ export async function handlePageTools(
             type: "text",
             text:
               `Deleted page: ${pageName} (moved to the recycle bin - its title cannot be ` +
-              `reused until it is restored or the bin is emptied)`,
+              `reused until it is restored, or erased for good with purge_page)`,
           },
         ],
       };
@@ -243,8 +244,8 @@ export async function handlePageTools(
           {
             type: "text",
             text:
-              `Renamed page "${oldName}" to "${page.title}" (uuid ${page.uuid}). ` +
-              `Incoming references follow the rename automatically.`,
+              `Renamed ${page.kind} "${page.previousTitle}" to "${page.title}" ` +
+              `(uuid ${page.uuid}). Incoming references follow the rename automatically.`,
           },
         ],
       };
@@ -267,7 +268,8 @@ export async function handlePageTools(
           (p) => `• **${p.name}**${p.deletedAt ? ` (deleted ${p.deletedAt})` : ""} - uuid ${p.uuid}`
         ),
         ``,
-        `A recycled page blocks its title from reuse; restore_page brings one back.`,
+        `A recycled page blocks its title from reuse; restore_page brings one back, ` +
+          `purge_page erases one for good.`,
       ];
 
       return {
@@ -285,6 +287,28 @@ export async function handlePageTools(
             text: `Restored page "${restored.name}" (uuid ${restored.uuid}) from the recycle bin.`,
           },
         ],
+      };
+    }
+
+    case "purge_page": {
+      const { pageName, includeNestedPages } = validate(purgePageSchema, args);
+      const purged = await ops.purgePage(pageName, {
+        includeNestedPages: includeNestedPages ?? false,
+      });
+      const lines = [
+        `Permanently erased ${purged.kind} "${purged.name}" (uuid ${purged.uuid}) ` +
+          `from the recycle bin, with its blocks. The title "${purged.name}" can be ` +
+          `reused now.`,
+      ];
+      if (purged.nestedPages.length > 0) {
+        lines.push(
+          ``,
+          `Also erased ${purged.nestedPages.length} page(s) nested under it, with their blocks:`,
+          ...purged.nestedPages.map((p) => `• ${p.kind} "${p.name}" (uuid ${p.uuid})`)
+        );
+      }
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
       };
     }
 

@@ -3,7 +3,7 @@
  * @module
  */
 
-import { LogseqClient } from "../logseq-client.js";
+import { LogseqClient, isRecycled } from "../logseq-client.js";
 import type {
   Page,
   Block,
@@ -36,6 +36,10 @@ import type {
   TaskStatus,
   TaskPriority,
   DeletedPage,
+  NestedPage,
+  PurgedPage,
+  PageKind,
+  RenamedPage,
   FindBlocksOptions,
   FindBlocksResult,
   FoundBlock,
@@ -92,6 +96,74 @@ const liveBlockOn = (pageVar: string): string =>
        (not [${pageVar} :logseq.property/deleted-at _])`;
 
 /**
+ * Pull pattern describing a page entity that holds a title.
+ *
+ * @remarks
+ * A pull rather than scalar columns because `:block/tags` is many-valued and
+ * the optional attributes may be absent; pull leaves out a missing attribute
+ * instead of dropping the row.
+ *
+ * @internal
+ */
+const PAGE_HOLDER_PULL = `[:block/uuid :block/title
+                           :logseq.property/deleted-at
+                           :logseq.property/built-in?
+                           {:block/tags [:db/ident]}]`;
+
+/**
+ * A page entity - ordinary page, journal, tag or property - holding a title.
+ * @internal
+ */
+interface PageHolder {
+  uuid: string;
+  title: string;
+  recycled: boolean;
+  /** When it was moved to the recycle bin (epoch ms), if it was */
+  deletedAt: number | undefined;
+  /** Pages, tags and properties that ship with Logseq */
+  builtIn: boolean;
+  kind: PageKind;
+}
+
+/**
+ * Converts an entity pulled with {@link PAGE_HOLDER_PULL}.
+ *
+ * @remarks
+ * The kind follows Logseq's own `ldb/property?` and `ldb/class?`: membership
+ * of the built-in Property or Tag class.
+ *
+ * @internal
+ */
+function toPageHolder(raw: Record<string, unknown>): PageHolder {
+  const tags = Array.isArray(raw["tags"]) ? (raw["tags"] as Array<{ ident?: unknown }>) : [];
+  const classes = new Set(tags.map((t) => String(t?.ident ?? "")));
+  const kind: PageKind = classes.has(":logseq.class/Property")
+    ? "property"
+    : classes.has(":logseq.class/Tag")
+      ? "tag"
+      : classes.has(":logseq.class/Journal")
+        ? "journal"
+        : "page";
+
+  return {
+    uuid: String(raw["uuid"] ?? ""),
+    title: String(raw["title"] ?? ""),
+    recycled: isRecycled(raw),
+    deletedAt:
+      typeof raw[":logseq.property/deleted-at"] === "number"
+        ? raw[":logseq.property/deleted-at"]
+        : undefined,
+    builtIn: raw[":logseq.property/built-in?"] === true,
+    kind,
+  };
+}
+
+/** Names a page holder for error messages, e.g. `tag "Book" (uuid …)`. @internal */
+function describeHolder(holder: PageHolder): string {
+  return `${holder.kind} "${holder.title}" (uuid ${holder.uuid})`;
+}
+
+/**
  * High-level operations against a Logseq 2.x DB graph.
  *
  * Wraps {@link LogseqClient} with typed errors and a friendlier surface.
@@ -122,7 +194,10 @@ export class LogseqOperations {
   /** Cached result of the DB-graph check. */
   private isDbGraph: boolean | null = null;
 
-  /** Uuids of pages resolved from `[[Title]]` refs, keyed by lowercased title. */
+  /**
+   * Uuids of pages resolved from `[[Title]]` refs, keyed by the lowercased ref
+   * text (for a namespace page, the full path such as "projects/alpha").
+   */
   private refPageCache = new Map<string, string>();
 
   /**
@@ -815,7 +890,9 @@ export class LogseqOperations {
    *
    * @remarks
    * Logseq moves the page to the recycle bin rather than erasing it. It stops
-   * appearing in queries and search, and can be restored from the Logseq UI.
+   * appearing in queries and search, and can be restored from the Logseq UI or
+   * with {@link restorePage}. Its title stays reserved while it is in the bin;
+   * {@link purgePage} erases it for good.
    */
   async deletePage(pageName: string): Promise<void> {
     const result = await this.client.deletePage(pageName);
@@ -826,90 +903,167 @@ export class LogseqOperations {
    * Finds every page entity holding a title, live or recycled.
    *
    * @remarks
-   * Ordinary lookups stop at the first match, which hides the case this
-   * exists for: a live page and a recycled page sharing one title.
+   * Ordinary lookups stop at the first match, which hides the cases this
+   * exists for: a live page and a recycled page sharing one title, and
+   * entities of different kinds sharing one (tags and properties are page
+   * entities with a `:block/name`, and Logseq only keeps titles unique within
+   * a kind, e.g. a page "Book" next to a tag "Book").
    *
    * @internal
    */
-  private async findPagesByName(name: string): Promise<Array<{ uuid: string; recycled: boolean }>> {
+  private async findPagesByName(name: string): Promise<PageHolder[]> {
     const rows = await this.query(`
-      [:find ?uuid ?deleted
+      [:find (pull ?p ${PAGE_HOLDER_PULL})
        :where
-       [?p :block/name "${escapeQueryString(name.toLowerCase())}"]
-       [?p :block/uuid ?uuid]
-       [(get-else $ ?p :logseq.property/deleted-at false) ?deleted]]
+       [?p :block/name "${escapeQueryString(name.toLowerCase())}"]]
     `);
-    return rows.map((row) => ({ uuid: String(row[0]), recycled: Boolean(row[1]) }));
+    return rows.map((row) => toPageHolder(row[0] as Record<string, unknown>));
   }
 
   /**
-   * Renames a page, keeping its uuid, blocks and incoming references.
+   * Finds the page entity (page, journal, tag or property) with this uuid.
    *
-   * @param oldName - Current page title
-   * @param newName - New page title
-   * @returns The renamed page
-   * @throws {LogseqNotFoundError} If no live page has the old title
-   * @throws {LogseqValidationError} If either title is also held by a recycled
-   *   page, or the new title by a live one
-   *
-   * @remarks
-   * Both titles are preflighted. Logseq resolves the old title itself and a
-   * recycled page can shadow a live one, so renaming through a shadowed title
-   * could rename the recycled entity instead. The rename is then verified by
-   * reading the page back rather than trusting the success response.
+   * @returns The entity, or null if the uuid is unknown or names a block
+   * @internal
    */
-  async renamePage(oldName: string, newName: string): Promise<Page> {
-    await this.ensureDbGraph();
+  private async findPageByUuid(uuid: string): Promise<PageHolder | null> {
+    const rows = await this.query(`
+      [:find (pull ?p ${PAGE_HOLDER_PULL})
+       :where
+       [?p :block/uuid #uuid "${assertUuid(uuid)}"]
+       [?p :block/name _]]
+    `);
+    const raw = rows[0]?.[0];
+    return raw ? toPageHolder(raw as Record<string, unknown>) : null;
+  }
 
-    const holders = await this.findPagesByName(oldName);
-    const live = holders.find((h) => !h.recycled);
-    if (!live) {
+  /**
+   * Resolves the subject of a rename to exactly one live page entity.
+   *
+   * @throws {LogseqNotFoundError} If nothing live matches
+   * @throws {LogseqValidationError} If the uuid names a recycled entity, or
+   *   several live entities share the title
+   * @internal
+   */
+  private async findRenameTarget(oldName: string): Promise<PageHolder> {
+    if (isUuid(oldName)) {
+      const holder = await this.findPageByUuid(oldName);
+      if (!holder) {
+        throw new LogseqNotFoundError("page", oldName);
+      }
+      if (holder.recycled) {
+        throw new LogseqValidationError(
+          `Cannot rename ${describeHolder(holder)}: it is in the recycle bin. ` +
+            `Restore it first.`,
+          "oldName"
+        );
+      }
+      return holder;
+    }
+
+    const live = (await this.findPagesByName(oldName)).filter((h) => !h.recycled);
+    const [only, ...others] = live;
+    if (!only) {
       throw new LogseqNotFoundError("page", oldName);
     }
-    if (holders.some((h) => h.recycled)) {
+    if (others.length > 0) {
       throw new LogseqValidationError(
-        `Cannot rename "${oldName}": a page with that title is also in the recycle bin, ` +
-          `and Logseq resolves titles before renaming, so it could rename the recycled ` +
-          `page instead. Restore or rename the recycled copy first.`,
+        `Cannot rename "${oldName}": ${live.length} entities share this title - ` +
+          `${live.map(describeHolder).join(", ")}. Pass the uuid of the one to ` +
+          `rename as oldName.`,
+        "oldName"
+      );
+    }
+    return only;
+  }
+
+  /**
+   * Renames a page, tag or property, keeping its uuid, ident, blocks, values
+   * and incoming references.
+   *
+   * @param oldName - Current title, or the uuid of the page, tag or property
+   * @param newName - New title
+   * @returns The renamed entity, with its kind and previous title
+   * @throws {LogseqNotFoundError} If nothing live has the old title or uuid
+   * @throws {LogseqValidationError} If the old title is ambiguous, the entity
+   *   is built-in or recycled, or the new title is held by a live or recycled
+   *   page, tag or property
+   *
+   * @remarks
+   * Logseq 2.x's `renamePage` takes the page **uuid** (`page-handler/rename!`
+   * throws "Invalid page uuid" for a title), so the title is resolved here.
+   * Tags and properties are page entities with a `:block/name`, so they are
+   * found and renamed the same way. Titles are only unique within a kind, so a
+   * title shared by a page and a tag is refused as ambiguous rather than
+   * guessed at; the caller passes the uuid instead.
+   *
+   * Built-ins are refused: Logseq does not guard their titles on rename, yet
+   * recognises some of them by title (e.g. the Library page).
+   *
+   * The new title is checked against live *and* recycled holders of any kind.
+   * Logseq itself allows a tag to share a page's title, but this library
+   * looks titles up case-insensitively and regardless of kind, so a shared
+   * title would make later lookups ambiguous. The rename is verified by
+   * reading the entity back rather than trusting the success response.
+   */
+  async renamePage(oldName: string, newName: string): Promise<RenamedPage> {
+    await this.ensureDbGraph();
+
+    const target = await this.findRenameTarget(oldName);
+    if (target.builtIn) {
+      throw new LogseqValidationError(
+        `Cannot rename ${describeHolder(target)}: it is built into Logseq, which relies ` +
+          `on the titles of some built-ins.`,
         "oldName"
       );
     }
 
     // A same-title rename (case change only) targets the entity that already
     // holds the name, so the clash check would reject its own subject.
-    if (oldName.toLowerCase() !== newName.toLowerCase()) {
+    if (target.title.toLowerCase() !== newName.toLowerCase()) {
       const clashes = await this.findPagesByName(newName);
-      if (clashes.some((c) => !c.recycled)) {
+      const liveClash = clashes.find((c) => !c.recycled);
+      if (liveClash) {
         throw new LogseqValidationError(
-          `Cannot rename "${oldName}" to "${newName}": a page with that title already exists.`,
+          `Cannot rename "${target.title}" to "${newName}": a ${liveClash.kind} with that ` +
+            `title already exists (uuid ${liveClash.uuid}).`,
           "newName"
         );
       }
-      if (clashes.length > 0) {
+      const recycledClash = clashes[0];
+      if (recycledClash) {
         throw new LogseqValidationError(
-          `Cannot rename "${oldName}" to "${newName}": a page with that title is in the ` +
-            `recycle bin, and Logseq will not reuse the title while it is there. ` +
-            `Restore it, rename it, or empty the recycle bin first.`,
+          `Cannot rename "${target.title}" to "${newName}": a ${recycledClash.kind} with ` +
+            `that title is in the recycle bin, and Logseq will not reuse the title while ` +
+            `it is there. Restore it, rename it, or purge it from the bin first.`,
           "newName"
         );
       }
     }
 
-    const result = await this.client.renamePage(oldName, newName);
-    this.throwOnError(result, `Rename page "${oldName}" to "${newName}"`);
+    const result = await this.client.renamePage(target.uuid, newName);
+
+    // Cached title lookups go stale whether or not the call reported success
+    // (a timed-out rename can still land): the old title would keep resolving
+    // to this entity, and a renamed property would keep its old title.
+    this.refPageCache.delete(target.title.toLowerCase());
+    this.refPageCache.delete(newName.toLowerCase());
+    this.invalidatePropertyCache();
+
+    this.throwOnError(result, `Rename ${target.kind} "${target.title}" to "${newName}"`);
 
     // Logseq can report success for a rename it quietly dropped, so the only
-    // trustworthy answer is the page itself.
-    const after = await this.client.getPage(live.uuid);
-    this.throwOnError(after, `Read back renamed page "${newName}"`);
+    // trustworthy answer is the entity itself.
+    const after = await this.client.getPage(target.uuid);
+    this.throwOnError(after, `Read back renamed ${target.kind} "${newName}"`);
     if (!after.data || after.data.title !== newName) {
       throw new LogseqApiError(
-        `Rename of "${oldName}" reported success, but the page still reads ` +
+        `Rename of ${target.kind} "${target.title}" reported success, but it still reads ` +
           `"${after.data?.title ?? "(missing)"}" - the rename did not take.`,
         "logseq.Editor.renamePage"
       );
     }
-    return after.data;
+    return { ...after.data, kind: target.kind, previousTitle: target.title };
   }
 
   /**
@@ -918,7 +1072,7 @@ export class LogseqOperations {
    * @remarks
    * `deletePage` stamps `:logseq.property/deleted-at` rather than erasing, and
    * a recycled page blocks its title from reuse. {@link restorePage} brings one
-   * back.
+   * back; {@link purgePage} erases one for good.
    */
   async listDeletedPages(): Promise<DeletedPage[]> {
     await this.ensureDbGraph();
@@ -1017,6 +1171,278 @@ export class LogseqOperations {
     }
 
     return { name: title, uuid };
+  }
+
+  /**
+   * Resolves the subject of a purge to exactly one page entity in the
+   * recycle bin.
+   *
+   * @throws {LogseqNotFoundError} If nothing, live or recycled, matches
+   * @throws {LogseqValidationError} If the match is not in the recycle bin,
+   *   or several recycled entities share the title
+   *
+   * @remarks
+   * A page refused for not being in the bin may still sit under a recycled
+   * page. Logseq then treats it as deleted (`ldb/hidden?` walks the parent
+   * chain) and refuses to delete it on its own, so "delete it first" would
+   * lead nowhere; the refusal names the recycled ancestor instead.
+   *
+   * @internal
+   */
+  private async findPurgeTarget(pageName: string): Promise<PageHolder> {
+    const notInBin = async (holder: PageHolder): Promise<LogseqValidationError> => {
+      const ancestor = await this.findRecycledAncestor(holder.uuid);
+      if (ancestor) {
+        return new LogseqValidationError(
+          `Cannot purge ${describeHolder(holder)}: it is not in the recycle bin itself, ` +
+            `but it is nested under ${describeHolder(ancestor)}, which is. Logseq counts ` +
+            `it as deleted along with "${ancestor.title}" and will not delete it on its ` +
+            `own. Purge "${ancestor.title}" (uuid ${ancestor.uuid}) with ` +
+            `includeNestedPages: true to erase both, or restore "${ancestor.title}" to ` +
+            `keep it.`,
+          "pageName"
+        );
+      }
+      return new LogseqValidationError(
+        `Cannot purge ${describeHolder(holder)}: it is not in the recycle bin. Purging ` +
+          `only erases what has already been deleted - delete it first if you mean to ` +
+          `erase it.`,
+        "pageName"
+      );
+    };
+
+    if (isUuid(pageName)) {
+      const holder = await this.findPageByUuid(pageName);
+      if (!holder) {
+        throw new LogseqNotFoundError("page", pageName);
+      }
+      if (!holder.recycled) {
+        throw await notInBin(holder);
+      }
+      return holder;
+    }
+
+    const holders = await this.findPagesByName(pageName);
+    const recycled = holders.filter((h) => h.recycled);
+    const [only, ...others] = recycled;
+    if (!only) {
+      const live = holders[0];
+      if (live) {
+        throw await notInBin(live);
+      }
+      throw new LogseqNotFoundError("page", `${pageName} (in the recycle bin)`);
+    }
+    if (others.length > 0) {
+      throw new LogseqValidationError(
+        `Cannot purge "${pageName}": ${recycled.length} entities in the recycle bin share ` +
+          `this title - ${recycled.map(describeHolder).join(", ")}. Pass the uuid of the ` +
+          `one to erase as pageName.`,
+        "pageName"
+      );
+    }
+    return only;
+  }
+
+  /**
+   * Finds the closest page above this one, through `:block/parent`, that is
+   * in the recycle bin.
+   *
+   * @returns The recycled ancestor, or null if none of its ancestors is
+   *   recycled
+   *
+   * @remarks
+   * Mirrors Logseq's `some-parent` walk in `ldb/recycled?`, closest parent
+   * first, stopping at a parent that is not a page or at a cycle. Costs one
+   * query per level walked. Only the refusal path calls it.
+   *
+   * @internal
+   */
+  private async findRecycledAncestor(uuid: string): Promise<PageHolder | null> {
+    const seen = new Set([uuid]);
+    let current = uuid;
+
+    for (;;) {
+      const rows = await this.query(`
+        [:find (pull ?p ${PAGE_HOLDER_PULL})
+         :where
+         [?c :block/uuid #uuid "${assertUuid(current)}"]
+         [?c :block/parent ?p]
+         [?p :block/name _]]
+      `);
+      const raw = rows[0]?.[0];
+      if (!raw) return null;
+
+      const parent = toPageHolder(raw as Record<string, unknown>);
+      if (parent.recycled) return parent;
+      // A parent cycle would otherwise loop forever.
+      if (seen.has(parent.uuid)) return null;
+      seen.add(parent.uuid);
+      current = parent.uuid;
+    }
+  }
+
+  /**
+   * Finds every page nested under a page through `:block/parent`, at any
+   * depth.
+   *
+   * @returns The nested pages, breadth-first; empty when there are none
+   *
+   * @remarks
+   * Namespace pages ("Projects/Alpha" is split into "Alpha" with "Projects" as
+   * its `:block/parent`) and pages outlined in the Library nest this way.
+   * Deleting a page stamps `deleted-at` on that page alone, so the pages under
+   * it look live to every lookup here, yet Logseq's permanent delete
+   * (`page-tree-ids`) erases them with it. Costs one query per level of
+   * nesting; a page with nothing under it costs one.
+   *
+   * @internal
+   */
+  private async findNestedPages(uuid: string): Promise<PageHolder[]> {
+    const nested: PageHolder[] = [];
+    const seen = new Set([uuid]);
+    let level = [uuid];
+
+    while (level.length > 0) {
+      const parents = level.map((u) => `[?p :block/uuid #uuid "${assertUuid(u)}"]`);
+      const rows = await this.query(`
+        [:find (pull ?c ${PAGE_HOLDER_PULL})
+         :where
+         ${parents.length === 1 ? parents[0] : `(or ${parents.join(" ")})`}
+         [?c :block/parent ?p]
+         [?c :block/name _]]
+      `);
+
+      level = [];
+      for (const row of rows) {
+        const child = toPageHolder(row[0] as Record<string, unknown>);
+        // A parent cycle would otherwise loop forever.
+        if (seen.has(child.uuid)) continue;
+        seen.add(child.uuid);
+        nested.push(child);
+        level.push(child.uuid);
+      }
+    }
+
+    return nested;
+  }
+
+  /**
+   * Reports whether any entity still carries this uuid.
+   * @internal
+   */
+  private async entityExists(uuid: string): Promise<boolean> {
+    const rows = await this.query(`
+      [:find ?e
+       :where
+       [?e :block/uuid #uuid "${assertUuid(uuid)}"]]
+    `);
+    return rows.length > 0;
+  }
+
+  /**
+   * Reports whether a timed-out purge landed, for post-failure read-backs.
+   *
+   * @remarks
+   * A page still present is re-checked once after {@link readBackGraceMs};
+   * see {@link describeBlockOnPage} for why an early look is never reported
+   * as proof that the write failed.
+   *
+   * @internal
+   */
+  private async describePurge(uuid: string): Promise<string> {
+    let exists = await this.entityExists(uuid);
+    if (exists && this.readBackGraceMs > 0) {
+      await sleep(this.readBackGraceMs);
+      exists = await this.entityExists(uuid);
+    }
+    return exists
+      ? `It is still in the recycle bin for now, but the timed-out purge may still be ` +
+          `queued inside Logseq and can commit minutes later. Check the recycle bin ` +
+          `before retrying.`
+      : `It is gone from the graph, so the purge did land.`;
+  }
+
+  /**
+   * Permanently erases a page, tag or property that sits in Logseq's recycle
+   * bin, freeing its title for reuse.
+   *
+   * @param pageName - Title or uuid of the recycled page
+   * @param options - `includeNestedPages` agrees to erase the pages nested
+   *   under it as well
+   * @returns What was erased
+   * @throws {LogseqNotFoundError} If nothing has the title or uuid
+   * @throws {LogseqValidationError} If the page is not in the recycle bin,
+   *   several recycled entities share the title, or pages are nested under it
+   *   and `includeNestedPages` is not set
+   * @throws {LogseqApiError} If the page is still in the graph afterwards
+   *
+   * @remarks
+   * A recycled page keeps its title reserved: `createPage` hands the recycled
+   * page back instead of making a new one. Logseq only erases recycled pages
+   * itself after 30 days. This uses the API's
+   * `deleteRecycledPagePermanently`, the recycle bin's own Delete button, which
+   * retracts the page, its blocks and any pages nested under it. It cannot be
+   * undone, so only pages already in the bin are accepted: erasing a live
+   * page takes an explicit {@link deletePage} first.
+   *
+   * Pages nested under the recycled one (namespace pages, Library outlines)
+   * carry no `deleted-at` of their own, so they still look live here, yet the
+   * purge erases them too. They are named and the purge refused unless the
+   * caller opts in, and then they are reported back.
+   *
+   * The page is passed by uuid so that a live page sharing the title can never
+   * be hit. Afterwards the uuid is looked up again, because Logseq reports
+   * success for writes it quietly drops. The nested pages go in the same
+   * transaction, so the page itself being gone shows they went too.
+   */
+  async purgePage(
+    pageName: string,
+    options: { includeNestedPages?: boolean } = {}
+  ): Promise<PurgedPage> {
+    await this.ensureDbGraph();
+
+    const target = await this.findPurgeTarget(pageName);
+    const nested = await this.findNestedPages(target.uuid);
+    if (nested.length > 0 && options.includeNestedPages !== true) {
+      throw new LogseqValidationError(
+        `Cannot purge ${describeHolder(target)}: ${nested.length} page(s) are nested ` +
+          `under it, and Logseq would erase them with it - ` +
+          `${nested.map(describeHolder).join(", ")}. They are not in the recycle bin ` +
+          `themselves, so they still show up as live pages. Restore it to keep them, or ` +
+          `pass includeNestedPages: true to erase them as well.`,
+        "includeNestedPages"
+      );
+    }
+
+    const result = await this.client.deleteRecycledPagePermanently(target.uuid);
+
+    // A purge that timed out can still land, and an erased page must not keep
+    // resolving from the cache.
+    this.forgetCachedRefPages([target, ...nested].map((page) => page.uuid));
+    this.invalidatePropertyCache();
+
+    const operation = `Purge ${target.kind} "${target.title}" (uuid ${target.uuid})`;
+    if (!result.success) {
+      throw await this.toVerifiedError(result, operation, () => this.describePurge(target.uuid));
+    }
+
+    if (await this.entityExists(target.uuid)) {
+      throw new LogseqApiError(
+        result.data
+          ? `${operation} reported success, but it is still in the graph - Logseq did ` +
+              `not erase it.`
+          : `${operation} did nothing: Logseq did not find it in the recycle bin.`,
+        "logseq.Editor.deleteRecycledPagePermanently"
+      );
+    }
+
+    return {
+      name: target.title,
+      uuid: target.uuid,
+      kind: target.kind,
+      deletedAt: epochMsToIso(target.deletedAt),
+      nestedPages: nested.map(({ title, uuid, kind }): NestedPage => ({ name: title, uuid, kind })),
+    };
   }
 
   /**
@@ -1726,6 +2152,26 @@ export class LogseqOperations {
     }
 
     return rewritePageRefs(nodes, uuidsByTitle);
+  }
+
+  /**
+   * Drops every cached `[[Title]]` lookup that resolves to one of these
+   * pages.
+   *
+   * @remarks
+   * Entries are matched by uuid, not by title: the cache is keyed by the ref
+   * text the caller wrote, and that need not be the page's title. A namespace
+   * page is written `[[Projects/Alpha]]` but titled "Alpha", so dropping the
+   * "alpha" key would leave "projects/alpha" pointing at the erased uuid, and
+   * the next `[[Projects/Alpha]]` would become a dangling `[[uuid]]`.
+   *
+   * @internal
+   */
+  private forgetCachedRefPages(uuids: string[]): void {
+    const gone = new Set(uuids.map((uuid) => uuid.toLowerCase()));
+    for (const [key, uuid] of this.refPageCache) {
+      if (gone.has(uuid.toLowerCase())) this.refPageCache.delete(key);
+    }
   }
 
   /**
