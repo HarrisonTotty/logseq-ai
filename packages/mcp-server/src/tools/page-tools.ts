@@ -40,6 +40,18 @@ const propertiesSchema = {
   additionalProperties: { type: "string" as const },
 };
 
+/**
+ * How reads lay out a block's properties.
+ *
+ * @remarks
+ * Shared so every tool that returns an outline says the same thing. The
+ * marker matters: without it a block's properties read as its children.
+ */
+const BLOCK_PROPERTIES_NOTE =
+  "A block's own properties (e.g. a meeting's attendees, a task's status and deadline) " +
+  "appear on the lines right under it, indented and prefixed with '·' - they belong to that " +
+  "block and are not child blocks. Logseq's internal bookkeeping properties are left out.";
+
 export const pageTools: Tool[] = [
   {
     name: "search_logseq",
@@ -58,9 +70,14 @@ export const pageTools: Tool[] = [
   {
     name: "get_page",
     description:
-      "Get a Logseq page by name or uuid, including its content as plain text. " +
+      "Get a Logseq page by name or uuid as plain text. A page with tags or properties " +
+      "starts with a 'Properties:' section - one 'Title: value' line per property, links to " +
+      "pages and other nodes as [[Title]] - followed by 'Blocks:' and the block outline. " +
+      `${BLOCK_PROPERTIES_NOTE} ` +
       "Set includeUuids when you intend to edit: each block line then ends with its " +
-      "uuid, ready for update_block, delete_block, or create_blocks (parentBlockUuid).",
+      "uuid, ready for update_block, delete_block, or create_blocks (parentBlockUuid). " +
+      "Property lines carry no uuid: change properties with update_page_properties or " +
+      "update_block's 'properties', not by editing block text.",
     inputSchema: {
       type: "object",
       properties: {
@@ -82,8 +99,9 @@ export const pageTools: Tool[] = [
     name: "get_block",
     description:
       "Get a single block by uuid, rendered as an indented outline with its children. " +
-      "Each line ends with that block's uuid as ((uuid)), for follow-up update_block, " +
+      "Each block line ends with that block's uuid as ((uuid)), for follow-up update_block, " +
       "delete_block, or create_blocks (parentBlockUuid) calls. " +
+      `${BLOCK_PROPERTIES_NOTE} ` +
       "Cheaper than re-reading the whole page to inspect one subtree.",
     inputSchema: {
       type: "object",
@@ -136,7 +154,8 @@ export const pageTools: Tool[] = [
     name: "get_pages",
     description:
       "Get multiple pages in a single batch. More efficient than repeated get_page calls. " +
-      "Returns existence, content and properties for each. " +
+      "Returns existence, content (the block outline) and properties (tags and properties " +
+      "keyed by property title) for each. " +
       "Missing pages come back with exists=false rather than erroring.",
     inputSchema: {
       type: "object",
@@ -155,6 +174,8 @@ export const pageTools: Tool[] = [
     description:
       "Get a page along with its backlinks (pages linking TO it) and forward links " +
       "(pages it links TO), plus its content and properties, in a single call. " +
+      "Properties (tags included) are listed by title; the content is the block outline. " +
+      `${BLOCK_PROPERTIES_NOTE} ` +
       "Useful for understanding a page's role in the graph.",
     inputSchema: {
       type: "object",

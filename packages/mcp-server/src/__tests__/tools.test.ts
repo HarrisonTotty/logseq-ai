@@ -146,3 +146,24 @@ describe("Task vocabulary in schemas", () => {
     );
   });
 });
+
+describe("Read tool descriptions", () => {
+  it.each(["get_page", "get_block", "get_page_with_context"])(
+    "tells callers how %s lays out a block's properties",
+    (name) => {
+      // Property lines sit where child blocks would; without the marker and a
+      // word about it, a client reads a meeting's attendees as its children.
+      const description = tools.find((t) => t.name === name)?.description ?? "";
+      expect(description).toContain("'·'");
+      expect(description).toMatch(/not child blocks/);
+    }
+  );
+
+  it("tells get_page callers where page properties go and how to change them", () => {
+    const description = tools.find((t) => t.name === "get_page")?.description ?? "";
+    expect(description).toContain("'Properties:'");
+    expect(description).toContain("'Blocks:'");
+    expect(description).toContain("[[Title]]");
+    expect(description).toContain("update_page_properties");
+  });
+});

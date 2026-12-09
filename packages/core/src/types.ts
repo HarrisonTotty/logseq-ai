@@ -29,7 +29,12 @@ export interface Block {
   children?: Block[];
   /** Tags (classes) applied to this block. */
   tags?: Array<{ id: number; ident?: string; title?: string }>;
-  /** Property values keyed by `:db/ident`. */
+  /**
+   * Raw property values keyed by `:db/ident` (with the leading colon), as the
+   * API sent them; entity refs may be `{id}` maps, summaries, or bare ids. A
+   * block carrying `:logseq.property/created-from-property` is a property
+   * *value*, not content. Render with `LogseqOperations.renderBlocks`.
+   */
   properties?: Record<string, unknown>;
 }
 
@@ -54,6 +59,7 @@ export interface Page {
   createdAt?: number;
   updatedAt?: number;
   tags?: Array<{ id: number; ident?: string; title?: string }>;
+  /** Raw property values keyed by `:db/ident`; see {@link Block.properties}. */
   properties?: Record<string, unknown>;
 }
 
@@ -195,6 +201,36 @@ export type QueryResult = unknown[][];
 export interface PageData {
   page: Page;
   blocks: Block[];
+}
+
+/**
+ * A property rendered for display.
+ *
+ * @remarks
+ * Values are display strings: links to pages and other nodes as
+ * `[[Title]]`, text as written, dates as `YYYY-MM-DD`.
+ */
+export interface RenderedProperty {
+  /** Property title as Logseq shows it, e.g. `"Member of"` or `"Tags"` */
+  title: string;
+  /** The property's `:db/ident`, e.g. `":user.property/memberOf-Xk3ab9cd"` */
+  ident: string;
+  /** One entry per value */
+  values: string[];
+}
+
+/**
+ * A page rendered for display: its properties and its block outline.
+ */
+export interface RenderedPage {
+  /** The page's tags and properties, Logseq-internal bookkeeping left out */
+  properties: RenderedProperty[];
+  /**
+   * The blocks as an indented outline. Property values are not blocks and do
+   * not appear as such; a block's own properties follow its line, prefixed
+   * with `·`.
+   */
+  content: string;
 }
 
 // =============================================================================
@@ -651,7 +687,9 @@ export interface BacklinkReference {
 export interface PageWithContext {
   page: {
     name: string;
+    /** Block outline, rendered as in {@link RenderedPage.content} */
     content: string;
+    /** Tags and properties keyed by property title, values joined with `", "` */
     properties: Record<string, string>;
   };
   /** Pages that link TO this page */

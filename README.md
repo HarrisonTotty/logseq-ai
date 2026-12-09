@@ -292,11 +292,11 @@ the fix is to repair the page rather than write it again.
 | Tool | Description |
 |------|-------------|
 | `search_logseq` | Search for pages and blocks |
-| `get_page` | Get page content as plain text (`includeUuids` adds each block's uuid for editing) |
-| `get_block` | Get one block and its children by uuid, with uuids attached |
+| `get_page` | Get a page as plain text: its tags and properties in a `Properties:` section, then the block outline, with each block's properties on `·` lines under it (`includeUuids` adds each block's uuid for editing) |
+| `get_block` | Get one block and its children by uuid, with uuids attached and block properties on `·` lines |
 | `find_blocks` | Find blocks by text, page, and/or tag - structured, escaped, bin-filtered |
-| `get_pages` | Get multiple pages in a batch (more efficient) |
-| `get_page_with_context` | Get page with backlinks and forward links |
+| `get_pages` | Get multiple pages in a batch (more efficient); properties keyed by title |
+| `get_page_with_context` | Get page with its properties, backlinks and forward links |
 | `list_pages` | List all pages in the graph |
 | `create_page` | Create a new page (optionally with blocks) |
 | `delete_page` | Delete a page (moves it to the recycle bin) |
@@ -428,6 +428,43 @@ at the cost of atomicity.
 Reads go the other way: `get_page` and friends render `[[uuid]]` back as
 `[[Page Title]]`, resolving every reference on the page in one query. A uuid
 whose page cannot be named is left as-is rather than dropped.
+
+#### Properties in Reads
+
+In a DB graph, tags and properties are data rather than text, and text, URL and
+number values are stored as hidden *value blocks* on the page. Logseq's block
+tree hands those back among the content, so a page's `codeRepository` URL used
+to read like its last block. Reads now take them out of the outline and show
+them as properties:
+
+```text
+Properties:
+  Tags: [[Project]]
+  Code repository: https://github.com/acme/app
+  Owner: [[Alice]]
+
+Blocks:
+- Weekly sync
+  · Attendee: [[Alice]], [[Bob]]
+  - Discussed the roadmap
+- Email Carol
+  · Tags: [[Task]]
+  · Status: Todo
+  · Deadline: 2026-07-01
+```
+
+Page properties come first under `Properties:` (a page with none renders as
+the outline alone, as before). A block's own properties follow its line,
+prefixed with `·` and never bulleted, so they cannot be mistaken for child
+blocks. Links to pages and other nodes render as `[[Title]]`, dates as
+`YYYY-MM-DD`. User and plugin properties are always shown, along with the
+built-ins people edit (tags, alias, status, priority, deadline, scheduled,
+assignee, description, a query block's query, and a tag's parents and
+properties); Logseq's bookkeeping - who created a node and when, ordering,
+embeddings, view settings - is left out. `get_page`, `get_block`, `get_pages`,
+`get_page_with_context` and the journal reads all render this way. Change
+properties with `update_page_properties` or `update_block`'s `properties`, not
+by editing text.
 
 #### Editing What You Read
 

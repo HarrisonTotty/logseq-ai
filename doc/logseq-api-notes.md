@@ -441,6 +441,68 @@ journals.
 alias page is meant to stay empty. Everything in this section comes from the
 2.0.4 bundle source; the queries have not yet been run against a live graph.
 
+## Text, URL and number values are blocks in the page tree
+
+`default` (text), `url` and `number` property values are not stored on the
+node that has the property. Each value is an entity of its own, built by
+`build-property-value-block` (2.0.4 bundle):
+
+| Attribute                                | Value                                         |
+| ---------------------------------------- | --------------------------------------------- |
+| `:block/parent`                          | the node holding the property                 |
+| `:block/page`                            | that node's page (the page itself for a page-level property) |
+| `:logseq.property/created-from-property` | the property                                  |
+| `:block/title`                           | the text, for `default` and `url`             |
+| `:logseq.property/value`                 | the number, for `number`                      |
+
+A property's closed-value choices (Status's Todo/Doing/..., or a user
+property's choices) are built the same way, with `:block/closed-value-property`
+as well, on the property's own page.
+
+Different read paths treat these differently:
+
+- **`getPageBlocksTree` returns them as blocks.** It pulls `[*]` for every
+  entity whose `:block/page` is the page and builds the tree by
+  `:block/parent`, so a page-level value comes back as a top-level block and a
+  block-level value as a child of its block - an unlabeled bullet among the
+  content. Logseq's own child lookup (`:block/_parent` in `entity-plus`) drops
+  anything with `created-from-property`; this endpoint does not.
+- **`getBlock` with `includeChildren` leaves them out** (`direct-child-blocks`
+  removes them), but the block's own values are still on the block.
+
+The holder carries each value as an attribute keyed by the property's ident.
+How a ref value is serialized depends on the endpoint:
+
+| Endpoint                          | Ref value                                       |
+| --------------------------------- | ----------------------------------------------- |
+| `getPageBlocksTree`               | `{"id": 123}` (a pull)                          |
+| `getPage`                         | `123` (`result->js` flattens refs to ids)       |
+| `getBlock`                        | `{"id", "uuid", "title", "ident", ...}` summary |
+| `datascriptQuery` with `pull`     | `{"id": 123}`                                   |
+
+Keys follow the usual rule: `:block/*`, `:db/*` and `:file/*` attributes lose
+their namespace (`:block/alias` arrives as `alias`), every other ident keeps it
+and its leading colon (`":user.property/team-x"`). Scalar values (`checkbox`,
+`datetime` epoch ms) are stored on the holder directly, which is why a bare
+number from `getPage` is only an id when the property is ref-typed. A `node`
+value can also be a hidden value block whose title is the target's uuid
+(`node-property-target-id` in the worker).
+
+`renderPage` / `renderBlocks` in `@logseq-ai/core` (used by `get_page`,
+`get_block`, `get_pages`, `get_page_with_context` and the journal reads) take
+value blocks out of the outline and print properties instead: page properties
+in a `Properties:` section, a block's under its line as `· Title: value`. User
+and plugin properties are shown, plus the built-ins people edit - tags (minus
+kind tags such as `Page`/`Journal` and tags with
+`:logseq.property.class/hide-from-node`), alias, status, priority, deadline,
+scheduled, assignee, description, a query block's query, page tags, a tag's
+`extends` and `properties`; the rest of `logseq.*` is bookkeeping and hidden.
+Naming the values costs up to two queries per read: titles and types of the
+user properties involved (`[?p :db/ident ?i] [(contains? #{...} ?i)]`), and
+the entities the values point at, bound by id with
+`[(ground [123 456]) [?e ...]]` and pulled. Everything in this section comes
+from the 2.0.4 bundle source; it has not yet been checked against a live graph.
+
 ## Batch writes: `upsertNodes`
 
 `logseq.Editor.upsertNodes(operations, opts)` creates pages, blocks, tags and

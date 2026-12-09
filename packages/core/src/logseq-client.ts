@@ -169,6 +169,9 @@ export function normalizeBlock(raw: RawBlock): Block {
     block.tags = raw.tags.map((t) => (typeof t === "number" ? { id: t } : t));
   }
 
+  const properties = extractProperties(raw);
+  if (properties) block.properties = properties;
+
   return block;
 }
 
@@ -201,7 +204,40 @@ export function normalizePage(raw: Record<string, unknown>): Page {
     page.tags = tags.map((t) => (typeof t === "number" ? { id: t } : t));
   }
 
+  const properties = extractProperties(raw);
+  if (properties) page.properties = properties;
+
   return page;
+}
+
+/**
+ * Collects a raw entity's property values, keyed by `:db/ident`.
+ *
+ * @remarks
+ * The API serializes `:block/*`, `:db/*` and `:file/*` attributes without
+ * their namespace (`title`, `uuid`, `tags`) and every other attribute under its
+ * full ident, leading colon included (`":user.property/team-x"`,
+ * `":logseq.property/status"`), so the colon is what marks a property.
+ * `:block/alias` is the one block-namespaced attribute users treat as a
+ * property; it arrives as `alias` and is filed under its ident.
+ *
+ * Values are kept as sent. Their shape depends on the endpoint: entity refs
+ * come back as `{id}` maps from `getPageBlocksTree`, as bare ids from
+ * `getPage`, and as `{id, uuid, title, ...}` summaries from `getBlock`.
+ *
+ * @internal
+ */
+function extractProperties(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+  const properties: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key.startsWith(":") && value !== undefined && value !== null) {
+      properties[key] = value;
+    }
+  }
+  if (raw["alias"] !== undefined && raw["alias"] !== null) {
+    properties[":block/alias"] = raw["alias"];
+  }
+  return Object.keys(properties).length > 0 ? properties : undefined;
 }
 
 /**

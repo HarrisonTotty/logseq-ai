@@ -1,0 +1,626 @@
+/**
+ * Rendering of tags and property values for page and block reads.
+ *
+ * @remarks
+ * In a DB graph a property value is data, and for `default` (text), `url` and
+ * `number` properties that data is an entity of its own: a *value block*
+ * carrying `:logseq.property/created-from-property`, parented to the node that
+ * holds the property and placed on that node's page. A property's closed-value
+ * choices are built the same way on the property's own page.
+ * `getPageBlocksTree` returns every entity whose `:block/page` is the page,
+ * value blocks included, so rendering the tree as-is printed a page's
+ * `codeRepository` URL as if it were the page's last block, and a block's text
+ * properties as if they were its children.
+ *
+ * This module splits value blocks out of a block tree and renders the tags and
+ * properties of pages and blocks as labeled `Title: value` lines instead.
+ * Logseq's own bookkeeping (creator, timestamps, order, embeddings, view
+ * settings) is left out; user and plugin properties, and the built-ins a user
+ * edits (tags, alias, task status and dates, description, ...), are kept.
+ *
+ * Naming the values costs at most two queries per render, each skipped when
+ * there is nothing to look up: one for the titles and types of the
+ * user-defined properties involved, one for the entities the values point at.
+ *
+ * @module
+ */
+
+import type { Block, QueryResult, RenderedPage, RenderedProperty } from "../types.js";
+import { identSet } from "./helpers.js";
+import { isInlinableIdent } from "./property-refs.js";
+
+/** Attribute that marks an entity as a property value rather than content. */
+export const CREATED_FROM_PROPERTY = ":logseq.property/created-from-property";
+
+/** Where a `number` value block keeps its number. */
+const PROPERTY_VALUE = ":logseq.property/value";
+
+/** Ident under which a node's tags are listed. */
+const TAGS_IDENT = ":block/tags";
+
+/**
+ * Leads each of a block's property lines in a rendered outline.
+ *
+ * @remarks
+ * Block lines start with `- `; a property line must not, or a reader cannot
+ * tell a block's properties from its children.
+ */
+export const BLOCK_PROPERTY_MARKER = "·";
+
+/** What display needs to know about a property. */
+interface PropertySchema {
+  title: string;
+  /** Logseq property type without the colon, e.g. `"node"`, `"datetime"` */
+  type: string;
+}
+
+/**
+ * The built-in properties shown to readers, in display order.
+ *
+ * @remarks
+ * Every other property in a `logseq.*` namespace is Logseq's bookkeeping -
+ * who created a node and when, its order, embeddings, view and query settings,
+ * recycle-bin origin - and is left out. Titles and types are Logseq's own
+ * (2.0.4 `logseq.db.frontend.property/built-in-properties`), so these need no
+ * lookup. Status and priority are `default`-typed closed values, which is why
+ * they render as plain text rather than links. A query block's query text is
+ * kept too: Logseq hides it behind the results it draws, but without it a
+ * reader sees an empty block.
+ */
+export const DISPLAYED_BUILT_IN_PROPERTIES: ReadonlyMap<string, PropertySchema> = new Map([
+  [TAGS_IDENT, { title: "Tags", type: "class" }],
+  [":block/alias", { title: "Alias", type: "page" }],
+  [":logseq.property/status", { title: "Status", type: "default" }],
+  [":logseq.property/priority", { title: "Priority", type: "default" }],
+  [":logseq.property/deadline", { title: "Deadline", type: "datetime" }],
+  [":logseq.property/scheduled", { title: "Scheduled", type: "datetime" }],
+  [":logseq.property/assignee", { title: "Assignee", type: "node" }],
+  [":logseq.property/description", { title: "Description", type: "default" }],
+  [":logseq.property/query", { title: "Query", type: "default" }],
+  [":logseq.property/page-tags", { title: "Page Tags", type: "page" }],
+  [":logseq.property.class/extends", { title: "Extends", type: "class" }],
+  [":logseq.property.class/properties", { title: "Tag Properties", type: "property" }],
+]);
+
+/** Display position of each built-in; user properties sort after all of them. */
+const BUILT_IN_ORDER = new Map([...DISPLAYED_BUILT_IN_PROPERTIES.keys()].map((k, i) => [k, i]));
+
+/**
+ * Property types whose values are nodes - pages, journals, tags, properties or
+ * tagged blocks - and so render as `[[Title]]`.
+ */
+const NODE_TYPES = new Set(["node", "date", "page", "class", "property", "entity", "asset"]);
+
+/**
+ * Property types whose values are entity refs (Logseq's
+ * `all-ref-property-types`). `default`, `url` and `number` values are value
+ * blocks; the rest are nodes.
+ */
+const REF_TYPES = new Set([...NODE_TYPES, "default", "url", "number"]);
+
+/**
+ * Tags Logseq applies to say what kind of entity something is.
+ *
+ * @remarks
+ * Every content page carries `Page`, every journal `Journal`, and so on, so
+ * listing them would repeat on every read without saying anything. Tags Logseq
+ * itself hides from nodes (`:logseq.property.class/hide-from-node`, set on
+ * Code, Quote, Math, Asset and a few others) are left out as well.
+ */
+const KIND_TAGS = new Set([
+  ":logseq.class/Page",
+  ":logseq.class/Journal",
+  ":logseq.class/Tag",
+  ":logseq.class/Property",
+  ":logseq.class/Whiteboard",
+]);
+
+/** A page or block whose tags and properties get rendered. */
+export interface PropertyHolder {
+  /** Raw title; a block's tags already written into it are not repeated */
+  title?: string;
+  tags?: Array<{ id: number }>;
+  /** Raw property values keyed by `:db/ident`, see `Block.properties` */
+  properties?: Record<string, unknown>;
+}
+
+/** Runs a Datalog query. */
+export type QueryRunner = (query: string) => Promise<QueryResult>;
+
+/**
+ * One raw value: an entity ref, a scalar stored on the holder itself, or - for
+ * a property whose type is unknown - a number that may be either.
+ */
+type ValueItem = { ref: number } | { maybeRef: number } | { scalar: unknown };
+
+/**
+ * Largest entity id Datascript hands out (`emax`).
+ *
+ * @remarks
+ * Epoch-millisecond datetimes are far above it, which is what lets a number of
+ * unknown meaning be tried as an id without mistaking a date for one.
+ */
+const MAX_ENTITY_ID = 0x7fffffff;
+
+/** An entity a value points at, as far as display needs it. */
+interface ValueEntity {
+  uuid?: string | undefined;
+  title?: string | undefined;
+  ident?: string | undefined;
+  /** `:block/name`; pages, tags and properties have one, blocks do not */
+  name?: string | undefined;
+  /** A `number` value block's number */
+  value?: unknown;
+  recycled?: boolean;
+  /** A tag Logseq hides from the nodes it is on */
+  hiddenTag?: boolean;
+}
+
+/**
+ * Reports whether a block is a property value or closed-value choice rather
+ * than content.
+ */
+export function isPropertyValueBlock(block: Block): boolean {
+  return block.properties?.[CREATED_FROM_PROPERTY] !== undefined;
+}
+
+/**
+ * Separates property value blocks from a block tree.
+ *
+ * @param blocks - Tree as returned by `getPageBlocksTree` or `getBlock`
+ * @returns The content tree without value blocks (the input is not
+ *   modified), and the value blocks keyed by entity id so values can be
+ *   rendered without another lookup
+ */
+export function splitPropertyValueBlocks(blocks: readonly Block[]): {
+  content: Block[];
+  values: Map<number, Block>;
+} {
+  const values = new Map<number, Block>();
+
+  const collectValues = (list: readonly Block[]): void => {
+    for (const block of list) {
+      if (isPropertyValueBlock(block)) values.set(block.id, block);
+      collectValues(block.children ?? []);
+    }
+  };
+
+  const keepContent = (list: readonly Block[]): Block[] => {
+    const kept: Block[] = [];
+    for (const block of list) {
+      if (isPropertyValueBlock(block)) {
+        // A value block's own properties hang off it in turn; register those
+        // values too, but nothing under a value block is content.
+        values.set(block.id, block);
+        collectValues(block.children ?? []);
+        continue;
+      }
+      kept.push(block.children ? { ...block, children: keepContent(block.children) } : block);
+    }
+    return kept;
+  };
+
+  return { content: keepContent(blocks), values };
+}
+
+/** Every block in a tree, parents before their children. */
+export function flattenBlocks(blocks: readonly Block[]): Block[] {
+  return blocks.flatMap((block) => [block, ...flattenBlocks(block.children ?? [])]);
+}
+
+/**
+ * Reports whether a property is shown to readers.
+ *
+ * @param ident - `:db/ident` with its leading colon
+ *
+ * @remarks
+ * User (`user.*`) and plugin (`plugin.*`) properties are always shown, as is
+ * anything in a namespace this code does not know - it is somebody's data.
+ */
+export function isDisplayedProperty(ident: string): boolean {
+  if (DISPLAYED_BUILT_IN_PROPERTIES.has(ident)) return true;
+  const slash = ident.indexOf("/");
+  if (!ident.startsWith(":") || slash < 0) return false;
+  const namespace = ident.slice(1, slash);
+  return !(
+    namespace === "logseq" ||
+    namespace.startsWith("logseq.") ||
+    namespace === "block" ||
+    namespace === "db" ||
+    namespace === "file"
+  );
+}
+
+/**
+ * Renders the tags and properties of several pages and blocks at once.
+ *
+ * @param runQuery - Runs the (at most two) lookups
+ * @param holders - Pages and blocks to describe
+ * @param valueBlocks - Value blocks already at hand, from
+ *   {@link splitPropertyValueBlocks}; values found here need no lookup
+ * @returns Rendered properties per holder, in display order; holders with
+ *   nothing to show are absent
+ *
+ * @remarks
+ * Lookups that fail degrade the output rather than the read: a property whose
+ * values cannot be named is left out, as it was before properties were
+ * rendered at all.
+ */
+export async function describeProperties(
+  runQuery: QueryRunner,
+  holders: readonly PropertyHolder[],
+  valueBlocks: ReadonlyMap<number, Block> = new Map()
+): Promise<Map<PropertyHolder, RenderedProperty[]>> {
+  const entries = new Map<PropertyHolder, Array<[string, unknown]>>();
+  const unknownIdents = new Set<string>();
+
+  for (const holder of holders) {
+    const list = displayedEntries(holder);
+    if (list.length === 0) continue;
+    entries.set(holder, list);
+    for (const [ident] of list) {
+      if (!DISPLAYED_BUILT_IN_PROPERTIES.has(ident)) unknownIdents.add(ident);
+    }
+  }
+  if (entries.size === 0) return new Map();
+
+  const schemas = await loadPropertySchemas(runQuery, [...unknownIdents]);
+  const schemaOf = (ident: string): PropertySchema =>
+    DISPLAYED_BUILT_IN_PROPERTIES.get(ident) ?? schemas.get(ident) ?? fallbackSchema(ident);
+
+  // Parse every value first so all the entities they point at can be named in
+  // one lookup.
+  const parsed = new Map<PropertyHolder, Array<{ ident: string; items: ValueItem[] }>>();
+  const wanted = new Set<number>();
+  for (const [holder, list] of entries) {
+    const holderItems = list.map(([ident, raw]) => {
+      const items = parseValues(raw, valueKind(schemaOf(ident)));
+      for (const item of items) {
+        const id = "ref" in item ? item.ref : "maybeRef" in item ? item.maybeRef : undefined;
+        if (id !== undefined && !valueBlocks.has(id)) wanted.add(id);
+      }
+      return { ident, items };
+    });
+    parsed.set(holder, holderItems);
+  }
+
+  const entities = await loadValueEntities(runQuery, [...wanted]);
+  const lookup: EntityLookup = {
+    get: (id) => {
+      const local = valueBlocks.get(id);
+      return local ? valueBlockEntity(local) : entities?.get(id);
+    },
+    complete: entities !== null,
+  };
+
+  const result = new Map<PropertyHolder, RenderedProperty[]>();
+  for (const [holder, list] of parsed) {
+    const rendered: RenderedProperty[] = [];
+    for (const { ident, items } of list) {
+      const schema = schemaOf(ident);
+      const values = renderValues(items, schema, lookup, ident === TAGS_IDENT ? holder : undefined);
+      if (values.length > 0) rendered.push({ title: schema.title, ident, values });
+    }
+    if (rendered.length > 0) result.set(holder, sortProperties(rendered));
+  }
+  return result;
+}
+
+/**
+ * Formats a property as `Title: value, value`.
+ *
+ * @param continuation - Indent for the continuation lines of a multi-line value
+ */
+export function formatProperty(property: RenderedProperty, continuation = ""): string {
+  const text = `${property.title}: ${property.values.join(", ")}`;
+  return continuation ? text.replace(/\n/g, `\n${continuation}`) : text;
+}
+
+/**
+ * Lays a rendered page out as text.
+ *
+ * @returns A `Properties:` section, then the outline under `Blocks:`; a page
+ *   with no tags or properties renders as its outline alone
+ */
+export function formatRenderedPage(page: RenderedPage): string {
+  if (page.properties.length === 0) return page.content;
+  return [
+    "Properties:",
+    ...page.properties.map((property) => `  ${formatProperty(property, "    ")}`),
+    "",
+    "Blocks:",
+    page.content || "(none)",
+  ].join("\n");
+}
+
+/**
+ * Keys rendered properties by title, values joined with `", "`.
+ *
+ * @remarks
+ * Titles are not unique - a user property may share a built-in's title - so a
+ * repeated title is qualified with its ident rather than overwriting the first.
+ */
+export function propertiesByTitle(properties: readonly RenderedProperty[]): Record<string, string> {
+  const byTitle: Record<string, string> = {};
+  for (const property of properties) {
+    const key =
+      property.title in byTitle ? `${property.title} (${property.ident})` : property.title;
+    byTitle[key] = property.values.join(", ");
+  }
+  return byTitle;
+}
+
+// =============================================================================
+// Internals
+// =============================================================================
+
+/** A holder's shown properties as `[ident, raw value]`, tags first. */
+function displayedEntries(holder: PropertyHolder): Array<[string, unknown]> {
+  const list: Array<[string, unknown]> = [];
+  if (holder.tags && holder.tags.length > 0) list.push([TAGS_IDENT, holder.tags]);
+  for (const [ident, raw] of Object.entries(holder.properties ?? {})) {
+    if (ident === TAGS_IDENT) continue;
+    if (isDisplayedProperty(ident)) list.push([ident, raw]);
+  }
+  return list;
+}
+
+/** Whether a property's values are entity refs, scalars, or unknown. */
+type ValueKind = "ref" | "scalar" | "unknown";
+
+/** Classifies a property's values by its type. */
+function valueKind(schema: PropertySchema): ValueKind {
+  if (!schema.type) return "unknown";
+  return REF_TYPES.has(schema.type) ? "ref" : "scalar";
+}
+
+/** Whether a number can be a Datascript entity id. */
+function isEntityId(value: number): boolean {
+  return Number.isInteger(value) && value > 0 && value <= MAX_ENTITY_ID;
+}
+
+/**
+ * Splits a raw property value into items.
+ *
+ * @param kind - What the property's values are; decides what a bare number
+ *   means
+ *
+ * @remarks
+ * Refs arrive as `{id}` maps (`getPageBlocksTree`), `{id, title, ...}`
+ * summaries (`getBlock`) or bare ids (`getPage`, which flattens refs to ids),
+ * and many-valued properties as arrays. A bare number is only a ref when the
+ * property is ref-typed: `datetime` values are numbers too. When the type is
+ * unknown, a number in the entity-id range is tried as a ref first.
+ */
+function parseValues(raw: unknown, kind: ValueKind): ValueItem[] {
+  if (raw === null || raw === undefined) return [];
+  if (Array.isArray(raw)) return raw.flatMap((value) => parseValues(value, kind));
+  if (typeof raw === "object") {
+    const id = (raw as Record<string, unknown>)["id"];
+    return typeof id === "number" ? [{ ref: id }] : [{ scalar: raw }];
+  }
+  if (typeof raw === "number" && kind === "ref") return [{ ref: raw }];
+  if (typeof raw === "number" && kind === "unknown" && isEntityId(raw)) {
+    return [{ maybeRef: raw }];
+  }
+  return [{ scalar: raw }];
+}
+
+/** Resolves value entities by id. */
+interface EntityLookup {
+  get(id: number): ValueEntity | undefined;
+  /** False when the entity lookup failed, so a miss proves nothing */
+  complete: boolean;
+}
+
+/** Renders a property's items, dropping values that cannot be named. */
+function renderValues(
+  items: readonly ValueItem[],
+  schema: PropertySchema,
+  lookup: EntityLookup,
+  tagHolder: PropertyHolder | undefined
+): string[] {
+  const values = new Set<string>();
+  for (const item of items) {
+    let text: string | undefined;
+    if ("scalar" in item) {
+      text = formatScalar(item.scalar, schema.type);
+    } else {
+      const id = "ref" in item ? item.ref : item.maybeRef;
+      const entity = lookup.get(id);
+      if (entity) {
+        if (entity.recycled) continue;
+        if (tagHolder && !showTag(entity, tagHolder)) continue;
+        text = formatEntity(entity, schema.type);
+      } else if ("maybeRef" in item && lookup.complete) {
+        // Nothing has that id, so it was a number after all. Had the lookup
+        // failed there would be no telling, and an id shown as a value is
+        // worse than no value.
+        text = formatScalar(id, schema.type);
+      }
+    }
+    if (text !== undefined && text !== "") values.add(text);
+  }
+  return [...values].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+}
+
+/**
+ * Whether a tag belongs in the holder's `Tags` line.
+ *
+ * @remarks
+ * A tag already written into the text (`#[[uuid]]`) shows there; listing it
+ * again would only add noise.
+ */
+function showTag(tag: ValueEntity, holder: PropertyHolder): boolean {
+  if (tag.hiddenTag) return false;
+  if (tag.ident && KIND_TAGS.has(tag.ident)) return false;
+  if (tag.uuid && holder.title?.includes(tag.uuid)) return false;
+  return true;
+}
+
+/** Renders a ref value by what its property says it is. */
+function formatEntity(entity: ValueEntity, type: string): string | undefined {
+  const title = entity.title?.trim() ? entity.title : undefined;
+
+  const asNode = NODE_TYPES.has(type) || (!REF_TYPES.has(type) && entity.name !== undefined);
+  if (asNode) {
+    // A node value stored as a hidden value block holds the target's uuid as
+    // its title; `[[uuid]]` is resolved to the target's title with the rest of
+    // the text's references.
+    const label = title ?? entity.uuid;
+    if (!label) return undefined;
+    return /^\[\[.*\]\]$/s.test(label) ? label : `[[${label}]]`;
+  }
+
+  if (entity.value !== undefined && entity.value !== null) {
+    return formatScalar(entity.value, type);
+  }
+  return title;
+}
+
+/** Renders a value stored on the holder itself. */
+function formatScalar(value: unknown, type: string): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === "number" && type === "datetime") return formatDateTime(value);
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return JSON.stringify(value);
+}
+
+/**
+ * Renders epoch milliseconds as a date, with the time when there is one.
+ *
+ * @remarks
+ * Deadlines and scheduled dates set without a time are stored at UTC
+ * midnight (Logseq's `journal-day->utc-ms`), so those print as `YYYY-MM-DD`;
+ * anything else prints as UTC `YYYY-MM-DDTHH:MMZ`.
+ */
+function formatDateTime(epochMs: number): string {
+  const date = new Date(epochMs);
+  if (!Number.isFinite(date.getTime())) return String(epochMs);
+  const iso = date.toISOString();
+  return epochMs % 86_400_000 === 0 ? iso.slice(0, 10) : `${iso.slice(0, 16)}Z`;
+}
+
+/** Built-ins in their fixed order, then user properties by title. */
+function sortProperties(properties: RenderedProperty[]): RenderedProperty[] {
+  const rank = (p: RenderedProperty): number => BUILT_IN_ORDER.get(p.ident) ?? BUILT_IN_ORDER.size;
+  return properties.sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      a.title.localeCompare(b.title, undefined, { sensitivity: "base" }) ||
+      a.ident.localeCompare(b.ident)
+  );
+}
+
+/**
+ * Title and type for a property the lookup did not return.
+ *
+ * @remarks
+ * The name part of the ident is the best title left. The type stays unknown,
+ * which {@link parseValues} treats with care.
+ */
+function fallbackSchema(ident: string): PropertySchema {
+  return { title: ident.slice(ident.indexOf("/") + 1), type: "" };
+}
+
+/** Reads what display needs off a value block in the tree. */
+function valueBlockEntity(block: Block): ValueEntity {
+  return {
+    uuid: block.uuid,
+    title: block.title,
+    value: block.properties?.[PROPERTY_VALUE],
+  };
+}
+
+/**
+ * Looks up the titles and types of user-defined properties.
+ *
+ * @param idents - Property idents with their leading colon
+ * @returns Schemas keyed by ident; idents that cannot be inlined into a query
+ *   safely, or that the graph does not know, are absent
+ */
+async function loadPropertySchemas(
+  runQuery: QueryRunner,
+  idents: readonly string[]
+): Promise<Map<string, PropertySchema>> {
+  const schemas = new Map<string, PropertySchema>();
+  const inlinable = idents.filter(isInlinableIdent);
+  if (inlinable.length === 0) return schemas;
+
+  let rows: QueryResult;
+  try {
+    rows = await runQuery(`
+      [:find ?ident ?title ?type
+       :where
+       [?p :db/ident ?ident]
+       [(contains? ${identSet(inlinable)} ?ident)]
+       [?p :block/title ?title]
+       [(get-else $ ?p :logseq.property/type :default) ?type]]
+    `);
+  } catch {
+    return schemas;
+  }
+
+  for (const [rawIdent, title, type] of rows) {
+    if (typeof rawIdent !== "string" || typeof title !== "string") continue;
+    const ident = rawIdent.startsWith(":") ? rawIdent : `:${rawIdent}`;
+    schemas.set(ident, { title, type: String(type ?? "default").replace(/^:/, "") });
+  }
+  return schemas;
+}
+
+/**
+ * Looks up the entities property values point at, by entity id.
+ *
+ * @returns Entities keyed by id, or null if the lookup failed
+ *
+ * @remarks
+ * `ground` binds the ids directly, so the lookup costs one pull per id rather
+ * than a scan of every entity in the graph.
+ */
+async function loadValueEntities(
+  runQuery: QueryRunner,
+  ids: readonly number[]
+): Promise<Map<number, ValueEntity> | null> {
+  const entities = new Map<number, ValueEntity>();
+  const safe = [...new Set(ids)].filter(isEntityId);
+  if (safe.length === 0) return entities;
+
+  let rows: QueryResult;
+  try {
+    rows = await runQuery(`
+      [:find (pull ?e [:db/id :db/ident :block/uuid :block/title :block/name
+                       :logseq.property/value :logseq.property/deleted-at
+                       :logseq.property.class/hide-from-node])
+       :where
+       [(ground [${safe.join(" ")}]) [?e ...]]]
+    `);
+  } catch {
+    return null;
+  }
+
+  for (const row of rows) {
+    const raw = row[0];
+    if (!raw || typeof raw !== "object") continue;
+    const record = raw as Record<string, unknown>;
+    const id = record["id"];
+    if (typeof id !== "number") continue;
+    const deletedAt = record[":logseq.property/deleted-at"];
+    entities.set(id, {
+      uuid: optionalString(record["uuid"]),
+      title: optionalString(record["title"]),
+      ident: optionalString(record["ident"]),
+      name: optionalString(record["name"]),
+      value: record[PROPERTY_VALUE],
+      recycled: deletedAt !== undefined && deletedAt !== null,
+      hiddenTag: record[":logseq.property.class/hide-from-node"] === true,
+    });
+  }
+  return entities;
+}
+
+/** A string field, or undefined when absent. */
+function optionalString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}

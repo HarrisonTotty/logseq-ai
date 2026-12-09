@@ -1,0 +1,382 @@
+import { describe, it, expect } from "vitest";
+import type { Block, QueryResult } from "../types.js";
+import {
+  BLOCK_PROPERTY_MARKER,
+  describeProperties,
+  flattenBlocks,
+  formatRenderedPage,
+  isDisplayedProperty,
+  isPropertyValueBlock,
+  propertiesByTitle,
+  splitPropertyValueBlocks,
+  type PropertyHolder,
+} from "../operations/render.js";
+
+const FROM = ":logseq.property/created-from-property";
+
+/**
+ * A query runner answering the two lookups `describeProperties` makes: the
+ * property schema query (it reads `:logseq.property/type`) and the entity pull
+ * (it binds ids with `ground`). Every query is recorded.
+ */
+function fakeQueries(schemaRows: QueryResult, entityRows: QueryResult) {
+  const queries: string[] = [];
+  const run = async (query: string): Promise<QueryResult> => {
+    queries.push(query);
+    if (query.includes(":logseq.property/type")) return schemaRows;
+    if (query.includes("ground")) return entityRows;
+    return [];
+  };
+  return { run, queries };
+}
+
+describe("isDisplayedProperty", () => {
+  it("shows user and plugin properties", () => {
+    expect(isDisplayedProperty(":user.property/team-x1")).toBe(true);
+    expect(isDisplayedProperty(":plugin.property._test_plugin/Nickname")).toBe(true);
+  });
+
+  it("shows the built-ins a user edits", () => {
+    for (const ident of [
+      ":block/tags",
+      ":block/alias",
+      ":logseq.property/status",
+      ":logseq.property/priority",
+      ":logseq.property/deadline",
+      ":logseq.property/scheduled",
+      ":logseq.property/description",
+      ":logseq.property/query",
+    ]) {
+      expect(isDisplayedProperty(ident), ident).toBe(true);
+    }
+  });
+
+  it("hides Logseq's bookkeeping", () => {
+    for (const ident of [
+      ":logseq.property/created-by-ref",
+      ":logseq.property/created-from-property",
+      ":logseq.property/heading",
+      ":logseq.property/order-list-type",
+      ":logseq.property.embedding/hnsw-label-updated-at",
+      ":logseq.property.view/type",
+      ":block/order",
+      ":db/ident",
+      "title",
+    ]) {
+      expect(isDisplayedProperty(ident), ident).toBe(false);
+    }
+  });
+});
+
+describe("splitPropertyValueBlocks", () => {
+  it("takes value blocks out of the tree at every depth, without touching the input", () => {
+    const valueOnPage: Block = {
+      id: 9,
+      uuid: "v1",
+      title: "https://x",
+      properties: { [FROM]: { id: 1 } },
+    };
+    const valueOnBlock: Block = {
+      id: 8,
+      uuid: "v2",
+      title: "Room 4",
+      properties: { [FROM]: { id: 2 } },
+    };
+    const child: Block = { id: 3, uuid: "c", title: "Child" };
+    const parent: Block = { id: 2, uuid: "p", title: "Parent", children: [valueOnBlock, child] };
+    const blocks = [parent, valueOnPage];
+
+    const { content, values } = splitPropertyValueBlocks(blocks);
+
+    expect(content.map((b) => b.title)).toEqual(["Parent"]);
+    expect(content[0]?.children?.map((b) => b.title)).toEqual(["Child"]);
+    expect([...values.keys()].sort()).toEqual([8, 9]);
+    // The caller's tree is left alone.
+    expect(parent.children).toHaveLength(2);
+    expect(isPropertyValueBlock(valueOnPage)).toBe(true);
+    expect(isPropertyValueBlock(child)).toBe(false);
+  });
+
+  it("flattens a tree parents-first", () => {
+    const tree: Block[] = [
+      { id: 1, uuid: "a", title: "A", children: [{ id: 2, uuid: "b", title: "B" }] },
+      { id: 3, uuid: "c", title: "C" },
+    ];
+    expect(flattenBlocks(tree).map((b) => b.title)).toEqual(["A", "B", "C"]);
+  });
+});
+
+describe("describeProperties", () => {
+  it("names values by property type, in one schema lookup and one entity lookup", async () => {
+    const page: PropertyHolder = {
+      title: "Acme App",
+      tags: [{ id: 10 }, { id: 11 }],
+      properties: {
+        ":user.property/repo-r1": 501,
+        ":user.property/owner-o1": 600,
+        ":user.property/score-s1": 502,
+        ":user.property/done-d1": false,
+        ":user.property/due-t1": Date.UTC(2026, 11, 9, 14, 30),
+        ":logseq.property/created-by-ref": 700,
+      },
+    };
+    const values = new Map<number, Block>([
+      [
+        501,
+        {
+          id: 501,
+          uuid: "v1",
+          title: "https://github.com/acme/app",
+          properties: { [FROM]: { id: 1 } },
+        },
+      ],
+      [
+        502,
+        {
+          id: 502,
+          uuid: "v2",
+          title: "",
+          properties: { [FROM]: { id: 2 }, ":logseq.property/value": 42 },
+        },
+      ],
+    ]);
+    const { run, queries } = fakeQueries(
+      [
+        [":user.property/repo-r1", "Repository", "url"],
+        [":user.property/owner-o1", "Owner", "node"],
+        [":user.property/score-s1", "Score", "number"],
+        [":user.property/done-d1", "Done", "checkbox"],
+        [":user.property/due-t1", "Due", "datetime"],
+      ],
+      [
+        [{ id: 10, ident: ":logseq.class/Page", title: "Page", name: "page" }],
+        [{ id: 11, ident: ":user.class/Project-p1", title: "Project", name: "project" }],
+        [{ id: 600, uuid: "u600", title: "Alice", name: "alice" }],
+      ]
+    );
+
+    const described = await describeProperties(run, [page], values);
+
+    expect(described.get(page)).toEqual([
+      // Built-ins first; the Page kind tag says nothing and is left out.
+      { title: "Tags", ident: ":block/tags", values: ["[[Project]]"] },
+      { title: "Done", ident: ":user.property/done-d1", values: ["false"] },
+      { title: "Due", ident: ":user.property/due-t1", values: ["2026-12-09T14:30Z"] },
+      { title: "Owner", ident: ":user.property/owner-o1", values: ["[[Alice]]"] },
+      {
+        title: "Repository",
+        ident: ":user.property/repo-r1",
+        values: ["https://github.com/acme/app"],
+      },
+      { title: "Score", ident: ":user.property/score-s1", values: ["42"] },
+    ]);
+    expect(queries).toHaveLength(2);
+    // Values already in the tree are not looked up again; bookkeeping is not
+    // looked up at all.
+    const pull = queries.find((q) => q.includes("ground")) ?? "";
+    expect(pull).toContain("[(ground [10 11 600]) [?e ...]]");
+  });
+
+  it("skips both lookups when nothing has properties", async () => {
+    const { run, queries } = fakeQueries([], []);
+    const described = await describeProperties(run, [{ title: "plain" }], new Map());
+    expect(described.size).toBe(0);
+    expect(queries).toHaveLength(0);
+  });
+
+  it("needs no schema lookup for built-ins", async () => {
+    const task: PropertyHolder = {
+      title: "Email Carol",
+      tags: [{ id: 12 }],
+      properties: {
+        ":logseq.property/status": { id: 80 },
+        ":logseq.property/priority": { id: 85 },
+        ":logseq.property/deadline": Date.UTC(2026, 6, 1),
+      },
+    };
+    const { run, queries } = fakeQueries(
+      [],
+      [
+        [{ id: 12, ident: ":logseq.class/Task", title: "Task", name: "task" }],
+        [{ id: 80, ident: ":logseq.property/status.todo", title: "Todo" }],
+        [{ id: 85, ident: ":logseq.property/priority.high", title: "High" }],
+      ]
+    );
+
+    const described = await describeProperties(run, [task], new Map());
+
+    expect(described.get(task)?.map((p) => `${p.title}: ${p.values.join(", ")}`)).toEqual([
+      "Tags: [[Task]]",
+      "Status: Todo",
+      "Priority: High",
+      "Deadline: 2026-07-01",
+    ]);
+    expect(queries).toHaveLength(1);
+  });
+
+  it("leaves out tags Logseq hides, tags already in the text, and recycled values", async () => {
+    const block: PropertyHolder = {
+      title: "Planning #[[6a678f00-0000-4000-8000-0000000000aa]]",
+      tags: [{ id: 20 }, { id: 21 }, { id: 22 }],
+      properties: { ":user.property/owner-o1": [{ id: 30 }, { id: 31 }] },
+    };
+    const { run } = fakeQueries(
+      [[":user.property/owner-o1", "Owner", "node"]],
+      [
+        [
+          {
+            id: 20,
+            ident: ":logseq.class/Code-block",
+            title: "Code",
+            ":logseq.property.class/hide-from-node": true,
+          },
+        ],
+        [{ id: 21, uuid: "6a678f00-0000-4000-8000-0000000000aa", title: "Meeting" }],
+        [{ id: 22, title: "Project" }],
+        [{ id: 30, title: "Alice", name: "alice" }],
+        [{ id: 31, title: "Gone", name: "gone", ":logseq.property/deleted-at": 1785176326042 }],
+      ]
+    );
+
+    const described = await describeProperties(run, [block], new Map());
+
+    expect(described.get(block)).toEqual([
+      { title: "Tags", ident: ":block/tags", values: ["[[Project]]"] },
+      { title: "Owner", ident: ":user.property/owner-o1", values: ["[[Alice]]"] },
+    ]);
+  });
+
+  // Logseq can store a node value as a hidden value block whose title is the
+  // target's uuid; the reference pass turns `[[uuid]]` into the title.
+  it("renders a node value held by a hidden value block as a reference to its target", async () => {
+    const holder: PropertyHolder = {
+      title: "Bob",
+      properties: { ":user.property/manager-m1": { id: 40 } },
+    };
+    const values = new Map<number, Block>([
+      [
+        40,
+        {
+          id: 40,
+          uuid: "v40",
+          title: "6a678f00-0000-4000-8000-000000000003",
+          properties: { [FROM]: { id: 3 } },
+        },
+      ],
+    ]);
+    const { run } = fakeQueries([[":user.property/manager-m1", "Manager", "node"]], []);
+
+    const described = await describeProperties(run, [holder], values);
+
+    expect(described.get(holder)?.[0]?.values).toEqual([
+      "[[6a678f00-0000-4000-8000-000000000003]]",
+    ]);
+  });
+
+  it("falls back to the ident's name and the raw value when the lookups fail", async () => {
+    const holder: PropertyHolder = {
+      title: "x",
+      properties: { ":user.property/team-t1": "Platform", ":user.property/lead-l1": { id: 5 } },
+    };
+    const failing = async (): Promise<QueryResult> => {
+      throw new Error("Logseq is busy");
+    };
+
+    const described = await describeProperties(failing, [holder], new Map());
+
+    // The text value survives; the ref cannot be named and is left out rather
+    // than shown as an id.
+    expect(described.get(holder)).toEqual([
+      { title: "team-t1", ident: ":user.property/team-t1", values: ["Platform"] },
+    ]);
+  });
+
+  it("shows a number of unknown meaning as a number once no entity has that id", async () => {
+    const holder: PropertyHolder = {
+      title: "x",
+      properties: { ":user.property/count-c1": 7, ":user.property/when-w1": Date.UTC(2026, 0, 2) },
+    };
+    // The schema lookup knows neither property; the entity lookup succeeds.
+    const { run, queries } = fakeQueries([], []);
+
+    const described = await describeProperties(run, [holder], new Map());
+
+    expect(described.get(holder)?.map((p) => p.values[0])).toEqual(["7", "1767312000000"]);
+    // Only the number in entity-id range is tried as an id.
+    expect(queries.find((q) => q.includes("ground"))).toContain("[(ground [7]) [?e ...]]");
+  });
+
+  it("never inlines an ident that could break out of the query", async () => {
+    const holder: PropertyHolder = {
+      title: "x",
+      properties: { ":user.property/ok-1": "a", ":user.property/bad] [?x": "b" },
+    };
+    const { run, queries } = fakeQueries([], []);
+
+    await describeProperties(run, [holder], new Map());
+
+    expect(queries[0]).toContain(":user.property/ok-1");
+    expect(queries[0]).not.toContain("bad]");
+  });
+});
+
+describe("formatRenderedPage", () => {
+  it("puts the properties in a labeled section ahead of the blocks", () => {
+    const text = formatRenderedPage({
+      properties: [
+        { title: "Tags", ident: ":block/tags", values: ["[[Person]]"] },
+        { title: "Notes", ident: ":user.property/notes-n1", values: ["line one\nline two"] },
+      ],
+      content: "- First",
+    });
+
+    expect(text).toBe(
+      [
+        "Properties:",
+        "  Tags: [[Person]]",
+        "  Notes: line one",
+        "    line two",
+        "",
+        "Blocks:",
+        "- First",
+      ].join("\n")
+    );
+  });
+
+  it("says so when a page with properties has no blocks", () => {
+    expect(
+      formatRenderedPage({
+        properties: [{ title: "Tags", ident: ":block/tags", values: ["[[Person]]"] }],
+        content: "",
+      })
+    ).toBe("Properties:\n  Tags: [[Person]]\n\nBlocks:\n(none)");
+  });
+
+  it("renders a page without properties as its outline alone", () => {
+    expect(formatRenderedPage({ properties: [], content: "- First" })).toBe("- First");
+  });
+
+  it("uses a block property marker that is not a list bullet", () => {
+    expect(BLOCK_PROPERTY_MARKER).not.toMatch(/^[-*+]$/);
+  });
+});
+
+describe("propertiesByTitle", () => {
+  it("keys values by title, qualifying a repeated title with its ident", () => {
+    expect(
+      propertiesByTitle([
+        { title: "Status", ident: ":logseq.property/status", values: ["Todo"] },
+        { title: "Status", ident: ":user.property/status-s1", values: ["Draft"] },
+        {
+          title: "Attendee",
+          ident: ":user.property/attendee-a1",
+          values: ["[[Alice]]", "[[Bob]]"],
+        },
+      ])
+    ).toEqual({
+      Status: "Todo",
+      "Status (:user.property/status-s1)": "Draft",
+      Attendee: "[[Alice]], [[Bob]]",
+    });
+  });
+});

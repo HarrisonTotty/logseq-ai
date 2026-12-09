@@ -39,6 +39,8 @@ import type {
   FindBlocksOptions,
   FindBlocksResult,
   FoundBlock,
+  RenderedPage,
+  RenderedProperty,
 } from "../types.js";
 import {
   LogseqApiError,
@@ -65,6 +67,16 @@ import {
   propertyReferencesQuery,
   type PropertyReference,
 } from "./property-refs.js";
+import {
+  BLOCK_PROPERTY_MARKER,
+  describeProperties,
+  flattenBlocks,
+  formatProperty,
+  formatRenderedPage,
+  isPropertyValueBlock,
+  propertiesByTitle,
+  splitPropertyValueBlocks,
+} from "./render.js";
 
 /**
  * Where-clauses shared by page queries.
@@ -415,17 +427,27 @@ export class LogseqOperations {
   }
 
   /**
-   * Retrieves page content as indented plain text.
+   * Retrieves a page as plain text: its tags and properties, then its blocks.
    *
    * @param pageName - Page title or uuid
    * @param options.includeUuids - Append each block's uuid to its line as `((uuid))`
-   * @returns Indented bullet list, or null if the page doesn't exist
+   * @returns The rendered page, or null if the page doesn't exist
+   *
+   * @remarks
+   * A page with tags or properties gets a `Properties:` section ahead of a
+   * `Blocks:` outline (see {@link renderPage}); a page with neither renders
+   * as the outline alone.
    *
    * @example
    * ```typescript
-   * await ops.getPageContent("Meeting Notes");
-   * // - First block
-   * // - Second block
+   * await ops.getPageContent("Weekly Sync");
+   * // Properties:
+   * //   Tags: [[Meeting]]
+   * //   Code repository: https://github.com/acme/app
+   * //
+   * // Blocks:
+   * // - Agenda
+   * //   · Attendee: [[Alice]], [[Bob]]
    * //   - Nested block
    * ```
    */
@@ -434,12 +456,53 @@ export class LogseqOperations {
     options?: { includeUuids?: boolean }
   ): Promise<string | null> {
     const pageData = await this.getPage(pageName);
-    return pageData ? this.renderBlocks(pageData.blocks, options) : null;
+    return pageData ? formatRenderedPage(await this.renderPage(pageData, options)) : null;
+  }
+
+  /**
+   * Renders a page's tags and properties, and its blocks.
+   *
+   * @param pageData - Page and block tree from {@link getPage}
+   * @param options.includeUuids - Append each block's uuid to its line as `((uuid))`
+   * @returns The page's properties (values as display strings, links as
+   *   `[[Title]]`) and its block outline as {@link renderBlocks} renders it
+   *
+   * @remarks
+   * Text, url and number property values are stored as value blocks on the
+   * page, and the block tree Logseq returns includes them. They are taken out
+   * of the outline and shown as the properties they are. Page and blocks are
+   * described together, so the whole page costs one round of lookups.
+   */
+  async renderPage(
+    pageData: PageData,
+    options?: { includeUuids?: boolean }
+  ): Promise<RenderedPage> {
+    const { content, values } = splitPropertyValueBlocks(pageData.blocks);
+    const described = await describeProperties(
+      (query) => this.query(query),
+      [pageData.page, ...flattenBlocks(content)],
+      values
+    );
+    const pageProperties = described.get(pageData.page) ?? [];
+    const outline = this.blocksToText(content, 0, { ...options, properties: described });
+
+    // One lookup names every reference, in the outline and the page's values.
+    const titles = await this.lookupRefTitles(
+      collectRefUuids([outline, ...pageProperties.flatMap((p) => p.values)].join("\n"))
+    );
+
+    return {
+      properties: pageProperties.map((property) => ({
+        ...property,
+        values: property.values.map((value) => replaceRefUuids(value, titles)),
+      })),
+      content: replaceRefUuids(outline, titles),
+    };
   }
 
   /**
    * Renders a block tree as an indented bullet list, with page references shown
-   * by title.
+   * by title and each block's properties under its line.
    *
    * @param options.includeUuids - Append each block's uuid to its line as
    *   `((uuid))`, so a caller can target follow-up edits without a query
@@ -448,9 +511,22 @@ export class LogseqOperations {
    * Prefer this to {@link blocksToText}. A DB graph stores references as
    * `[[uuid]]`, which is what the raw block text contains; rendering that
    * verbatim gives output nobody can read or verify against the Logseq UI.
+   *
+   * A block's properties follow its line as `· Title: value`, indented like
+   * its children but never bulleted, so they cannot be mistaken for child
+   * blocks. Property value blocks in the tree are rendered as those values,
+   * not as blocks.
    */
   async renderBlocks(blocks: Block[], options?: { includeUuids?: boolean }): Promise<string> {
-    return this.resolveRefTitles(this.blocksToText(blocks, 0, options));
+    const { content, values } = splitPropertyValueBlocks(blocks);
+    const described = await describeProperties(
+      (query) => this.query(query),
+      flattenBlocks(content),
+      values
+    );
+    return this.resolveRefTitles(
+      this.blocksToText(content, 0, { ...options, properties: described })
+    );
   }
 
   /**
@@ -499,18 +575,38 @@ export class LogseqOperations {
   /**
    * Renders a block tree as an indented bullet list.
    *
+   * @param options.includeUuids - Append each block's uuid to its line
+   * @param options.properties - Rendered properties per block, printed under
+   *   each block's line
+   *
    * @remarks
-   * Leaves `[[uuid]]` references as stored. {@link renderBlocks} is the
-   * display-facing version.
+   * Leaves `[[uuid]]` references as stored, and shows only the properties it
+   * is handed. {@link renderBlocks} is the display-facing version. Property
+   * value blocks are skipped either way: they are values, not content.
    */
-  blocksToText(blocks: Block[], indent = 0, options?: { includeUuids?: boolean }): string {
+  blocksToText(
+    blocks: Block[],
+    indent = 0,
+    options?: {
+      includeUuids?: boolean;
+      properties?: { get(block: Block): RenderedProperty[] | undefined };
+    }
+  ): string {
     const lines: string[] = [];
     const prefix = "  ".repeat(indent);
 
     for (const block of blocks) {
-      if (block.title) {
+      if (isPropertyValueBlock(block)) continue;
+
+      const properties = options?.properties?.get(block) ?? [];
+      if (block.title || properties.length > 0) {
         const suffix = options?.includeUuids && block.uuid ? ` ((${block.uuid}))` : "";
-        lines.push(`${prefix}- ${block.title}${suffix}`);
+        lines.push(`${prefix}-${block.title ? ` ${block.title}` : ""}${suffix}`);
+        for (const property of properties) {
+          lines.push(
+            `${prefix}  ${BLOCK_PROPERTY_MARKER} ${formatProperty(property, `${prefix}    `)}`
+          );
+        }
       }
       if (block.children && block.children.length > 0) {
         const nested = this.blocksToText(block.children, indent + 1, options);
@@ -545,12 +641,13 @@ export class LogseqOperations {
             return { name, exists: false };
           }
 
-          const properties = await this.readPageProperties(pageData.page.uuid);
+          const rendered = await this.renderPage(pageData);
+          const properties = propertiesByTitle(rendered.properties);
 
           return {
             name,
             exists: true,
-            content: await this.renderBlocks(pageData.blocks),
+            content: rendered.content,
             properties: Object.keys(properties).length > 0 ? properties : undefined,
           };
         } catch {
@@ -1176,11 +1273,13 @@ export class LogseqOperations {
 
     const forwardLinks = [...new Set(forwardRows.map((row) => String(row[0])))].sort();
 
+    const rendered = await this.renderPage(pageData);
+
     return {
       page: {
         name: title,
-        content: await this.renderBlocks(pageData.blocks),
-        properties: await this.readPageProperties(pageData.page.uuid),
+        content: rendered.content,
+        properties: propertiesByTitle(rendered.properties),
       },
       backlinks,
       forwardLinks,

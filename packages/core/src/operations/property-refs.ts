@@ -85,6 +85,16 @@ export const REF_PROPERTY_IDENTS_QUERY = `
 const INLINABLE_IDENT = /^:[A-Za-z][\w.-]*\/[A-Za-z*+!_'?<>=-][\w*+!'?<>=.-]*$/;
 
 /**
+ * Reports whether an ident can be inlined into a query as a keyword literal.
+ *
+ * @param ident - A `:db/ident` with its leading colon
+ * @see {@link INLINABLE_IDENT} for the rules and why they matter
+ */
+export function isInlinableIdent(ident: string): boolean {
+  return INLINABLE_IDENT.test(ident);
+}
+
+/**
  * Extracts the idents from {@link REF_PROPERTY_IDENTS_QUERY} rows.
  *
  * @param rows - Query result rows of `[ident]`
@@ -97,7 +107,7 @@ export function parseRefPropertyIdents(rows: QueryResult): string[] {
     const raw = row[0];
     if (typeof raw !== "string") continue;
     const ident = raw.startsWith(":") ? raw : `:${raw}`;
-    if (INLINABLE_IDENT.test(ident)) idents.add(ident);
+    if (isInlinableIdent(ident)) idents.add(ident);
   }
   return [...idents];
 }

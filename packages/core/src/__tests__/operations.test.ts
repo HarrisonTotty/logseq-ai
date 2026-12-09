@@ -501,6 +501,277 @@ describe("LogseqOperations", () => {
     });
   });
 
+  // DB graphs keep property values as data. Text and url values are value
+  // blocks on the page, which getPageBlocksTree returns among the content, and
+  // ref values are entity ids. The fixtures below follow the serialization the
+  // 2.0.4 source produces: getPage flattens refs to bare ids, the block tree
+  // (a `pull [*]`) gives `{id}` maps, and getBlock gives `{id, title, ...}`
+  // summaries.
+  describe("property rendering", () => {
+    const P = {
+      page: "6a679000-0000-4000-8000-000000000001",
+      sync: "6a679000-0000-4000-8000-000000000002",
+      roadmap: "6a679000-0000-4000-8000-000000000003",
+      email: "6a679000-0000-4000-8000-000000000004",
+      repoValue: "6a679000-0000-4000-8000-000000000005",
+      roomValue: "6a679000-0000-4000-8000-000000000006",
+      alice: "6a679000-0000-4000-8000-000000000007",
+      bob: "6a679000-0000-4000-8000-000000000008",
+      projector: "6a679000-0000-4000-8000-000000000009",
+    };
+    const REPO = ":user.property/codeRepository-AbC12";
+    const OWNER = ":user.property/owner-Xy9";
+    const ATTENDEE = ":user.property/attendee-Q1";
+    const LOCATION = ":user.property/location-L1";
+    const FROM = ":logseq.property/created-from-property";
+
+    const appPage = pageData(
+      {
+        id: 1,
+        uuid: P.page,
+        name: "acme app",
+        title: "Acme App",
+        tags: [10, 11],
+        alias: [{ id: 601, uuid: "a601", title: "Acme" }],
+        [REPO]: 501,
+        [OWNER]: 600,
+        ":logseq.property/created-by-ref": 700,
+        ":block/created-at": 1785176326042,
+      },
+      [
+        {
+          id: 20,
+          uuid: P.sync,
+          title: "Weekly sync",
+          [ATTENDEE]: [{ id: 600 }, { id: 603 }],
+          [LOCATION]: { id: 22 },
+          ":logseq.property/created-by-ref": { id: 700 },
+          children: [
+            { id: 21, uuid: P.roadmap, title: "Discussed roadmap" },
+            { id: 22, uuid: P.roomValue, title: "Room 4", [FROM]: { id: 901 } },
+          ],
+        },
+        {
+          id: 30,
+          uuid: P.email,
+          title: "Email Carol",
+          tags: [{ id: 12 }],
+          ":logseq.property/status": { id: 80 },
+          ":logseq.property/priority": { id: 85 },
+          ":logseq.property/deadline": Date.UTC(2026, 6, 1),
+        },
+        // The page's codeRepository value: before, this printed as the last block.
+        { id: 501, uuid: P.repoValue, title: "https://github.com/acme/app", [FROM]: { id: 900 } },
+      ]
+    );
+
+    const schemaRows = [
+      [REPO, "codeRepository", "url"],
+      [OWNER, "Owner", "node"],
+      [ATTENDEE, "Attendee", "node"],
+      [LOCATION, "Location", "default"],
+    ];
+    const entityRows = [
+      [{ id: 10, ident: ":logseq.class/Page", title: "Page", name: "page" }],
+      [{ id: 11, uuid: "c11", ident: ":user.class/Project-p1", title: "Project", name: "project" }],
+      [{ id: 12, uuid: "c12", ident: ":logseq.class/Task", title: "Task", name: "task" }],
+      [{ id: 80, ident: ":logseq.property/status.todo", title: "Todo" }],
+      [{ id: 85, ident: ":logseq.property/priority.high", title: "High" }],
+      [{ id: 600, uuid: P.alice, title: "Alice", name: "alice" }],
+      [{ id: 601, uuid: "a601", title: "Acme", name: "acme" }],
+      [{ id: 603, uuid: P.bob, title: "Bob", name: "bob" }],
+    ];
+
+    /** Routes the schema, entity and reference-title lookups. */
+    function propertyQueries(refRows: unknown[][] = []) {
+      return (args: unknown[]) => {
+        const query = String(args[0]);
+        if (query.includes(":logseq.property/type")) return schemaRows;
+        if (query.includes("ground")) return entityRows;
+        return refRows;
+      };
+    }
+
+    const EXPECTED_PAGE = [
+      "Properties:",
+      "  Tags: [[Project]]",
+      "  Alias: [[Acme]]",
+      "  codeRepository: https://github.com/acme/app",
+      "  Owner: [[Alice]]",
+      "",
+      "Blocks:",
+      "- Weekly sync",
+      "  · Attendee: [[Alice]], [[Bob]]",
+      "  · Location: Room 4",
+      "  - Discussed roadmap",
+      "- Email Carol",
+      "  · Tags: [[Task]]",
+      "  · Status: Todo",
+      "  · Priority: High",
+      "  · Deadline: 2026-07-01",
+    ].join("\n");
+
+    it("renders page properties as a labeled section and value blocks as values", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": appPage,
+        "logseq.DB.datascriptQuery": propertyQueries(),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.getPageContent("Acme App")).toBe(EXPECTED_PAGE);
+      // One schema lookup and one entity lookup for the whole page; nothing
+      // left to name by reference.
+      expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(2);
+    });
+
+    it("keeps uuids on block lines only, so the output stays editable", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": appPage,
+        "logseq.DB.datascriptQuery": propertyQueries(),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const text = (await ops.getPageContent("Acme App", { includeUuids: true })) ?? "";
+
+      expect(text).toContain(`- Weekly sync ((${P.sync}))`);
+      expect(text).toContain(`  - Discussed roadmap ((${P.roadmap}))`);
+      expect(text).toContain("  · Attendee: [[Alice]], [[Bob]]\n");
+      // Value blocks are not blocks to edit.
+      expect(text).not.toContain(P.repoValue);
+      expect(text).not.toContain(P.roomValue);
+    });
+
+    it("resolves references inside property values with the rest of the page", async () => {
+      const withRef = structuredClone(appPage);
+      const sync = withRef.blocks[0] as { children: Array<Record<string, unknown>> };
+      (sync.children[1] as Record<string, unknown>)["title"] = `Room 4 with [[${P.projector}]]`;
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": withRef,
+        "logseq.DB.datascriptQuery": propertyQueries([[P.projector, "Projector"]]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.getPageContent("Acme App")).toContain(
+        "  · Location: Room 4 with [[Projector]]"
+      );
+      expect(calls.filter((c) => c.method === "logseq.DB.datascriptQuery")).toHaveLength(3);
+    });
+
+    it("renders a block's properties from getBlock's summaries", async () => {
+      const block = {
+        id: 20,
+        uuid: P.sync,
+        title: "Weekly sync",
+        tags: [{ id: 13, uuid: "c13", ident: ":user.class/Meeting-m1", title: "Meeting" }],
+        [ATTENDEE]: [
+          { id: 600, uuid: P.alice, title: "Alice", name: "alice" },
+          { id: 603, uuid: P.bob, title: "Bob", name: "bob" },
+        ],
+        children: [{ id: 21, uuid: P.roadmap, title: "Discussed roadmap" }],
+      };
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getBlock": block,
+        "logseq.DB.datascriptQuery": (args: unknown[]) => {
+          const query = String(args[0]);
+          if (query.includes(":logseq.property/type")) return schemaRows;
+          if (query.includes("ground")) {
+            return [
+              ...entityRows,
+              [{ id: 13, uuid: "c13", ident: ":user.class/Meeting-m1", title: "Meeting" }],
+            ];
+          }
+          return [];
+        },
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const fetched = await ops.getBlock(P.sync, { includeChildren: true });
+      expect(await ops.renderBlocks(fetched ? [fetched] : [], { includeUuids: true })).toBe(
+        [
+          `- Weekly sync ((${P.sync}))`,
+          "  · Tags: [[Meeting]]",
+          "  · Attendee: [[Alice]], [[Bob]]",
+          `  - Discussed roadmap ((${P.roadmap}))`,
+        ].join("\n")
+      );
+    });
+
+    // A property's closed-value choices are value entities on its own page.
+    it("does not list a property's choices as its page's blocks", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": pageData({ id: 1, uuid: "u", title: "Stage" }, [
+          { id: 2, uuid: "c1", title: "Draft", [FROM]: { id: 1 }, closedValueProperty: { id: 1 } },
+          { id: 3, uuid: "c2", title: "Final", [FROM]: { id: 1 }, closedValueProperty: { id: 1 } },
+        ]),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      expect(await ops.getPageContent("Stage")).toBe("");
+    });
+
+    it("still renders the page when the lookups fail", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": appPage,
+        "logseq.DB.datascriptQuery": () => {
+          throw new Error("unreachable");
+        },
+      });
+      // A throwing stub answers 500, as a failed query does.
+      global.fetch = (async (url: string, options?: RequestInit) => {
+        const body = JSON.parse(options?.body as string) as { method: string };
+        if (body.method === "logseq.DB.datascriptQuery") return handlerError("busy");
+        return fetchImpl(url, options);
+      }) as typeof fetch;
+
+      const text = (await ops.getPageContent("Acme App")) ?? "";
+
+      // Text values need no lookup; the URL stays a property, not a block.
+      expect(text).toContain("  codeRepository-AbC12: https://github.com/acme/app");
+      expect(text).toContain("  · location-L1: Room 4");
+      expect(text).not.toContain("- https://github.com/acme/app");
+      // The owner is an entity id nothing could name; an id is not a value.
+      expect(text).not.toContain("owner-Xy9");
+    });
+
+    it("gives get_page_with_context title-keyed properties and the same outline", async () => {
+      const { fetchImpl } = stubFetch({
+        "logseq.Editor.getPageData": appPage,
+        "logseq.DB.datascriptQuery": propertyQueries(),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const context = await ops.getPageWithContext("Acme App");
+
+      expect(context?.page.properties).toEqual({
+        Tags: "[[Project]]",
+        Alias: "[[Acme]]",
+        codeRepository: "https://github.com/acme/app",
+        Owner: "[[Alice]]",
+      });
+      expect(context?.page.content).toBe(EXPECTED_PAGE.split("Blocks:\n")[1]);
+    });
+
+    it("gives get_pages title-keyed properties and value-free content", async () => {
+      const { fetchImpl, calls } = stubFetch({
+        "logseq.Editor.getPageData": appPage,
+        "logseq.DB.datascriptQuery": propertyQueries(),
+      });
+      global.fetch = fetchImpl as typeof fetch;
+
+      const result = await ops.getPages(["Acme App"]);
+
+      expect(result.pages[0]?.properties).toEqual({
+        Tags: "[[Project]]",
+        Alias: "[[Acme]]",
+        codeRepository: "https://github.com/acme/app",
+        Owner: "[[Alice]]",
+      });
+      expect(result.pages[0]?.content).not.toContain("https://github.com/acme/app");
+      // Properties come from the page entity already fetched, not a second call.
+      expect(calls.some((c) => c.method === "logseq.Editor.getPageProperties")).toBe(false);
+    });
+  });
+
   describe("findBlocks", () => {
     it("requires at least one filter", async () => {
       await expect(ops.findBlocks({})).rejects.toThrow(
